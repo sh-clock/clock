@@ -1,12 +1,24 @@
 /*
  * ld2450.c — LD2450 presence radar on UART1 @256000 (pin map IO32/33).
- * Frames: header 0xAA 0xFF 0x03 0x00, 30 bytes, checksum of bytes 4..27.
- * Target 1 fields carry presence + mm coordinates. "Light gate":
- * presence needs 2 consecutive frames (avoid false negatives — user:
- * "The gate will be light to avoid false positives (I.e person not
- * detected but they are actually in the room)").
  *
- * SPDX-License-Identifier: GPL-3.0
+ * Frame format (ported from the ESPHome LD2450 component, Apache-2.0,
+ * logic kept verbatim where applicable):
+ *   [AA FF 03 00] [target1 8B] [target2 8B] [target3 8B] [55 CC]
+ *   Header        x(2) y(2) speed(2) res(2)   footer
+ * There is NO checksum: validity = header + footer match (30 bytes).
+ * Per-target: x at offset 4+i*8, y at 6+i*8, speed at 8+i*8,
+ * resolution at 10+i*8. Coordinates are sign-magnitude:
+ *   value = (high & 0x7F) << 8 | low;  if ((high & 0x80) == 0) value = -value
+ * Speed decode is the same sign rule, x10 (mm/s).
+ * A target is "resolved" when distance != 0 (ESPHome's target_count
+ * logic: it counts td > 0).
+ *
+ * Presence gate ("light" per user: avoid false negatives): a target in
+ * ANY of the two consecutive frames counts as present — i.e. leaving is
+ * only declared after 2 empty frames, entering on the first sighting.
+ *
+ * SPDX-License-Identifier: GPL-3.0 (frame logic ported from ESPHome
+ * Apache-2.0 ld2450.cpp — GPL-compatible as a port with attribution).
  */
 
 #include <string.h>
@@ -24,36 +36,72 @@ static const char *TAG = "ld2450";
 #define LD2450_UART UART_NUM_1
 #define FRAME_LEN 30
 
+/* Raw frame fields (offsets per ESPHome PeriodicData enum). */
+#define TGT_X_OFF    4
+#define TGT_Y_OFF    6
+#define TGT_SPEED_OFF 8
+#define TGT_RES_OFF  10
+#define TGT_STRIDE   8
+
 static bool s_prev_present;
 
-static bool checksum_ok(const uint8_t *f)
+/* ESPHome decode_coordinate(): sign-magnitude int16 in mm. */
+static int16_t decode_coordinate(uint8_t low, uint8_t high)
 {
-    uint16_t sum = 0;
-    for (int i = 4; i <= 28; i++) {
-        sum += f[i];
+    int16_t v = (int16_t)(((high & 0x7F) << 8) | low);
+    if ((high & 0x80) == 0) {
+        v = (int16_t)-v;
     }
-    uint16_t want = f[28] | (f[29] << 8);
-    return sum == want;
+    return v;   // mm
+}
+
+/* ESPHome decode_speed(): same sign rule, x10 -> mm/s. */
+static int16_t decode_speed(uint8_t low, uint8_t high)
+{
+    int16_t v = (int16_t)(((high & 0x7F) << 8) | low);
+    if ((high & 0x80) == 0) {
+        v = (int16_t)-v;
+    }
+    return (int16_t)(v * 10);
+}
+
+static bool frame_valid(const uint8_t *f)
+{
+    /* Header AA FF 03 00, footer 55 CC (ESPHome PERIODIC_FRAME_FOOTER). */
+    return f[0] == 0xAA && f[1] == 0xFF && f[2] == 0x03 && f[3] == 0x00 &&
+           f[FRAME_LEN - 2] == 0x55 && f[FRAME_LEN - 1] == 0xCC;
+}
+
+/* Any target with distance != 0 => a live target (ESPHome target_count). */
+static bool any_target(const uint8_t *f)
+{
+    for (int i = 0; i < 3; i++) {
+        int16_t x = decode_coordinate(f[TGT_X_OFF + i * TGT_STRIDE],
+                                      f[TGT_X_OFF + i * TGT_STRIDE + 1]);
+        int16_t y = decode_coordinate(f[TGT_Y_OFF + i * TGT_STRIDE],
+                                      f[TGT_Y_OFF + i * TGT_STRIDE + 1]);
+        int32_t dist_sq = (int32_t)x * x + (int32_t)y * y;
+        if (dist_sq > 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void parse_frame(const uint8_t *f, clock_sensors_t *sn)
 {
-    if (!(f[0] == 0xAA && f[1] == 0xFF && f[2] == 0x03)) {
+    if (!frame_valid(f)) {
         return;
     }
-    if (!checksum_ok(f)) {
-        ESP_LOGD(TAG, "bad checksum");
-        return;
-    }
-    bool raw_present = f[8] == 0x01 || f[10] == 0x01 ||
-                       f[12] == 0x01;   // any target resolved
-    /* mm coordinates: little-endian int16 at offset 4..7 for target 1 */
-    int16_t x = (int16_t)(f[6] | (f[7] << 8));
-    int16_t y = (int16_t)(f[8] | (f[9] << 8));
-    sn->ld2450_x_mm = x;
-    sn->ld2450_y_mm = y;
-    /* Light gate: 2 consecutive present frames */
-    sn->ld2450_present = raw_present && s_prev_present;
+    bool raw_present = any_target(f);
+
+    /* Target 1 position for the UI/tracking. */
+    sn->ld2450_x_mm = decode_coordinate(f[TGT_X_OFF], f[TGT_X_OFF + 1]);
+    sn->ld2450_y_mm = decode_coordinate(f[TGT_Y_OFF], f[TGT_Y_OFF + 1]);
+
+    /* "Light gate": enter on first sighting; leave only after 2
+     * consecutive empty frames (false-negative averse per user plan). */
+    sn->ld2450_present = raw_present || s_prev_present;
     s_prev_present = raw_present;
     sn->ld2450_connected = true;
 }
@@ -78,17 +126,25 @@ void ld2450_poll(clock_sensors_t *sn)
 {
     static uint8_t buf[64];
     static size_t have;
-    uint8_t ch;
-    while (uart_read_bytes(LD2450_UART, &ch, 1, 0) > 0) {
-        if (have < sizeof(buf)) {
-            buf[have++] = ch;
+    /* Drain everything available in one pass. */
+    size_t rd = 0;
+    while (have + rd < sizeof(buf)) {
+        uint8_t chunk[16];
+        int n = uart_read_bytes(LD2450_UART, chunk,
+                                have + rd + 16 <= sizeof(buf) ? 16
+                                : (int)(sizeof(buf) - have - rd), 0);
+        if (n <= 0) {
+            break;
         }
+        memcpy(buf + have + rd, chunk, (size_t)n);
+        rd += (size_t)n;
     }
-    /* scan for frames */
+    have += rd;
+
+    /* Scan for frames; resync on bad header. */
     size_t i = 0;
     while (have - i >= FRAME_LEN) {
-        if (buf[i] == 0xAA && buf[i + 1] == 0xFF && buf[i + 2] == 0x03 &&
-            buf[i + 3] == 0x00) {
+        if (buf[i] == 0xAA && buf[i + 1] == 0xFF) {
             parse_frame(buf + i, sn);
             i += FRAME_LEN;
         } else {

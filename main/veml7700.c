@@ -46,8 +46,8 @@ void veml7700_poll(clock_sensors_t *sn)
         return;
     }
     uint16_t counts = (uint16_t)((raw[0] << 8) | raw[1]);
-    /* gain x1, IT 100ms: lux = counts * 0.0053 (datasheet resolution) */
-    sn->lux = (float)counts * 0.0053f;
+    /* gain x1, IT 100ms: lux = counts * 0.0036 (datasheet resolution) */
+    sn->lux = (float)counts * 0.0036f;
     sn->lux_valid = true;
     sn->veml7700_connected = true;
 }

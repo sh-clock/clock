@@ -2,21 +2,129 @@
  * bus_server.c — C61 side of the §18.4 bus: framed UART at 2 Mbaud,
  * the mirror of bus_client.c on the P4.
  *
+ * C61 UART1 on IO4/IO5 (wireless-tag module routing to the P4's
+ * IO14/IO15). Handles incoming TELEMETRY (night-mode radio suspend),
+ * EXIT_PROOF (seal with occ and relay), OTA_BEGIN/COMMIT, SAS_CONFIRM.
+ *
  * SPDX-License-Identifier: GPL-3.0
  */
 
 #include <string.h>
 #include <driver/uart.h>
 #include <esp_log.h>
+#include <esp_check.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 #include "bus_proto.h"
 #include "bus_server.h"
+#include "crypto_engine.h"
+#include "clock_model.h"
 
 static const char *TAG = "bussrv";
 
 #define BUS_UART UART_NUM_1
+#define BUS_TX_PIN 4
+#define BUS_RX_PIN 5
+#define BUS_RX_MAX 1104
+
+static volatile bool s_radios_suspended;
+
+bool bus_server_radios_suspended(void)
+{
+    return s_radios_suspended;
+}
+
+static void send_frame(uint8_t type, const void *body, uint16_t len)
+{
+    static uint8_t out[16 + BUS_RX_MAX];
+    size_t n = bus_frame_encode(type, (const uint8_t *)body, len, out);
+    uart_write_bytes(BUS_UART, out, n);
+}
+
+static void handle_frame(const bus_frame_t *f)
+{
+    switch (f->type) {
+    case BUS_T_TELEMETRY: {
+        if (f->len < sizeof(bus_telemetry_t)) {
+            break;
+        }
+        bus_telemetry_t t;
+        memcpy(&t, f->body, sizeof(t));
+        /* NIGHT modes => quiesce WiFi radios (§18.4/plan: radios off). */
+        bool night = t.state == (uint8_t)CLOCK_MODE_NIGHT_STANDBY ||
+                     t.state == (uint8_t)CLOCK_MODE_NIGHT_SLEEP;
+        if (night != s_radios_suspended) {
+            s_radios_suspended = night;
+            ESP_LOGI(TAG, "app mode=%u -> radios %s", t.state,
+                     night ? "SUSPENDED" : "resumed");
+            extern void net_client_set_radios(bool on);
+            net_client_set_radios(!night);
+        }
+        break;
+    }
+    case BUS_T_EXIT_PROOF: {
+        if (f->len < sizeof(bus_exit_proof_t)) {
+            break;
+        }
+        bus_exit_proof_t p;
+        memcpy(&p, f->body, sizeof(p));
+        /* occ computed on the C61 (it holds K_c2u), then relayed to the
+         * server over WS (§10/§11). */
+        char occ[17];
+        crypto_engine_occ_hex(p.alm, p.date, occ);
+        ESP_LOGI(TAG, "exit proof %s %s occ=%s", p.alm, p.date, occ);
+        extern void net_client_send_exit_proof(const char *alm,
+                                               const char *date, const char *occ);
+        net_client_send_exit_proof(p.alm, p.date, occ);
+        break;
+    }
+    case BUS_T_OTA_BEGIN:
+    case BUS_T_OTA_COMMIT:
+    case BUS_T_SAS_CONFIRM:
+    case BUS_T_ROWS_ACK:
+        ESP_LOGI(TAG, "frame type %02x received (handled in ota/setup pass)",
+                 f->type);
+        break;
+    default:
+        break;
+    }
+}
+
+static void bus_rx_task(void *arg)
+{
+    static uint8_t buf[BUS_RX_MAX];
+    size_t have = 0;
+    while (1) {
+        int n = uart_read_bytes(BUS_UART, buf + have, sizeof(buf) - have,
+                                pdMS_TO_TICKS(100));
+        if (n > 0) {
+            have += (size_t)n;
+        }
+        if (have == 0) {
+            continue;
+        }
+        bus_frame_t f;
+        int used = bus_frame_parse(buf, have, &f);
+        if (used > 0) {
+            handle_frame(&f);
+            memmove(buf, buf + used, have - used);
+            have -= (size_t)used;
+            continue;
+        }
+        if (used < 0) {
+            size_t next = 1;
+            while (next < have - 1) {
+                if (buf[next] == BUS_MAGIC0 && buf[next + 1] == BUS_MAGIC1) {
+                    break;
+                }
+                next++;
+            }
+            memmove(buf, buf + next, have - next);
+            have -= next;
+        }
+    }
+}
 
 esp_err_t bus_server_start(void)
 {
@@ -28,18 +136,61 @@ esp_err_t bus_server_start(void)
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    ESP_RETURN_ON_ERROR(uart_driver_install(BUS_UART, 2048, 0, 0, NULL, 0), TAG, "install");
+    ESP_RETURN_ON_ERROR(uart_driver_install(BUS_UART, 4096, 0, 0, NULL, 0),
+                        TAG, "install");
     ESP_RETURN_ON_ERROR(uart_param_config(BUS_UART, &cfg), TAG, "param");
-    /* C61 mirror pins (board routing; TX/RX crossed to the P4) */
-    ESP_RETURN_ON_ERROR(uart_set_pin(BUS_UART, 4, 5, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE), TAG, "pin");
-    ESP_LOGI(TAG, "bus server up");
+    ESP_RETURN_ON_ERROR(uart_set_pin(BUS_UART, BUS_TX_PIN, BUS_RX_PIN,
+                                     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE),
+                        TAG, "pin");
+    if (xTaskCreate(bus_rx_task, "bussrx", 4096, NULL, 8, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "bus server up (uart1 @ %d baud, pins %d/%d)",
+             BUS_UART_BAUD, BUS_TX_PIN, BUS_RX_PIN);
     return ESP_OK;
 }
 
 void bus_server_net_state(bool up, int8_t rssi)
 {
     bus_net_state_t n = { .up = up ? 1 : 0, .rssi = rssi };
-    static uint8_t out[64];
-    size_t len = bus_frame_encode(BUS_T_NET_STATE, (const uint8_t *)&n, sizeof(n), out);
-    uart_write_bytes(BUS_UART, out, len);
+    send_frame(BUS_T_NET_STATE, (const uint8_t *)&n, sizeof(n));
+}
+
+void bus_server_config_ver(uint32_t ep)
+{
+    uint8_t body[4] = {
+        (uint8_t)(ep), (uint8_t)(ep >> 8), (uint8_t)(ep >> 16), (uint8_t)(ep >> 24)
+    };
+    send_frame(BUS_T_CONFIG_VER, body, 4);
+}
+
+void bus_server_time(uint32_t epoch, int32_t tz_off)
+{
+    bus_time_t t = { .epoch_s = epoch, .subsec = 0, .tz_offset = tz_off };
+    send_frame(BUS_T_TIME, (const uint8_t *)&t, sizeof(t));
+}
+
+void bus_server_rows_batch(const uint8_t *body, uint16_t len)
+{
+    /* body layout produced by net_rows.c (count + rows); forwarded as-is. */
+    send_frame(BUS_T_ROWS_BATCH, body, len);
+}
+
+void bus_server_event(uint8_t kind, const char *alm, const char *date,
+                      const char *occ, uint32_t ts)
+{
+    bus_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.kind = kind;
+    e.ts = ts;
+    size_t al = strlen(alm);
+    if (al >= sizeof(e.alm)) al = sizeof(e.alm) - 1;
+    memcpy(e.alm, alm, al);
+    size_t dl = strlen(date);
+    if (dl >= sizeof(e.date)) dl = sizeof(e.date) - 1;
+    memcpy(e.date, date, dl);
+    size_t ol = strlen(occ);
+    if (ol >= sizeof(e.occ)) ol = sizeof(e.occ) - 1;
+    memcpy(e.occ, occ, ol);
+    send_frame(BUS_T_EVENT, (const uint8_t *)&e, sizeof(e));
 }

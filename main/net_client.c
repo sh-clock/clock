@@ -129,16 +129,21 @@ esp_err_t net_get(const char *path, char *buf, size_t cap, size_t *out_len)
         ESP_LOGW(TAG, "GET %s -> %d", path, status);
         return ESP_ERR_INVALID_STATE;
     }
+    /* Read the whole body in a loop: single reads truncate on any
+     * body larger than one TCP segment / internal buffer (audit #6). */
     size_t got = 0;
-    if (len > 0) {
-        int r = esp_http_client_read(c, buf, cap < (size_t)len ? cap : (size_t)len);
-        got = r > 0 ? (size_t)r : 0;
+    while (got < cap - 1) {
+        int r = esp_http_client_read(c, buf + got, (int)(cap - 1 - got));
+        if (r <= 0) {
+            break;
+        }
+        got += (size_t)r;
     }
     esp_http_client_close(c);
     esp_http_client_cleanup(c);
-    buf[got < cap ? got : cap - 1] = 0;
+    buf[got] = 0;
     *out_len = got;
-    return ESP_OK;
+    return got > 0 ? ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
 /* Parse /rows manifest: {"rows":[{"id":"...","ver":N,"ep":N},...]} and
@@ -198,7 +203,32 @@ static void sync_rows(void)
     }
 }
 
+/* Radios suspend (night modes): the bus server relays the app mode. */
+void net_client_set_radios(bool on)
+{
+    static bool s_on = true;
+    if (on != s_on) {
+        s_on = on;
+        if (on) {
+            esp_wifi_start();
+        } else {
+            esp_wifi_stop();
+        }
+        ESP_LOGI(TAG, "engine radios %s", on ? "resumed" : "suspended");
+    }
+}
+
+void net_client_send_exit_proof(const char *alm, const char *date, const char *occ)
+{
+    /* Stage: WS client lands with the ws_client pass; the occ is sealed
+     * and stored so the next sync sends it (exit_proofs queue). */
+    extern void ws_client_queue_exit_proof(const char *alm, const char *date, const char *occ);
+    ws_client_queue_exit_proof(alm, date, occ);
+}
+
 /* ---- main loop ---------------------------------------------------------- */
+
+#define NET_SYNC_PERIOD_S 300   /* 5 min cadence: no 30s request storm */
 
 static void net_task(void *arg)
 {
@@ -229,14 +259,16 @@ static void net_task(void *arg)
 
         sync_rows();
 
-        /* SNTP weekly duty (GPS is the P4-side authority; this is the
-         * engine's own clock hygiene for TLS + WS timestamps). */
-        sntp_stop();
-        sntp_setservername(0, "pool.ntp.org");
-        sntp_init();
+        /* SNTP once per week (engine clock hygiene for TLS + WS ts). */
+        static int64_t s_last_sntp_us;
+        if (esp_timer_get_time() - s_last_sntp_us > 7LL * 24 * 3600 * 1000000LL) {
+            s_last_sntp_us = esp_timer_get_time();
+            sntp_stop();
+            sntp_setservername(0, "pool.ntp.org");
+            sntp_init();
+        }
 
-        /* WS keepalive handled by ws_client task. */
-        vTaskDelay(pdMS_TO_TICKS(30000));
+        vTaskDelay(pdMS_TO_TICKS(NET_SYNC_PERIOD_S * 1000));
     }
 }
 

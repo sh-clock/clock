@@ -10,7 +10,8 @@
  *   4. display + LVGL + clock face
  *   5. alarm engine (fires from local cache)
  *   6. bus client (talks to the C61 over UART; harmless if absent)
- *   7. statusbar pump (SSD1306)
+ *   7. UI tick task (1 Hz clock face refresh via clock_time_wait_second)
+ *   8. statusbar pump (SSD1306)
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -57,6 +58,12 @@ static esp_err_t boot(void)
     }
     ESP_RETURN_ON_ERROR(err, TAG, "nvs");
 
+    /* Restore the plaintext alarm cache from NVS BEFORE the alarm
+     * engine starts (§18.3: the engine reads a local plaintext cache;
+     * it must survive reboot with the engine dead). */
+    extern esp_err_t clock_row_cache_restore_nvs(void);
+    clock_row_cache_restore_nvs();
+
     ESP_RETURN_ON_ERROR(pps_time_init(), TAG, "pps time");
 
 #if CONFIG_CLOCK_SENSOR_SIM
@@ -83,6 +90,9 @@ static esp_err_t boot(void)
     if (xTaskCreate(gps_task_entry, "gps", 4096, NULL, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
+    if (xTaskCreate(ui_tick_task, "uitick", 6144, NULL, 7, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
     if (xTaskCreate(statusbar_task, "statusbar", 3072, NULL, 4, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
@@ -93,12 +103,14 @@ void app_main(void)
 {
     esp_err_t err = boot();
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "boot failed: %s — running degraded (display + alarm only)",
+        ESP_LOGE(TAG, "boot failed: %s — running degraded (alarm only)",
                  esp_err_to_name(err));
-        display_init();
-        ui_clock_face_init();
-        /* Even in degraded boot the alarm engine must run: L4. */
+        /* Degraded path: alarm authority still runs (L4), but no
+         * double-init of display/alarm engine (idempotent starts). */
         alarm_engine_start();
+        if (xTaskCreate(ui_tick_task, "uitick", 6144, NULL, 7, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "degraded: no UI task");
+        }
     }
 #if CONFIG_CLOCK_SENSOR_SIM
     ESP_LOGI(TAG, "SH-clock up (sim=1)");
@@ -123,14 +135,25 @@ void gps_task_entry(void *arg)
     sensor_hal_gps_task(arg);
 }
 
+/* UI tick: 1 Hz, aligned to the PPS-disciplined second so the clock
+ * face lands on the real second (with the draw-ahead lead). */
+void ui_tick_task(void *arg)
+{
+    while (1) {
+        clock_time_wait_second();
+        ui_clock_face_tick();
+    }
+}
+
 void statusbar_task(void *arg)
 {
     while (1) {
         clock_status_t st;
         clock_sensors_t sn;
-        /* status fields are updated by bus_client + alarm engine. */
         clock_app_t *app = clock_app();
         st = app->status;
+        st.c61_up = bus_client_engine_alive();
+        st.next_alarm_ts = alarm_engine_next_ts();
         clock_sensors_load(&sn);
         status_display_render(&st, &sn);
         sensor_hal_ssd1306_statusbar(&st, &sn);

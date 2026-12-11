@@ -48,7 +48,13 @@ void app_main(void)
     }
 
     ESP_ERROR_CHECK(bus_server_start());
-    ESP_ERROR_CHECK(net_client_start());
+    if (crypto_engine_provisioned()) {
+        ESP_ERROR_CHECK(net_client_start());
+        extern esp_err_t ws_client_start(void);
+        ws_client_start();   // best effort; WS retries internally
+    } else {
+        ESP_LOGW(TAG, "network duties deferred until provisioned (§18.2)");
+    }
     ESP_ERROR_CHECK(ota_engine_init());
 
     ESP_LOGI(TAG, "engine up");

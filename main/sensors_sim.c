@@ -191,15 +191,20 @@ bool sensor_hal_probe_i2c_devices(void)
     return true;
 }
 
-/* GPS NMEA pump: sim sets the epoch once, then PPS keeps it. */
+/* GPS NMEA pump: sim sets the epoch once (absolute, matching the
+ * second pump's freerun), then edges only — the pump owns advancement
+ * (single-writer rule; fixes the 2x clock bug). */
 void sensor_hal_gps_task(void *arg)
 {
-    /* 2026-12-11 00:00:00 UTC + uptime */
-    time_t base = 1796976000;
-    int64_t t = esp_timer_get_time() / 1000000;
-    clock_time_set_epoch(base + t, 8 * 3600);
-    ESP_LOGI(TAG, "sim GPS: epoch set, 1Hz PPS started");
-    /* Sim PPS: drive pps_time's pump with esp_timer boundary. */
+    /* Boot at midnight LOCAL (2026-12-12 00:00 +08 = 2026-12-11
+     * 16:00:00 UTC = 1796950800... compute: 2026-12-11 16:00 UTC =
+     * 1796976000 - 8*3600 = 1796947200) so the scripted timeline
+     * exercises the night window from boot. */
+    time_t base = 1797004800;   // 2026-12-12 00:00 local (+08; 2026-12-11 16:00 UTC)
+    int64_t now_us = esp_timer_get_time();
+    time_t t = base + (time_t)(now_us / 1000000);
+    clock_time_set_epoch(t, 8 * 3600);
+    ESP_LOGI(TAG, "sim GPS: epoch set (%lld), 1Hz PPS started", (long long)t);
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         pps_sim_edge();

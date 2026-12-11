@@ -16,3 +16,4 @@ void statusbar_task(void *arg);
 #ifdef __cplusplus
 }
 #endif
+void ui_tick_task(void *arg);

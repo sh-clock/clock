@@ -115,7 +115,15 @@ void sensor_hal_gps_task(void *arg)
                     if (fields[2][0] == 'A' &&
                         parse_time_date(fields[1], fields[9], &t)) {
                         clock_time_set_epoch(t, 0);   // NMEA is UTC
-                        update_snapshot_gnss(true, 0, 0, true);
+                        /* Keep sats/uncertainty from GGA: preserve. */
+                        clock_sensors_t sn;
+                        clock_sensors_load(&sn);
+                        sn.gps_fix = true;
+                        sn.gps_connected = true;
+                        if (!sn.gps_signal) {
+                            sn.gps_signal = 1;   /* fix w/o GGA yet */
+                        }
+                        clock_sensors_store(&sn);
                     }
                 } else if (nf >= 9 && strstr(line, "GGA")) {
                     int sats = atoi(fields[7]);

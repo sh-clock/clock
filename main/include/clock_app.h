@@ -47,6 +47,9 @@ void clock_sensors_load(clock_sensors_t *out);
 
 size_t clock_row_cache_alarms(clock_alarm_t *out, size_t cap);
 void clock_row_cache_replace(const clock_alarm_t *alarms, size_t count);
+/* Targeted single-alarm update under the cache lock (used by the
+ * scheduler: no stale-snapshot full-cache replaces). */
+void clock_row_cache_set_last_fired(const char *alm_id, const char *date);
 void clock_row_cache_cal(clock_cal_bucket_t *out, size_t *count_io);
 void clock_row_cache_cal_replace(const clock_cal_bucket_t *buckets, size_t count);
 void clock_row_cache_todo(clock_todo_t *out, size_t *count_io);
@@ -58,3 +61,8 @@ void clock_settings_store(const clock_settings_t *in);
 #ifdef __cplusplus
 }
 #endif
+
+/* NVS persistence of the plaintext alarm cache (§18.3): blob "cache" in
+ * namespace "rowcache" — survives reboot with the engine dead. */
+esp_err_t clock_row_cache_restore_nvs(void);
+void clock_row_cache_save_nvs(void);

@@ -163,3 +163,40 @@ YYYY-MM-DD HH:MM — event — author
 - i2c_device_config_t uses .device_address (not .dev_addr); i2s_std uses .gpio_cfg; MCPWM capture uses mcpwm_capture_* types.
 - The S3 sdkconfig needs CONFIG_LV_FONT_MONTSERRAT_48=y (p4 got it appended too).
 
+
+## Session log 2026-12-11 (session 2 — audit + fix wave)
+
+### Audits (4 parallel agents, ~90 findings total)
+All four ran with instructions to assume nothing is correct and verify against real code/spec:
+1. alarm engine + row_json: 6 CRITICAL / 8 MAJOR / 3 MINOR
+2. power modes + sensors + sim + pps_time: 9 CRITICAL / 9 MAJOR / 7 MINOR
+3. bus framing + net client: 6 CRITICAL / 9 MAJOR / 6 MINOR (proved bus CRC/body overlap with a host-compiled round-trip test)
+4. crypto + engine vs protocol v5.0 spec: 4 CRITICAL / 6 MAJOR / 8 MINOR (verified HKDF-no-salt PSA semantics correct; found occ HMAC usage-flag bug)
+
+### Fixes applied this session (ALL verified by rebuilding all 3 targets clean)
+- bus_proto.c: body now starts at offset 6, CRC after body — proven by scripts/bus_roundtrip_test.c (host gcc test PASSES: payload round-trip, corruption detect, stream framing, truncation).
+- bus_client.c: moved to UART4 IO14/15 on P4 (UART1 belongs to LD2450 per pin map; IO34/35 are PSRAM pads — avoided); RX buffer 1104 bytes (OTA_BLOCK fits), chunk reads, magic resync instead of drop-all, per-type len validation before struct reads; sim loopback corrected.
+- bus_server.c (C61): full RX task now handles TELEMETRY (radios suspend), EXIT_PROOF (computes occ via crypto engine + queues for WS), OTA/SAS/ROWS_ACK frames; added net_state/config_ver/time/rows_batch/event senders.
+- alarm_engine.c: NVS keys now hashed "f%08x" (15-char limit OK); suppression is date<=last_fired per §11; snooze = absolute re-ring timestamp (survives midnight + row refreshes); escalation uses guarded arithmetic for backward time steps; 12 escalation slots (== max alarms); queue depth 16 with loud drop logging; alarm_engine_next_ts() for statusbar.
+- alarm_state.c: hashed-key NVS (NVS 15-char key limit was a real defect).
+- clock_app.c: clock_row_cache_set_last_fired (targeted update, no stale-snapshot replaces); NVS row-cache mirror save/restore (§18.3 — alarms survive reboot with engine dead).
+- power_modes.c: NIGHT_SLEEP now escapes at day-start regardless of lux (was a trap state); NIGHT_STANDBY demotes when dark again; last_presence_us reset on walk-in (no ACTIVE/DAY_IDLE flapping); LD6003 kept in NIGHT_SLEEP only while HR detectable (user rule); radios suspend actually signalled over bus (TELEMETRY); ld2450_connected guard so a dead radar can't fabricate absence.
+- ld2450.c: REWRITTEN from the real ESPHome driver (frame AA FF 03 00 + 3x8B targets + 55 CC footer, NO checksum, sign-magnitude coords, presence = any target distance != 0, light 2-frame gate). Old checksum math made every real frame invalid.
+- ld6003.c: strict key:value scanner (old atoi(p+8) always parsed 0); 3s silent-gap disconnect detection.
+- veml7700.c: lux/count 0.0036 (gain x1 IT 100ms datasheet).
+- gps_nmea.c: RMC no longer clobbers GGA sats/uncertainty.
+- pps_time.c: thread-safe waiter slots (portMUX); sim no longer double-increments epoch (pps_sim_mark_edge mirrors the ISR only); no busy spin; s_pps flags actually used by API.
+- crypto_engine.c: occ HMAC now PSA_KEY_USAGE_SIGN_MESSAGE + return checked (was always zeros); set_epoch persists to NVS; HKDF failures logged distinctly.
+- net_client.c: full read loop (no body truncation); 5-min sync cadence (no 30s storm); weekly SNTP; net_client_set_radios() for night suspend; exit proof path.
+- net_rows.c: decrypted rows now FORWARDED to the P4 (ROWS_BATCH — was a TODO); NULL-safe b64 extraction; ct cap 8192 (spec ROW_CT_MAX); /config ep ingested -> CONFIG_VER to P4; cached bearer.
+- ws_client.c (new): real WebSocket client (esp_websocket_client managed component), 300s ping keepalive, exit-proof queue, event relay.
+- app_main.c: NVS row-cache restore before alarm engine; UI tick task (1 Hz clock face refresh — face was never updated before!); alarm override setting honored; idempotent degraded boot (no double alarm task).
+- audio_hw.c: ramp task now actually started (alarm was silent on real HW); AMP_SD polarity fixed (active-high shutdown, HIGH at boot).
+- display/sensors init order fixed; C61 per-target component rules in idf_component.yml (display deps skip on c61) + CMake per-personality PRIV_REQUIRES.
+
+### State at end of session 2
+- ALL THREE TARGETS BUILD CLEAN on ESP-IDF v6.1.1 (p4 app, c61 engine, s3 tester).
+- Host round-trip test passes: scripts/bus_roundtrip_test.c.
+- NEXT (session 3): QEMU boot test of the P4 image + visual audit (render via sim framebuffer -> PPM -> VLM), re-audit pass on the fixed code (esp. row_json forward-compat skip + settings persistence + ui_calendar refresh wiring), stress tests.
+- Known deferred: glTF wallpaper renderer, X25519 setup channel full flow, OTA Ed25519 verify, settings NVS persistence, ui_calendar_refresh caller, row_json string-with-braces edge in unknown-field skip.
+

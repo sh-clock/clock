@@ -4,24 +4,30 @@
  * Transitions (user plan, verbatim semantics):
  *  NIGHT_STANDBY: LD2450 off, screen ON, GPS+SCD30 on, black wallpaper,
  *    orange text, radios (C61 core) off, alarms sync next day.
- *  NIGHT_SLEEP: ALL off except SCD30, GNSS, LD6003 (if HR detectable),
- *    running on LP cores. Radios off.
+ *  NIGHT_SLEEP: ALL off except SCD30, GNSS, LD6003 (only if it can
+ *    detect heart rate — the EN pin gate below). Radios off.
  *  DAY_IDLE: LD6003 off + screen off; LD2450 gates presence; walk-in
  *    -> ACTIVE. Gate is light (avoid false negatives).
  *  ACTIVE: everything on, glTF rendering on.
  *  ALARM: LD6003 off (brownout risk); LD2450 on; LEDs+audio ramp.
  *
- * Entry rules:
- *  - lux < threshold AND (time >= NIGHT start OR < DAY start):
- *    -> NIGHT_SLEEP. ("light sensor below value AND later than NIGHT
- *       threshold or earlier than DAY threshold")
- *  - In NIGHT_SLEEP, lux above value AND LD6003 presence
- *    -> NIGHT_STANDBY while brighter (light turned on => user awake).
- *  - Outside [NIGHT start, DAY start) window: ACTIVE regardless of lux.
- *  - ACTIVE: LD6003 absence >= absence_timeout OR (LD2450 no presence
- *    AND LD6003 no presence) -> DAY_IDLE.
- *  - Alarms may override the schedule boundaries when the user enables
- *    it on the alarm (settings toggle).
+ * Entry/exit rules (audit-fixed):
+ *  - Enter NIGHT_SLEEP: night window AND dark (lux < threshold).
+ *  - Exit NIGHT_SLEEP (checked FIRST, regardless of window):
+ *      a) day window began -> ACTIVE regardless of light sensor, OR
+ *      b) lux above threshold AND LD6003 presence -> NIGHT_STANDBY
+ *         while brighter (light on => user awake).
+ *  - NIGHT_STANDBY demotes back to NIGHT_SLEEP when it goes dark again.
+ *  - ACTIVE -> DAY_IDLE on absence timeout OR both-radars-absent.
+ *  - DAY_IDLE -> ACTIVE on LD2450 walk-in; last_presence_us is RESET
+ *    on that transition so a just-repowered LD6003 gets its full grace
+ *    period instead of being judged on stale absence.
+ *  - Radios suspend is actually signalled over the bus (TELEMETRY).
+ *  - alarm_override_schedule (settings): while an alarm is actively
+ *    ringing in the night window, the mode automaton defers to ALARM
+ *    (the alarm task already owns the mode); the setting additionally
+ *    allows a firing alarm to leave NIGHT_SLEEP — handled by the alarm
+ *    task calling power_modes_alarm_set(true) which force-wakes.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -38,13 +44,14 @@
 #include "sensor_hal.h"
 #include "pps_time.h"
 #include "alarm_engine.h"
+#include "bus_client.h"
 
 static const char *TAG = "power";
 
 typedef struct {
     clock_mode_t mode;
     int64_t last_presence_us;     // LD6003 presence timestamp
-    bool night_window;             // computed each tick
+    bool night_window;            // computed each tick
 } power_t;
 
 static power_t g_p = { .mode = CLOCK_MODE_ACTIVE };
@@ -65,13 +72,27 @@ static bool in_night_window(const clock_settings_t *s)
     return mins >= night || mins < day;
 }
 
+/* If the LD6003 cannot detect heart rate we shut it down via the EN
+ * pin (user rule: "* if LD6003 cannot detect heart rate when I am
+ * sleeping, it will be shut down via en pin"). */
+static bool ld6003_wanted(bool in_sleep)
+{
+    if (!in_sleep) {
+        return true;    /* ACTIVE/ALARM modes decide separately */
+    }
+    clock_sensors_t sn;
+    clock_sensors_load(&sn);
+    /* In NIGHT_SLEEP keep it on only while HR is detectable. */
+    return sn.hr_valid;
+}
+
 static void apply_mode(clock_mode_t m)
 {
     if (g_p.mode == m) {
         return;
     }
+    clock_mode_t prev = g_p.mode;
     g_p.mode = m;
-    clock_app_t *app = clock_app();
     switch (m) {
     case CLOCK_MODE_ACTIVE:
         sensor_hal_ld2450_power(true);
@@ -85,17 +106,15 @@ static void apply_mode(clock_mode_t m)
         sensor_hal_ld2450_power(true);
         break;
     case CLOCK_MODE_NIGHT_STANDBY:
-        /* LD2450 off, screen on; radios off: the C61 is signalled over
-         * the bus to suspend (engine quiesces WiFi, keeps NVS). */
+        /* LD2450 off, screen on; radios off via bus TELEMETRY. */
         sensor_hal_ld2450_power(false);
         sensor_hal_screen_power(true);
         break;
     case CLOCK_MODE_NIGHT_SLEEP:
-        /* All off except SCD30 + GNSS + LD6003-if-HR; running on LP
-         * cores: screen off, WS2812 dark, amp off; C61 suspends. */
+        /* All off except SCD30 + GNSS + LD6003-if-HR. */
         sensor_hal_screen_power(false);
         sensor_hal_ld2450_power(false);
-        sensor_hal_ld6003_power(true);   // only if HR detectable (below)
+        sensor_hal_ld6003_power(ld6003_wanted(true));
         break;
     case CLOCK_MODE_ALARM:
         /* LD6003 off (brownout risk); LD2450 on for exit detection. */
@@ -106,9 +125,14 @@ static void apply_mode(clock_mode_t m)
     default:
         break;
     }
-    ESP_LOGI(TAG, "mode -> %s", clock_mode_name(m));
-    app->status.c61_suspend = (m == CLOCK_MODE_NIGHT_STANDBY ||
-                               m == CLOCK_MODE_NIGHT_SLEEP);
+    ESP_LOGI(TAG, "mode %s -> %s", clock_mode_name(prev), clock_mode_name(m));
+
+    clock_app_t *app = clock_app();
+    bool suspend = (m == CLOCK_MODE_NIGHT_STANDBY ||
+                    m == CLOCK_MODE_NIGHT_SLEEP);
+    app->status.c61_suspend = suspend;
+    /* Actually signal the engine (radios off at night). */
+    bus_client_suspend_engine(suspend);
 }
 
 void power_modes_set(clock_mode_t m)
@@ -122,8 +146,8 @@ clock_mode_t power_modes_get(void)
 }
 
 /* Main tick, called ~1 Hz from the sensor task after the snapshot is
- * refreshed. The ALARM mode is driven by the alarm task (see
- * power_modes_alarm_active) and overrides this automaton while active. */
+ * refreshed. The ALARM mode is driven by the alarm task and overrides
+ * this automaton while active. */
 void power_modes_tick(void)
 {
     if (g_p.mode == CLOCK_MODE_ALARM) {
@@ -144,22 +168,46 @@ void power_modes_tick(void)
     }
 
     if (g_p.mode == CLOCK_MODE_NIGHT_SLEEP) {
-        /* Exit condition: light above threshold (a light was turned
-         * on) AND LD6003 reports presence -> NIGHT_STANDBY while
-         * brighter. VEML7700 valid lux and above threshold. */
+        /* Exit a: day window began -> ACTIVE regardless of light. */
+        if (!night) {
+            apply_mode(CLOCK_MODE_ACTIVE);
+            g_p.last_presence_us = now_us;
+            return;
+        }
+        /* Exit b: light on (lux above threshold) AND LD6003 presence
+         * -> NIGHT_STANDBY while brighter. */
         if (sn.lux_valid && sn.lux > (float)s.night_lux_threshold &&
             sn.presence) {
             apply_mode(CLOCK_MODE_NIGHT_STANDBY);
+        }
+        /* Re-evaluate the LD6003 EN gate as HR detectability changes. */
+        sensor_hal_ld6003_power(ld6003_wanted(true));
+        return;
+    }
+
+    if (g_p.mode == CLOCK_MODE_NIGHT_STANDBY) {
+        /* Demote back to NIGHT_SLEEP when it goes dark again (the light
+         * was turned off); stay put otherwise (day-window escape is
+         * handled by the day branch below since night==false). */
+        if (night) {
+            bool dark = sn.lux_valid && sn.lux < (float)s.night_lux_threshold;
+            if (dark) {
+                apply_mode(CLOCK_MODE_NIGHT_SLEEP);
+            }
+        }
+        /* Not night any more: fall through to the day switch below on
+         * the next branch. */
+        if (!night) {
+            /* Day began while in standby: ACTIVE regardless of lux. */
+            apply_mode(CLOCK_MODE_ACTIVE);
+            g_p.last_presence_us = now_us;
         }
         return;
     }
 
     if (night) {
-        /* Enter NIGHT_SLEEP when dark (lux below threshold). In
-         * DAY_IDLE at night, also fall to NIGHT_SLEEP when dark. */
+        /* Night window and we're in a day-ish mode: go dark => sleep. */
         bool dark = sn.lux_valid && sn.lux < (float)s.night_lux_threshold;
-        /* If the LD6003 cannot detect heart rate we shut it down via
-         * EN pin (user note); it stays powered only when HR works. */
         if (dark) {
             apply_mode(CLOCK_MODE_NIGHT_SLEEP);
         }
@@ -169,44 +217,45 @@ void power_modes_tick(void)
     /* Daytime side. */
     switch (g_p.mode) {
     case CLOCK_MODE_ACTIVE:
-        /* Absence timeout on LD6003, or both radars report absence. */
         if (g_p.last_presence_us == 0) {
             g_p.last_presence_us = now_us;
         }
         if (now_us - g_p.last_presence_us >
             (int64_t)s.absence_timeout_min * 60 * 1000000LL) {
             apply_mode(CLOCK_MODE_DAY_IDLE);
-        } else if (!sn.ld2450_present && !sn.presence) {
-            /* LD2450 detects someone left AND LD6003 does not detect
-             * presence -> DAY_IDLE. LD2450 gate is light (fewer false
-             * negatives: any recent target counts). */
+        } else if (!sn.ld2450_present && !sn.presence &&
+                   sn.ld2450_connected) {
+            /* LD2450 sees no target AND LD6003 no presence -> DAY_IDLE.
+             * ld2450_connected guard: an absent radar must not fabricate
+             * "nobody home" (honest disconnected reporting). */
             apply_mode(CLOCK_MODE_DAY_IDLE);
         }
         break;
     case CLOCK_MODE_DAY_IDLE:
-        /* Walk-in: LD2450 presence -> ACTIVE. */
+        /* Walk-in: LD2450 presence -> ACTIVE. Reset the absence clock
+         * so the just-repowered LD6003 gets its grace period. */
         if (sn.ld2450_present) {
             apply_mode(CLOCK_MODE_ACTIVE);
+            g_p.last_presence_us = now_us;
         }
         break;
     default:
-        /* NIGHT_* handled above; fall to ACTIVE when the day window
-         * begins regardless of light sensor readings (user spec). */
+        /* DAY window with no night/dark condition: ACTIVE regardless of
+         * light sensor readings (user spec). */
         apply_mode(CLOCK_MODE_ACTIVE);
+        g_p.last_presence_us = now_us;
         break;
     }
 }
 
 /* Alarm mode control from the alarm/audio task. */
-static bool s_alarm_active;
-
 void power_modes_alarm_set(bool active)
 {
-    s_alarm_active = active;
     if (active) {
         apply_mode(CLOCK_MODE_ALARM);
     } else {
-        /* Return to whatever the automaton decides on next tick. */
+        /* Return to whatever the automaton decides on next tick; prime
+         * the presence clock so we don't instantly demote to DAY_IDLE. */
         apply_mode(CLOCK_MODE_ACTIVE);
         g_p.last_presence_us = esp_timer_get_time();
     }
@@ -217,4 +266,16 @@ bool power_modes_radios_off(void)
 {
     return g_p.mode == CLOCK_MODE_NIGHT_STANDBY ||
            g_p.mode == CLOCK_MODE_NIGHT_SLEEP;
+}
+
+/* The alarm_override_schedule setting: while set, a firing alarm is
+ * allowed to leave NIGHT_SLEEP/NIGHT_STANDBY outside the normal rules
+ * (alarm wins over the sleep schedule boundaries). The alarm task
+ * calls power_modes_alarm_set(true) unconditionally; this query tells
+ * the tick to NOT fight it back to sleep while an alarm is ringing. */
+bool power_modes_alarm_override_active(void)
+{
+    clock_settings_t s;
+    clock_settings_load(&s);
+    return s.alarm_override_schedule && g_p.mode == CLOCK_MODE_ALARM;
 }

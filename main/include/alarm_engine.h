@@ -26,9 +26,12 @@ void alarm_engine_notify_exit_proof(const char *alm, const char *date);
 void alarm_engine_ring_seen(const clock_alarm_event_t *ev);
 
 /* last_fired persistence (NVS): survives reboot per §11. */
-void alarm_state_save(const clock_alarm_t *alarms, size_t count);
+void alarm_state_save(const char *alm_id, const char *date);
 void alarm_state_load_all(void);
 
 #ifdef __cplusplus
 }
 #endif
+
+/* Next firing time (unix seconds) across enabled alarms; 0 if none. */
+uint32_t alarm_engine_next_ts(void);

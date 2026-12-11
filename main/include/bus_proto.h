@@ -26,7 +26,7 @@ extern "C" {
 #define BUS_MAGIC0 0xBE
 #define BUS_MAGIC1 0xEF
 #define BUS_VERSION 1
-#define BUS_FRAME_OVERHEAD 10              // magic(2)+ver+type+len(2)+crc(4)
+#define BUS_FRAME_OVERHEAD 10              // magic(2)+ver+type+len(2)=6 header + crc(4) after body
 #define BUS_BODY_MAX 65535                 // len is u16
 #define BUS_UART_BAUD 2000000              // ">= 2 Mbaud" per §18.4
 

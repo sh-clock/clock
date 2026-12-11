@@ -58,3 +58,4 @@ esp_err_t crypto_engine_setup_ingest(const uint8_t *sealed, size_t len);
 #ifdef __cplusplus
 }
 #endif
+void crypto_engine_set_epoch(uint32_t ep);

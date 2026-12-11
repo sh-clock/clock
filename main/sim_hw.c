@@ -231,9 +231,11 @@ void sim_hw_ssd1306_snapshot(const char *path)
 
 void pps_sim_edge(void)
 {
-    /* pps_time exposes its epoch+count through the public API; the sim
-     * just paces it. Real edge capture is in pps_time.c (MCPWM). */
-    clock_time_set_epoch(clock_time_epoch() + 1, 0);
+    /* The second_pump task in pps_time.c owns epoch advancement; the
+     * sim edge only marks "a PPS arrived" (count + seen flags), exactly
+     * like the MCPWM ISR would on real hardware. */
+    extern void pps_sim_mark_edge(void);
+    pps_sim_mark_edge();
 }
 
 

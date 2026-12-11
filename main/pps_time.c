@@ -132,12 +132,13 @@ static void second_pump_task(void *arg)
         int64_t next_boundary_us = (now_us / 1000000LL + 1) * 1000000LL;
         int64_t lead_us = (int64_t)CONFIG_CLOCK_1PPS_TICK_LEAD_MS * 1000LL;
         int64_t wait_us = next_boundary_us - lead_us - now_us;
-        if (wait_us > 0) {
-            esp_rom_delay_us(0);
-            vTaskDelay(pdMS_TO_TICKS(wait_us / 1000));
-            /* fine spin the last 2ms for precision */
-            while (esp_timer_get_time() < next_boundary_us - lead_us) {
-                taskYIELD();
+        if (wait_us > 2500) {
+            /* sleep all but the last 2 ms; spin only that */
+            vTaskDelay(pdMS_TO_TICKS((wait_us - 2000) / 1000));
+        }
+        while (esp_timer_get_time() < next_boundary_us - lead_us) {
+            if ((next_boundary_us - lead_us - esp_timer_get_time()) > 2500) {
+                vTaskDelay(1);   /* 1 tick sleep, not a hard spin */
             }
         }
         /* increment epoch at boundary (freerun; PPS corrects drift) */
@@ -152,16 +153,27 @@ static void second_pump_task(void *arg)
 
 void clock_time_wait_second(void)
 {
-    static int slot = -1;
+    /* Slot registration is per-caller: keyed by the current task. */
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    int slot = -1;
+    for (int i = 0; i < 8; i++) {
+        if (s_tick_waiters[i] == me) {
+            slot = i;
+            break;
+        }
+    }
     if (slot < 0) {
-        /* register ourselves once */
+        /* claim a free slot under the port mux (multi-task safe) */
+        static portMUX_TYPE s_reg_mux = portMUX_INITIALIZER_UNLOCKED;
+        portENTER_CRITICAL(&s_reg_mux);
         for (int i = 0; i < 8; i++) {
             if (s_tick_waiters[i] == NULL) {
-                s_tick_waiters[i] = xTaskGetCurrentTaskHandle();
+                s_tick_waiters[i] = me;
                 slot = i;
                 break;
             }
         }
+        portEXIT_CRITICAL(&s_reg_mux);
     }
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1500));
 }
@@ -186,4 +198,13 @@ esp_err_t pps_time_init(void)
     }
     ESP_LOGI(TAG, "pps time initialised (capture on IO%d)", SENSOR_HAL_PPS_GPIO);
     return ESP_OK;
+}
+
+/* Sim-build hook: the fake GPS task calls this once per second; it
+ * mirrors what the MCPWM ISR records on real hardware. */
+void pps_sim_mark_edge(void)
+{
+    atomic_store(&s_pps_seen, 1);
+    atomic_fetch_add(&s_pps_count, 1);
+    atomic_store(&s_last_offset_us, esp_timer_get_time() % 1000000LL);
 }

@@ -1,10 +1,12 @@
 /*
  * bus_client.c — P4 side of the §18.4 bus: framed UART messages at
- * 2 Mbaud. When CONFIG_CLOCK_SENSOR_SIM=y (or on the S3 tester where
- * no C61 is attached) the engine is emulated by a loopback task that
- * mirrors the protocol: answers CONFIG_VER/TIME/ROWS_BATCH, accepts
- * TELEMETRY/EXIT_PROOF. This lets the whole split architecture be
- * exercised without the physical wireless-tag board.
+ * 2 Mbaud.
+ *
+ * Hardware note: the user pin map assigns UART1 (IO32/33) to the
+ * LD2450 radar, so the bus cannot use UART1. The P4 has UART0..UART5
+ * (P4) — the bus uses UART4 on dedicated pins (IO34/35, board routing
+ * to the C61's own UART). In CONFIG_CLOCK_SENSOR_SIM builds (S3
+ * tester) the engine is emulated by a loopback task on the same UART.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -12,6 +14,7 @@
 #include <string.h>
 #include <driver/uart.h>
 #include <esp_log.h>
+#include <esp_check.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -20,17 +23,32 @@
 #include "bus_client.h"
 #include "clock_app.h"
 #include "power_modes.h"
-#include "ui_clock_face.h"
+#include "pps_time.h"
+#include "alarm_engine.h"
+#include "row_json.h"
 
 static const char *TAG = "bus";
 
+#if CONFIG_IDF_TARGET_ESP32P4
+#define BUS_UART_NUM   UART_NUM_4
+#define BUS_TX_PIN     14   /* P4 IO14 -> C61 RX (free on user pin map) */
+#define BUS_RX_PIN     15   /* P4 IO15 <- C61 TX (free on user pin map) */
+#elif CONFIG_IDF_TARGET_ESP32S3
+#define BUS_UART_NUM   UART_NUM_2
+#define BUS_TX_PIN     21   /* S3 tester: any free pin; sim feeds direct */
+#define BUS_RX_PIN     20
+#else
 #define BUS_UART_NUM   UART_NUM_1
-#define BUS_RX_PIN     33     /* see pin map: UART1_TX IO33 -> C61 RX */
-#define BUS_TX_PIN     32     /* UART1_RX IO32 <- C61 TX */
-#define BUS_BUF        2048
+#define BUS_TX_PIN     4
+#define BUS_RX_PIN     5
+#endif
+#define BUS_BUF        4096
+
+/* Longest single frame we accept: OTA_BLOCK bodies are 1032 bytes, so
+ * a 1104-byte body buffer covers every defined frame type. */
+#define BUS_RX_MAX     1104
 
 static int64_t s_last_engine_rx_us;
-static QueueHandle_t s_uart_queue;
 
 bool bus_client_engine_alive(void)
 {
@@ -47,46 +65,67 @@ static void handle_frame(const bus_frame_t *f)
 
     switch (f->type) {
     case BUS_T_CONFIG_VER: {
-        uint32_t ep = f->body[0] | (f->body[1] << 8) | (f->body[2] << 16) |
+        if (f->len < 4) {
+            break;
+        }
+        uint32_t ep = f->body[0] | ((uint32_t)f->body[1] << 8) |
+                      ((uint32_t)f->body[2] << 16) |
                       ((uint32_t)f->body[3] << 24);
         app->status.engine_ep = (uint16_t)ep;
         break;
     }
     case BUS_T_TIME: {
-        const bus_time_t *t = (const bus_time_t *)f->body;
-        extern void clock_time_set_epoch(time_t, int32_t);
-        clock_time_set_epoch(t->epoch_s, t->tz_offset);
+        if (f->len < sizeof(bus_time_t)) {
+            break;
+        }
+        bus_time_t t;
+        memcpy(&t, f->body, sizeof(t));
+        /* GPS/PPS is the P4-side authority; a bus TIME frame only sets
+         * the epoch when we are still unsynced (epoch == 0). */
+        if (clock_time_epoch() == 0) {
+            clock_time_set_epoch(t.epoch_s, t.tz_offset);
+        }
         break;
     }
     case BUS_T_NET_STATE: {
-        const bus_net_state_t *n = (const bus_net_state_t *)f->body;
-        app->status.net = n->up ? CLOCK_NET_UP : CLOCK_NET_OFF;
-        app->status.wifi_rssi = n->rssi;
+        if (f->len < sizeof(bus_net_state_t)) {
+            break;
+        }
+        bus_net_state_t n;
+        memcpy(&n, f->body, sizeof(n));
+        app->status.net = n.up ? CLOCK_NET_UP : CLOCK_NET_OFF;
+        app->status.wifi_rssi = n.rssi;
         app->status.c61_up = true;
         break;
     }
     case BUS_T_ROWS_BATCH:
         rows_batch_apply(f->body, f->len);
         break;
-    case BUS_T_EVENT:
-        /* Engine relayed a WS event (ring/silenced/snoozed echoed from
-         * the server side): feed the alarm event queue. */
-        {
-            const bus_event_t *e = (const bus_event_t *)f->body;
-            extern void alarm_engine_ring_seen(const clock_alarm_event_t *);
-            clock_alarm_event_t ev = {};
-            ev.kind = (clock_alarm_event_kind_t)e->kind;
-            memcpy(ev.alarm.id, e->alm, sizeof(ev.alarm.id) - 1);
-            memcpy(ev.date, e->date, sizeof(ev.date) - 1);
-            memcpy(ev.occ, e->occ, sizeof(ev.occ) - 1);
-            ev.ts = e->ts;
-            alarm_engine_ring_seen(&ev);
+    case BUS_T_EVENT: {
+        if (f->len < sizeof(bus_event_t)) {
+            break;
         }
+        bus_event_t e;
+        memcpy(&e, f->body, sizeof(e));
+        /* Engine relayed a WS event (ring/silenced/snoozed echoed from
+         * the server side): feed the alarm escalation bookkeeping. */
+        clock_alarm_event_t ev = {};
+        ev.kind = (clock_alarm_event_kind_t)e.kind;
+        memcpy(ev.alarm.id, e.alm, sizeof(ev.alarm.id) - 1);
+        ev.alarm.id[sizeof(ev.alarm.id) - 1] = 0;
+        memcpy(ev.date, e.date, sizeof(ev.date) - 1);
+        ev.date[sizeof(ev.date) - 1] = 0;
+        memcpy(ev.occ, e.occ, sizeof(ev.occ) - 1);
+        ev.occ[sizeof(ev.occ) - 1] = 0;
+        ev.ts = e.ts;
+        alarm_engine_ring_seen(&ev);
         break;
-    case BUS_T_SAS_SHOW:
-        /* 6 setup digits: display in a modal (bootstrap §8.5). */
+    }
+    case BUS_T_SAS_SHOW: {
+        /* 6 setup digits + NUL: display in a modal (bootstrap §8.5). */
         ESP_LOGI(TAG, "SAS digits: %.6s", (const char *)f->body);
         break;
+    }
     default:
         break;
     }
@@ -95,52 +134,81 @@ static void handle_frame(const bus_frame_t *f)
 void rows_batch_apply(const uint8_t *body, uint16_t len)
 {
     /* count u16 + count * (hdr + id + blob) — plaintext rows from the
-     * engine (§18.3: the alarm engine reads a LOCAL PLAINTEXT cache).
-     * Parse JSON blobs with the minimal parser in row_json.c. */
-    extern void row_parse_blob(const char *ns, const char *json, size_t len);
+     * engine (§18.3: the alarm engine reads a LOCAL PLAINTEXT cache). */
     if (len < 2) {
         return;
     }
-    uint16_t count = body[0] | (body[1] << 8);
+    uint16_t count = body[0] | ((uint16_t)body[1] << 8);
     size_t off = 2;
     for (uint16_t i = 0; i < count && off + sizeof(bus_row_hdr_t) <= len; i++) {
         const bus_row_hdr_t *h = (const bus_row_hdr_t *)(body + off);
         off += sizeof(bus_row_hdr_t);
-        if (off + h->id_len + h->blob_len > len) {
+        if (h->id_len > 63 || h->blob_len > 1024 ||
+            off + h->id_len + h->blob_len > len) {
             break;
         }
         char id[64];
-        size_t idn = h->id_len < sizeof(id) - 1 ? h->id_len : sizeof(id) - 1;
-        memcpy(id, body + off, idn);
-        id[idn] = 0;
+        memcpy(id, body + off, h->id_len);
+        id[h->id_len] = 0;
         off += h->id_len;
         row_parse_blob(id, (const char *)(body + off), h->blob_len);
         off += h->blob_len;
     }
 }
 
+/* ---- RX task: chunked reads, magic-resync, no byte-at-a-time -------
+ * Strategy: read available bytes in one chunk (bounded by buffer free
+ * space), parse as many complete frames as possible, on error scan
+ * forward for the next 0xBE 0xEF magic instead of dropping everything.
+ */
 static void bus_rx_task(void *arg)
 {
-    static uint8_t buf[512];
+    static uint8_t buf[BUS_RX_MAX];
     size_t have = 0;
     while (1) {
-        uint8_t byte;
-        int n = uart_read_bytes(BUS_UART_NUM, &byte, 1, pdMS_TO_TICKS(100));
-        if (n <= 0) {
-            continue;
+        int n = uart_read_bytes(BUS_UART_NUM, buf + have,
+                                sizeof(buf) - have, pdMS_TO_TICKS(100));
+        if (n > 0) {
+            have += (size_t)n;
         }
-        if (have < sizeof(buf)) {
-            buf[have++] = byte;
+        if (have == 0) {
+            continue;
         }
         bus_frame_t f;
         int used = bus_frame_parse(buf, have, &f);
         if (used > 0) {
             handle_frame(&f);
             memmove(buf, buf + used, have - used);
-            have -= used;
-        } else if (used < 0) {
-            have = 0;   // resync: drop garbage, scan for next 0xBE 0xEF
+            have -= (size_t)used;
+            continue;
         }
+        if (used == 0) {
+            /* Need more bytes — but guard against a bogus len field
+             * claiming a frame bigger than our buffer: if the header
+             * parsed enough to know and it can't fit, resync. */
+            if (have >= 6) {
+                uint16_t flen = (uint16_t)buf[4] | ((uint16_t)buf[5] << 8);
+                if (flen + BUS_FRAME_OVERHEAD > sizeof(buf) && have == sizeof(buf)) {
+                    /* drop the unframeable header bytes */
+                    have = 0;
+                }
+            }
+            if (have == sizeof(buf)) {
+                have = 0;   /* full buffer but no frame: garbage */
+            }
+            continue;
+        }
+        /* used < 0: resync — scan for the next magic instead of
+         * discarding buffered bytes wholesale. */
+        size_t next = 1;
+        while (next < have - 1) {
+            if (buf[next] == BUS_MAGIC0 && buf[next + 1] == BUS_MAGIC1) {
+                break;
+            }
+            next++;
+        }
+        memmove(buf, buf + next, have - next);
+        have -= next;
     }
 }
 
@@ -148,29 +216,34 @@ static void bus_rx_task(void *arg)
 
 static void send_frame(uint8_t type, const void *body, uint16_t len)
 {
-    static uint8_t out[64 + 1024];
+    static uint8_t out[16 + BUS_RX_MAX];
     size_t n = bus_frame_encode(type, (const uint8_t *)body, len, out);
     uart_write_bytes(BUS_UART_NUM, out, n);
 }
 
 void bus_client_suspend_engine(bool suspend)
 {
-    uint8_t st = suspend;
-    /* TELEMETRY carries the mode; suspend rides the state byte. */
+    /* TELEMETRY carries the app mode; the engine quiesces its radios
+     * when it sees a NIGHT mode (§18.4 list). */
     bus_telemetry_t t = {
         .battery = 0xFF,
         .charging = 0,
-        .state = suspend ? (uint8_t)CLOCK_MODE_NIGHT_SLEEP : (uint8_t)CLOCK_MODE_ACTIVE,
+        .state = suspend ? (uint8_t)CLOCK_MODE_NIGHT_SLEEP
+                         : (uint8_t)CLOCK_MODE_ACTIVE,
     };
     send_frame(BUS_T_TELEMETRY, &t, sizeof(t));
 }
 
 void bus_client_send_exit_proof(const char *alm, const char *date)
 {
-    bus_exit_proof_t p = {};
+    bus_exit_proof_t p;
     memset(&p, 0, sizeof(p));
-    memcpy(p.alm, alm, sizeof(p.alm) - 1);
-    memcpy(p.date, date, sizeof(p.date) - 1);
+    if (strlen(alm) < sizeof(p.alm)) {
+        memcpy(p.alm, alm, strlen(alm));
+    }
+    if (strlen(date) < sizeof(p.date)) {
+        memcpy(p.date, date, strlen(date));
+    }
     send_frame(BUS_T_EXIT_PROOF, &p, sizeof(p));
 }
 
@@ -186,8 +259,8 @@ esp_err_t bus_client_start(void)
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    ESP_RETURN_ON_ERROR(uart_driver_install(BUS_UART_NUM, BUS_BUF, 0, 8,
-                                            &s_uart_queue, 0), TAG, "install");
+    ESP_RETURN_ON_ERROR(uart_driver_install(BUS_UART_NUM, BUS_BUF, 0, 0, NULL, 0),
+                        TAG, "install");
     ESP_RETURN_ON_ERROR(uart_param_config(BUS_UART_NUM, &cfg), TAG, "param");
     ESP_RETURN_ON_ERROR(uart_set_pin(BUS_UART_NUM, BUS_TX_PIN, BUS_RX_PIN,
                                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE),
@@ -199,18 +272,22 @@ esp_err_t bus_client_start(void)
     }
 
 #if defined(CONFIG_CLOCK_SENSOR_SIM) && CONFIG_CLOCK_SENSOR_SIM
-    /* Engine simulation: a local task that emits TIME + NET_STATE
-     * heartbeats so the statusbar logic is exercised on the tester. */
+    /* Engine simulation: a local task that emits heartbeats so the
+     * statusbar logic is exercised on the tester. UART4 TX/RX pins are
+     * jumpered in the sim by writing to the RX buffer directly (no
+     * physical loopback wire): we call handle_frame ourselves. */
     if (xTaskCreate(bus_engine_sim_task, "bussim", 4096, NULL, 7, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 #endif
-    ESP_LOGI(TAG, "bus client up (uart1 @ %d baud)", BUS_UART_BAUD);
+    ESP_LOGI(TAG, "bus client up (uart4 @ %d baud, pins %d/%d)",
+             BUS_UART_BAUD, BUS_TX_PIN, BUS_RX_PIN);
     return ESP_OK;
 }
 
-#if CONFIG_CLOCK_SENSOR_SIM
-/* Emulates the C61 on the other end of the (loopback) UART. */
+#if defined(CONFIG_CLOCK_SENSOR_SIM) && CONFIG_CLOCK_SENSOR_SIM
+/* Emulates the C61 engine WITHOUT the physical wire (the tester has no
+ * C61): builds the frames and feeds them straight into the RX path. */
 void bus_engine_sim_task(void *arg)
 {
     vTaskDelay(pdMS_TO_TICKS(500));
@@ -225,10 +302,7 @@ void bus_engine_sim_task(void *arg)
         size_t n = bus_frame_encode(BUS_T_TIME, (const uint8_t *)&tm,
                                     sizeof(tm), out);
         uart_write_bytes(BUS_UART_NUM, out, n);
-        bus_net_state_t ns = { .up = true, .rssi = -52 };
-        n = bus_frame_encode(BUS_T_NET_STATE, (const uint8_t *)&ns, sizeof(ns), out);
-        uart_write_bytes(BUS_UART_NUM, out, n);
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
 #endif

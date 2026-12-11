@@ -1,13 +1,19 @@
 /*
  * ld6003.c — LD6003 mmWave radar on UART3 @115200 (IO18/19). Streams
- * presence/heart-rate JSON-ish frames; we extract presence + BPM.
+ * presence/heart-rate frames; we extract presence + BPM with a strict
+ * key:value scanner (find the key token, then the ':' after it, then
+ * the integer after the ':' — the old "atoi(p+8)" style skipped the
+ * colon and always parsed 0).
  *
  * SPDX-License-Identifier: GPL-3.0
  */
 
 #include <string.h>
 #include <stdlib.h>
+#include <stdbool.h>
+#include <ctype.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <driver/uart.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -19,6 +25,11 @@
 static const char *TAG = "ld6003";
 
 #define LD6003_UART UART_NUM_3
+
+/* Silent-gap timeout: if no line completed for 3 s, the radar is
+ * considered disconnected (honest disconnected reporting). */
+#define LD6003_SILENT_MS 3000
+static int64_t s_last_line_us;
 
 void ld6003_init(void)
 {
@@ -36,32 +47,73 @@ void ld6003_init(void)
                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
 }
 
-/* Frames look like: {"present":1,"hr":62} or proprietary ASCII. We do a
- * tolerant scan for "present" and "hr" tokens followed by digits. */
+/* Find `"key"` then the integer after the following ':'. Returns true
+ * and writes the value; false when not found. */
+static bool scan_key_int(const char *line, const char *key, long *out)
+{
+    char pat[16];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(line, pat);
+    if (!p) {
+        return false;
+    }
+    p = strchr(p + strlen(pat), ':');
+    if (!p) {
+        return false;
+    }
+    p++;
+    while (*p == ' ') {
+        p++;
+    }
+    if (!isdigit((unsigned char)*p) && *p != '-') {
+        return false;
+    }
+    *out = strtol(p, NULL, 10);
+    return true;
+}
+
 void ld6003_poll(clock_sensors_t *sn)
 {
     static char line[96];
     static size_t ln;
-    uint8_t ch;
-    while (uart_read_bytes(LD6003_UART, &ch, 1, 0) > 0) {
-        if (ch == '\n' || ch == '}') {
-            line[ln] = 0;
-            ln = 0;
-            char *p = strstr(line, "present");
-            if (p) {
-                sn->presence = atoi(p + 8) == 1;
-                sn->ld6003_connected = true;
-            }
-            p = strstr(line, "hr");
-            if (p) {
-                int hr = atoi(p + 3);
-                sn->heart_rate_bpm = (uint8_t)(hr > 0 && hr < 255 ? hr : 0);
-                sn->hr_valid = sn->heart_rate_bpm > 0;
-            }
-            continue;
+    uint8_t rx[32];
+    bool got_any = false;
+    while (true) {
+        int n = uart_read_bytes(LD6003_UART, rx, sizeof(rx), 0);
+        if (n <= 0) {
+            break;
         }
-        if (ln < sizeof(line) - 1 && ch >= ' ') {
-            line[ln++] = ch;
+        got_any = true;
+        for (int i = 0; i < n; i++) {
+            char ch = (char)rx[i];
+            if (ch == '\n' || ch == '}') {
+                line[ln] = 0;
+                ln = 0;
+                long v = 0;
+                if (scan_key_int(line, "present", &v)) {
+                    sn->presence = v == 1;
+                    sn->ld6003_connected = true;
+                    s_last_line_us = esp_timer_get_time();
+                }
+                if (scan_key_int(line, "hr", &v)) {
+                    sn->heart_rate_bpm = (uint8_t)(v > 0 && v < 255 ? v : 0);
+                    sn->hr_valid = sn->heart_rate_bpm > 0;
+                }
+                continue;
+            }
+            if (ln < sizeof(line) - 1 && ch >= ' ') {
+                line[ln++] = ch;
+            }
         }
+    }
+    /* Disconnect detection: bytes arriving but no complete line for a
+     * while, or nothing at all after the first-ever frame: after a 3 s
+     * silent gap with no parseable line, mark disconnected. */
+    (void)got_any;
+    if (s_last_line_us != 0 &&
+        esp_timer_get_time() - s_last_line_us > (int64_t)LD6003_SILENT_MS * 1000) {
+        sn->ld6003_connected = false;
+        sn->presence = false;
+        sn->hr_valid = false;
     }
 }

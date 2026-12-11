@@ -47,16 +47,30 @@ else()
         ws_frame.c
         ota_engine.c
         setup_channel.c
+        ws_client.c
         bus_proto.c
         )
 endif()
 
-idf_component_register(
-    SRCS ${app_sources}
-    INCLUDE_DIRS "include" "private"
-    REQUIRES nvs_flash esp_timer
-    PRIV_REQUIRES nvs_flash esp_netif esp_event driver esp_driver_mcpwm esp_timer
-        esp_driver_uart esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_driver_ledc
-        esp_driver_rmt esp_lcd esp_rom esp_wifi mbedtls lwip esp_http_client esp-tls
-        esp_lvgl_port esp_lcd_st7701 esp_lcd_touch_gt911 led_strip
-)
+if("$ENV{IDF_TARGET}" STREQUAL "esp32c61")
+    # ---- C61 engine personality ----
+    idf_component_register(
+        SRCS ${app_sources}
+        INCLUDE_DIRS "include" "private"
+        REQUIRES nvs_flash esp_timer
+        PRIV_REQUIRES nvs_flash esp_netif esp_event esp_timer
+            esp_driver_uart esp_rom esp_wifi mbedtls lwip
+            esp_http_client esp-tls esp_websocket_client
+    )
+else()
+    # ---- P4 app / S3 tester personality ----
+    idf_component_register(
+        SRCS ${app_sources}
+        INCLUDE_DIRS "include" "private"
+        REQUIRES nvs_flash esp_timer
+        PRIV_REQUIRES nvs_flash esp_netif esp_event driver esp_driver_mcpwm
+            esp_driver_uart esp_driver_i2c esp_driver_i2s esp_driver_gpio
+            esp_driver_ledc esp_driver_rmt esp_lcd esp_rom esp_wifi mbedtls lwip
+            esp_lvgl_port esp_lcd_st7701 esp_lcd_touch_gt911 led_strip
+    )
+endif()

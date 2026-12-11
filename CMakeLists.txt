@@ -5,11 +5,10 @@ cmake_minimum_required(VERSION 3.16)
 #   esp32c61 — network + crypto engine
 #   esp32s3  — tester (sensor simulation + protocol conformance)
 #
-# The target is chosen with -DTARGET=... (idf.py -DSDKCONFIG_DEFAULTS...)
-# plus per-target "sdkconfig.<target>" files. CI builds all three.
+# All application/engine code lives in main/ and is selected there via
+# Kconfig (CONFIG_CLOCK_ENGINE_BUILD, CONFIG_CLOCK_SENSOR_SIM). The
+# target comes from IDF_TARGET (per-target sdkconfig.<target> files).
 
-# Project target selection: honour $TARGET, else the IDF_TARGET env var,
-# else fall back to esp32p4 (the production app).
 if(NOT DEFINED TARGET)
     if(DEFINED ENV{IDF_TARGET})
         set(TARGET $ENV{IDF_TARGET})
@@ -18,29 +17,9 @@ if(NOT DEFINED TARGET)
     endif()
 endif()
 
-set(EXTRA_COMPONENT_DIRS "")
-if("${TARGET}" STREQUAL "esp32p4")
-    list(APPEND EXTRA_COMPONENT_DIRS ${CMAKE_CURRENT_LIST_DIR}/components/clock_app
-                                     ${CMAKE_CURRENT_LIST_DIR}/components/sensors
-                                     ${CMAKE_CURRENT_LIST_DIR}/components/sim_hw)
-elseif("${TARGET}" STREQUAL "esp32s3")
-    # tester: same application sources, S3 pins, simulated sensors + emulated display
-    list(APPEND EXTRA_COMPONENT_DIRS ${CMAKE_CURRENT_LIST_DIR}/components/clock_app
-                                     ${CMAKE_CURRENT_LIST_DIR}/components/sensors
-                                     ${CMAKE_CURRENT_LIST_DIR}/components/sim_hw)
-elseif("${TARGET}" STREQUAL "esp32c61")
-    # engine: no app, no sensors, no display components
-    list(APPEND EXTRA_COMPONENT_DIRS ${CMAKE_CURRENT_LIST_DIR}/components/clock_app)
-else()
+if(NOT "${TARGET}" MATCHES "^(esp32p4|esp32c61|esp32s3)$")
     message(FATAL_ERROR "Unknown TARGET '${TARGET}' (expected esp32p4 / esp32c61 / esp32s3)")
 endif()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(clock)
-
-# Warnings are errors for our own components only (not for managed deps)
-foreach(comp clock_app sensors sim_hw)
-    if(TARGET __idf_${comp})
-        target_compile_options(__idf_${comp} PRIVATE -Wall -Wextra -Werror)
-    endif()
-endforeach()

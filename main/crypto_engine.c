@@ -55,9 +55,12 @@ out:
 static void derive_subkeys(void)
 {
     psa_crypto_init();
-    if (hkdf_info("clock-v5/K_data", s_k_data) != PSA_SUCCESS ||
-        hkdf_info("clock-v5/K_c2u", s_k_c2u) != PSA_SUCCESS) {
-        ESP_LOGE(TAG, "HKDF failure");
+    psa_status_t st = hkdf_info("clock-v5/K_data", s_k_data);
+    if (st != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "HKDF K_data failed: %ld — subkeys invalid", (long)st);
+    }
+    if (hkdf_info("clock-v5/K_c2u", s_k_c2u) != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "HKDF K_c2u failed — subkeys invalid");
     }
 }
 
@@ -93,6 +96,21 @@ bool crypto_engine_provisioned(void)
 uint32_t crypto_engine_epoch(void)
 {
     return s_ep;
+}
+
+void crypto_engine_set_epoch(uint32_t ep)
+{
+    if (ep == s_ep) {
+        return;
+    }
+    s_ep = ep;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u32(h, NVS_EP, ep);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGI(TAG, "epoch -> %u", ep);
 }
 
 /* AAD builders (§6 / §10) ----------------------------------------------- */
@@ -232,14 +250,21 @@ void crypto_engine_occ_hex(const char *alm, const char *date, char out[17])
 
     uint8_t mac[32] = { 0 };
     psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
-    psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_SIGN_HASH);
+    /* psa_mac_compute requires SIGN_MESSAGE (SIGN_HASH is rejected by
+     * the slot policy) — fixed per audit #1. */
+    psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_SIGN_MESSAGE);
     psa_set_key_algorithm(&attrs, PSA_ALG_HMAC(PSA_ALG_SHA_256));
     psa_set_key_type(&attrs, PSA_KEY_TYPE_HMAC);
     psa_key_id_t kid = 0;
-    if (psa_import_key(&attrs, s_k_c2u, 32, &kid) == PSA_SUCCESS) {
+    psa_status_t st = psa_import_key(&attrs, s_k_c2u, 32, &kid);
+    if (st == PSA_SUCCESS) {
         size_t ml = 0;
-        psa_mac_compute(kid, PSA_ALG_HMAC(PSA_ALG_SHA_256), msg, m, mac, sizeof(mac), &ml);
+        st = psa_mac_compute(kid, PSA_ALG_HMAC(PSA_ALG_SHA_256), msg, m,
+                             mac, sizeof(mac), &ml);
         psa_destroy_key(kid);
+    }
+    if (st != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "occ HMAC failed: %ld", (long)st);
     }
     static const char hex[] = "0123456789abcdef";
     for (int i = 0; i < 8; i++) {

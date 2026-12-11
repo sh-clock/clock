@@ -20,6 +20,8 @@
 #include "clock_model.h"
 #include "sensor_hal.h"
 
+static void ramp_task_decl(void *arg);
+
 static const char *TAG = "audio";
 
 static i2s_chan_handle_t s_tx;
@@ -53,7 +55,14 @@ esp_err_t sensor_hal_audio_init(void)
         .mode = GPIO_MODE_OUTPUT,
     };
     gpio_config(&io);
-    gpio_set_level(SENSOR_HAL_AMP_SD, 0);   // shutdown (active high)
+    /* AMP_SD is active-HIGH shutdown: keep HIGH (amp off) at boot so
+     * the speaker is not live until an alarm ramps. */
+    gpio_set_level(SENSOR_HAL_AMP_SD, 1);
+    /* The ramp task synthesizes the alarm tone; it must run for any
+     * sound to be produced (audit: it was never started). */
+    if (xTaskCreate(ramp_task_decl, "ramp", 4096, NULL, 8, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
     return ESP_OK;
 }
 
@@ -63,16 +72,16 @@ void sensor_hal_alarm_ramp_start(void)
     s_target_pct = CONFIG_CLOCK_ALARM_VOLUME_MAX;
     s_ramp_seconds = CONFIG_CLOCK_ALARM_RAMP_SECONDS;
     s_ramping = true;
-    gpio_set_level(SENSOR_HAL_AMP_SD, 0);   // enable
+    gpio_set_level(SENSOR_HAL_AMP_SD, 0);   // LOW = amp active
 }
 
 void sensor_hal_alarm_ramp_stop(void)
 {
     s_ramping = false;
-    gpio_set_level(SENSOR_HAL_AMP_SD, 1);   // shutdown
+    gpio_set_level(SENSOR_HAL_AMP_SD, 1);   // HIGH = shutdown
 }
 
-static void ramp_task(void *arg)
+static void ramp_task_decl(void *arg)
 {
     static int16_t samples[256];
     while (1) {
@@ -99,7 +108,4 @@ static void ramp_task(void *arg)
     }
 }
 
-void audio_hw_start_task(void)
-{
-    xTaskCreate(ramp_task, "ramp", 4096, NULL, 8, NULL);
-}
+

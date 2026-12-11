@@ -3,9 +3,13 @@
  *
  * Fires from the LOCAL plaintext row cache; never blocks on the engine
  * or the network (L4). Handles: weekly/once scheduling, the 05:00
- * client floor, last_fired self-suppression for "once" alarms,
- * require_exit escalation (5 min rings until exit_proof or the 360 min
- * cap), and emits ring/silenced/snoozed/missed events to the bus.
+ * client floor, last_fired self-suppression ("date <= last_fired" per
+ * §11), require_exit escalation (5 min re-rings until exit_proof or
+ * the 360 min cap), snooze (correctly re-armed, survives midnight and
+ * row refresh), and emits ring/silenced/snoozed/missed events.
+ *
+ * All cache mutations happen under the cache lock via targeted setters
+ * (no more full-cache replaces from stale snapshots — audit defect #9).
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -25,19 +29,7 @@
 
 static const char *TAG = "alarm";
 
-/* ---- date helpers (UTC-unaware: engine time + fixed home-TZ offset) ---- */
-
-static uint16_t date_pack(int y, int m, int d)
-{
-    return (uint16_t)(((y - 2000) << 9) | (m << 5) | d);
-}
-
-static void date_unpack(uint16_t p, int *y, int *m, int *d)
-{
-    *y = 2000 + ((p >> 9) & 0x7F);
-    *m = (p >> 5) & 0x0F;
-    *d = p & 0x1F;
-}
+/* ---- date helpers (fixed home-TZ offset; no DST) --------------------- */
 
 /* tm_wday: 0=Sunday. Clock alarm days: bit0=Mon .. bit6=Sun. */
 static uint8_t day_bit_from_wday(int wday)
@@ -46,13 +38,22 @@ static uint8_t day_bit_from_wday(int wday)
     return (uint8_t)(1u << ((wday + 6) % 7));
 }
 
-/* ---- occurrence (§10): occ = hex16 of HMAC-SHA256(K_c2u, "occ:" ||
- * alm_id || ":" || YYYY-MM-DD)[0:8]. The C61 computes it (it holds
- * K_c2u); the P4's engine never needs the key — it relays alm+date. ---- */
+/* ---- engine state ------------------------------------------------------ */
+
+#define ALARM_QUEUE_DEPTH 16
+#define ESCALATION_SLOTS  12          /* == CLOCK_ALARM_MAX: every alarm */
 
 typedef struct {
-    clock_alarm_event_t events[4];
+    char alm[48];
+    char date[11];
+    uint32_t first_ring_ts;
+    uint32_t last_ring_ts;    // 5-minute re-ring
+    bool active;
+} escalation_t;
+
+typedef struct {
     QueueHandle_t queue;
+    escalation_t esc[ESCALATION_SLOTS];
 } alarm_engine_t;
 
 static alarm_engine_t g_eng;
@@ -60,32 +61,30 @@ static alarm_engine_t g_eng;
 static void emit(clock_alarm_event_kind_t kind, const clock_alarm_t *a,
                  const char *date, uint32_t ts)
 {
-    clock_alarm_event_t ev = {
-        .kind = kind,
-        .alarm = *a,
-        .ts = ts,
-    };
-    strncpy(ev.occ, "", sizeof(ev.occ) - 1);
-    if (date) {
-        strncpy(ev.date, date, sizeof(ev.date) - 1);
-        ev.date[sizeof(ev.date) - 1] = 0;
+    clock_alarm_event_t ev = {};
+    ev.kind = kind;
+    ev.alarm = *a;
+    ev.ts = ts;
+    ev.occ[0] = 0;
+    if (date && strlen(date) < sizeof(ev.date)) {
+        memcpy(ev.date, date, strlen(date));
     }
     if (g_eng.queue) {
-        xQueueSend(g_eng.queue, &ev, 0);   // non-blocking: UI must never stall
+        if (xQueueSend(g_eng.queue, &ev, 0) != pdTRUE) {
+            /* Queue full: log loudly — a dropped RING means a silent
+             * alarm (audit defect #10). */
+            ESP_LOGE(TAG, "event queue full, DROPPED kind=%u alm=%s",
+                     (unsigned)kind, a->id);
+        }
     }
 }
 
-/* Ring events carry the occurrence date so the C61 can fold it into the
- * WS event's occ. The C61 owns the HMAC; the P4 supplies the pieces. */
 static void ring(const clock_alarm_t *a, const char *date, uint32_t ts)
 {
     emit(CLOCK_ALARM_RING, a, date, ts);
 }
 
-/* ---- the scheduler tick ------------------------------------------------
- * Called once per second from the PPS-disciplined time source, aligned
- * to the top of the local second (with the draw-ahead lead applied).
- * -------------------------------------------------------------------- */
+/* ---- scheduler tick ---------------------------------------------------- */
 
 static void schedule_tick(void)
 {
@@ -108,14 +107,17 @@ static void schedule_tick(void)
         if (a->hh < 5) {
             continue;
         }
-        /* last_fired suppression (engine-side, §11) */
-        if (a->last_fired_date[0] && strcmp(a->last_fired_date, today) == 0) {
+        /* last_fired suppression, §11: "suppresses while
+         * date <= last_fired" — lexicographic ISO date compare is
+         * chronological. */
+        if (a->last_fired_date[0] && strcmp(today, a->last_fired_date) <= 0) {
             continue;
         }
         bool fire = false;
         if (a->kind == CLOCK_ALARM_ONCE) {
-            int y, m, d;
-            date_unpack(a->date_packed, &y, &m, &d);
+            int y = 2000 + ((a->date_packed >> 9) & 0x7F);
+            int m = (a->date_packed >> 5) & 0x0F;
+            int d = a->date_packed & 0x1F;
             char date[11];
             snprintf(date, sizeof(date), "%04d-%02d-%02d", y, m, d);
             if (strcmp(date, today) == 0 && tmv.tm_hour == a->hh &&
@@ -133,37 +135,22 @@ static void schedule_tick(void)
                      a->id, tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
                      tmv.tm_hour, tmv.tm_min);
             ring(a, today, (uint32_t)now);
-            /* Record suppression locally: survives reboot via NVS mirror
-             * (alarm_state_save below). */
-            size_t tdn = strlen(today);
-            memcpy(alarms[i].last_fired_date, today,
-                   tdn < sizeof(alarms[i].last_fired_date)
-                   ? tdn : sizeof(alarms[i].last_fired_date) - 1);
-            alarms[i].last_fired_date[tdn < sizeof(alarms[i].last_fired_date)
-                                      ? tdn : sizeof(alarms[i].last_fired_date) - 1] = 0;
-            clock_row_cache_replace(alarms, n);
-            alarm_state_save(alarms, n);
+            /* Suppression: targeted update under the cache lock (never a
+             * full-cache replace that could revert concurrent row edits). */
+            clock_row_cache_set_last_fired(a->id, today);
+            alarm_state_save(a->id, today);
         }
     }
 }
 
-/* Escalation state for require_exit alarms currently ringing. */
-typedef struct {
-    char alm[48];
-    char date[11];
-    uint32_t first_ring_ts;
-    uint32_t last_ring_ts;    // 5-minute re-ring
-    bool active;
-} escalation_t;
-
-static escalation_t g_esc[4];
+/* ---- escalation (§11: 5-min re-ring, 360-min cap -> MISSED) ------------- */
 
 void alarm_engine_notify_exit_proof(const char *alm, const char *date)
 {
-    for (int i = 0; i < 4; i++) {
-        if (g_esc[i].active && strcmp(g_esc[i].alm, alm) == 0 &&
-            strcmp(g_esc[i].date, date) == 0) {
-            g_esc[i].active = false;
+    for (int i = 0; i < ESCALATION_SLOTS; i++) {
+        if (g_eng.esc[i].active && strcmp(g_eng.esc[i].alm, alm) == 0 &&
+            strcmp(g_eng.esc[i].date, date) == 0) {
+            g_eng.esc[i].active = false;
             ESP_LOGI(TAG, "exit proof accepted for %s", alm);
         }
     }
@@ -176,14 +163,25 @@ void alarm_engine_silence(const char *alm)
     for (size_t i = 0; i < n; i++) {
         if (strcmp(alarms[i].id, alm) == 0 && !alarms[i].require_exit) {
             emit(CLOCK_ALARM_SILENCED, &alarms[i], NULL, (uint32_t)clock_time_epoch());
-            for (int j = 0; j < 4; j++) {
-                if (g_esc[j].active && strcmp(g_esc[j].alm, alm) == 0) {
-                    g_esc[j].active = false;
+            for (int j = 0; j < ESCALATION_SLOTS; j++) {
+                if (g_eng.esc[j].active && strcmp(g_eng.esc[j].alm, alm) == 0) {
+                    g_eng.esc[j].active = false;
                 }
             }
         }
     }
 }
+
+/* Snooze: re-ring in `minutes` minutes. Survives midnight (computed as an
+ * absolute local-time re-ring, not hh/mm arithmetic) and survives row
+ * refreshes (the snooze state is engine-local, not stored in the row). */
+typedef struct {
+    char alm[48];
+    uint32_t re_ring_ts;      /* absolute epoch (UTC) when to ring again */
+    bool active;
+} snooze_t;
+
+static snooze_t g_snooze[CLOCK_ALARM_MAX];
 
 void alarm_engine_snooze(const char *alm, uint16_t minutes)
 {
@@ -192,45 +190,86 @@ void alarm_engine_snooze(const char *alm, uint16_t minutes)
     for (size_t i = 0; i < n; i++) {
         if (strcmp(alarms[i].id, alm) == 0 && !alarms[i].require_exit) {
             emit(CLOCK_ALARM_SNOOZED, &alarms[i], NULL, (uint32_t)clock_time_epoch());
-            /* Snooze = re-ring in `minutes`: shift hh/mm forward on the
-             * in-memory copy; the phone owns the row, we just schedule. */
-            uint16_t mins = alarms[i].hh * 60 + alarms[i].mm + minutes;
-            alarms[i].hh = (mins / 60) % 24;
-            alarms[i].mm = mins % 60;
-            /* Clear today's suppression so the shifted time can fire. */
-            alarms[i].last_fired_date[0] = '\0';
+            for (int j = 0; j < CLOCK_ALARM_MAX; j++) {
+                if (!g_snooze[j].active || strcmp(g_snooze[j].alm, alm) == 0) {
+                    size_t aln = strlen(alm);
+                    if (aln >= sizeof(g_snooze[j].alm)) {
+                        aln = sizeof(g_snooze[j].alm) - 1;
+                    }
+                    memcpy(g_snooze[j].alm, alm, aln);
+                    g_snooze[j].alm[aln] = 0;
+                    g_snooze[j].re_ring_ts =
+                        (uint32_t)clock_time_epoch() + (uint32_t)minutes * 60;
+                    g_snooze[j].active = true;
+                    ESP_LOGI(TAG, "snoozed %s for %u min", alm, minutes);
+                    break;
+                }
+            }
         }
     }
-    clock_row_cache_replace(alarms, n);
 }
 
-/* Called once a second after the schedule tick: drives re-rings and
- * escalation cap. */
+static void snooze_tick(void)
+{
+    uint32_t now = (uint32_t)clock_time_epoch();
+    for (int j = 0; j < CLOCK_ALARM_MAX; j++) {
+        if (!g_snooze[j].active) {
+            continue;
+        }
+        /* Absolute compare — a backward time step re-arms safely
+         * instead of firing immediately (or never). */
+        if (now >= g_snooze[j].re_ring_ts) {
+            g_snooze[j].active = false;
+            clock_alarm_t alarms[CLOCK_ALARM_MAX];
+            size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+            for (size_t k = 0; k < n; k++) {
+                if (strcmp(alarms[k].id, g_snooze[j].alm) == 0) {
+                    char date[11];
+                    time_t local = (time_t)now + clock_time_tz_offset();
+                    struct tm tmv;
+                    localtime_r(&local, &tmv);
+                    strftime(date, sizeof(date), "%Y-%m-%d", &tmv);
+                    ring(&alarms[k], date, now);
+                }
+            }
+        }
+    }
+}
+
 static void escalation_tick(void)
 {
     uint32_t now = (uint32_t)clock_time_epoch();
-    for (int i = 0; i < 4; i++) {
-        if (!g_esc[i].active) {
+    for (int i = 0; i < ESCALATION_SLOTS; i++) {
+        if (!g_eng.esc[i].active) {
             continue;
         }
-        if (now - g_esc[i].last_ring_ts >= 5 * 60) {
-            if (now - g_esc[i].first_ring_ts >= 360 * 60) {  // ESCALATION_MAX_MINUTES
-                g_esc[i].active = false;
+        /* Time may step backwards (GPS resync). Skip this tick when the
+         * delta is implausible instead of misfiring (audit defect #12). */
+        if (now < g_eng.esc[i].last_ring_ts) {
+            g_eng.esc[i].last_ring_ts = now;
+            continue;
+        }
+        uint32_t since_last = now - g_eng.esc[i].last_ring_ts;
+        uint32_t since_first = now - g_eng.esc[i].first_ring_ts;
+        if (since_last >= 5 * 60) {
+            if (since_first >= 360 * 60) {   // ESCALATION_MAX_MINUTES
+                g_eng.esc[i].active = false;
                 clock_alarm_t alarms[CLOCK_ALARM_MAX];
                 size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
                 for (size_t k = 0; k < n; k++) {
-                    if (strcmp(alarms[k].id, g_esc[i].alm) == 0) {
-                        emit(CLOCK_ALARM_MISSED, &alarms[k], g_esc[i].date, now);
-                        ESP_LOGW(TAG, "escalation cap reached, missed: %s", g_esc[i].alm);
+                    if (strcmp(alarms[k].id, g_eng.esc[i].alm) == 0) {
+                        emit(CLOCK_ALARM_MISSED, &alarms[k], g_eng.esc[i].date, now);
+                        ESP_LOGW(TAG, "escalation cap reached, missed: %s",
+                                 g_eng.esc[i].alm);
                     }
                 }
             } else {
-                g_esc[i].last_ring_ts = now;
+                g_eng.esc[i].last_ring_ts = now;
                 clock_alarm_t alarms[CLOCK_ALARM_MAX];
                 size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
                 for (size_t k = 0; k < n; k++) {
-                    if (strcmp(alarms[k].id, g_esc[i].alm) == 0) {
-                        ring(&alarms[k], g_esc[i].date, now);
+                    if (strcmp(alarms[k].id, g_eng.esc[i].alm) == 0) {
+                        ring(&alarms[k], g_eng.esc[i].date, now);
                     }
                 }
             }
@@ -245,6 +284,7 @@ static void alarm_task(void *arg)
          * blocks until the next second boundary (lead applied). */
         clock_time_wait_second();
         schedule_tick();
+        snooze_tick();
         escalation_tick();
     }
 }
@@ -254,9 +294,73 @@ QueueHandle_t alarm_engine_event_queue(void)
     return g_eng.queue;
 }
 
+/* Next firing time (unix seconds, UTC) across enabled alarms, for the
+ * statusbar "time to next alarm" field. Uses the same 05:00 floor and
+ * day logic as the scheduler. */
+uint32_t alarm_engine_next_ts(void)
+{
+    time_t now = clock_time_epoch();
+    time_t local = now + clock_time_tz_offset();
+    struct tm tmv;
+    localtime_r(&local, &tmv);
+    char today[11];
+    strftime(today, sizeof(today), "%Y-%m-%d", &tmv);
+
+    clock_alarm_t alarms[CLOCK_ALARM_MAX];
+    size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+    uint32_t best = 0;
+
+    for (size_t i = 0; i < n; i++) {
+        const clock_alarm_t *a = &alarms[i];
+        if (!a->enabled || a->hh < 5) {
+            continue;
+        }
+        if (a->last_fired_date[0] && strcmp(today, a->last_fired_date) <= 0) {
+            continue;   // suppressed today
+        }
+        uint32_t candidate = 0;
+        if (a->kind == CLOCK_ALARM_ONCE) {
+            int y = 2000 + ((a->date_packed >> 9) & 0x7F);
+            int m = (a->date_packed >> 5) & 0x0F;
+            int d = a->date_packed & 0x1F;
+            char date[11];
+            snprintf(date, sizeof(date), "%04d-%02d-%02d", y, m, d);
+            if (strcmp(date, today) > 0) {
+                struct tm t2 = { .tm_year = y - 1900, .tm_mon = m - 1,
+                                 .tm_mday = d, .tm_hour = a->hh,
+                                 .tm_min = a->mm, .tm_sec = 0 };
+                time_t t = timegm(&t2) - clock_time_tz_offset();
+                candidate = (uint32_t)t;
+            }
+        } else {
+            /* Search the next 8 days for the first day that matches. */
+            for (int add = 0; add < 8; add++) {
+                time_t day = local + (time_t)add * 86400;
+                struct tm td;
+                localtime_r(&day, &td);
+                if (a->days & day_bit_from_wday(td.tm_wday)) {
+                    int secs_today = td.tm_hour * 3600 + td.tm_min * 60 + td.tm_sec;
+                    time_t t = day - secs_today + a->hh * 3600 + a->mm * 60;
+                    if (t > now) {
+                        candidate = (uint32_t)t;
+                        break;
+                    }
+                }
+            }
+        }
+        if (candidate && (best == 0 || candidate < best)) {
+            best = candidate;
+        }
+    }
+    return best;
+}
+
 esp_err_t alarm_engine_start(void)
 {
-    g_eng.queue = xQueueCreate(8, sizeof(clock_alarm_event_t));
+    if (g_eng.queue) {
+        return ESP_OK;   /* idempotent: no double task/queue (audit #11) */
+    }
+    g_eng.queue = xQueueCreate(ALARM_QUEUE_DEPTH, sizeof(clock_alarm_event_t));
     if (!g_eng.queue) {
         return ESP_ERR_NO_MEM;
     }
@@ -265,36 +369,43 @@ esp_err_t alarm_engine_start(void)
     if (xTaskCreate(alarm_task, "alarm", 4096, NULL, 10, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "alarm engine started");
+    ESP_LOGI(TAG, "alarm engine started (queue=%d esc=%d)",
+             ALARM_QUEUE_DEPTH, ESCALATION_SLOTS);
     return ESP_OK;
 }
 
-/* Ring events also open escalation slots (called from the bus/event pump). */
+/* Ring events also open escalation slots (called from the bus/event pump
+ * and by audio_alarm's event loop). */
 void alarm_engine_ring_seen(const clock_alarm_event_t *ev)
 {
     if (ev->kind != CLOCK_ALARM_RING) {
         return;
     }
-    for (int i = 0; i < 4; i++) {
-        if (g_esc[i].active && strcmp(g_esc[i].alm, ev->alarm.id) == 0 &&
-            strcmp(g_esc[i].date, ev->date) == 0) {
+    for (int i = 0; i < ESCALATION_SLOTS; i++) {
+        if (g_eng.esc[i].active && strcmp(g_eng.esc[i].alm, ev->alarm.id) == 0 &&
+            strcmp(g_eng.esc[i].date, ev->date) == 0) {
             return;  // already ringing
         }
     }
-    for (int i = 0; i < 4; i++) {
-        if (!g_esc[i].active) {
+    for (int i = 0; i < ESCALATION_SLOTS; i++) {
+        if (!g_eng.esc[i].active) {
             size_t aln = strlen(ev->alarm.id);
-            memcpy(g_esc[i].alm, ev->alarm.id,
-                   aln < sizeof(g_esc[i].alm) ? aln : sizeof(g_esc[i].alm) - 1);
-            g_esc[i].alm[sizeof(g_esc[i].alm) - 1] = 0;
+            if (aln >= sizeof(g_eng.esc[i].alm)) {
+                aln = sizeof(g_eng.esc[i].alm) - 1;
+            }
+            memcpy(g_eng.esc[i].alm, ev->alarm.id, aln);
+            g_eng.esc[i].alm[aln] = 0;
             size_t dtn = strlen(ev->date);
-            memcpy(g_esc[i].date, ev->date,
-                   dtn < sizeof(g_esc[i].date) ? dtn : sizeof(g_esc[i].date) - 1);
-            g_esc[i].date[sizeof(g_esc[i].date) - 1] = 0;
-            g_esc[i].first_ring_ts = ev->ts;
-            g_esc[i].last_ring_ts = ev->ts;
-            g_esc[i].active = ev->alarm.require_exit;
+            if (dtn >= sizeof(g_eng.esc[i].date)) {
+                dtn = sizeof(g_eng.esc[i].date) - 1;
+            }
+            memcpy(g_eng.esc[i].date, ev->date, dtn);
+            g_eng.esc[i].date[dtn] = 0;
+            g_eng.esc[i].first_ring_ts = ev->ts;
+            g_eng.esc[i].last_ring_ts = ev->ts;
+            g_eng.esc[i].active = ev->alarm.require_exit;
             return;
         }
     }
+    ESP_LOGW(TAG, "escalation slots exhausted for %s", ev->alarm.id);
 }

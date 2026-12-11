@@ -8,6 +8,7 @@
 
 #include <string.h>
 #include <esp_log.h>
+#include <nvs.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -128,6 +129,25 @@ void clock_row_cache_replace(const clock_alarm_t *alarms, size_t count)
     memcpy(g_app.row_cache.alarms, alarms, count * sizeof(clock_alarm_t));
     g_app.row_cache.alarm_count = count;
     xSemaphoreGive(g_app.row_cache_lock);
+    clock_row_cache_save_nvs();
+}
+
+void clock_row_cache_set_last_fired(const char *alm_id, const char *date)
+{
+    xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
+    for (size_t i = 0; i < g_app.row_cache.alarm_count; i++) {
+        if (strcmp(g_app.row_cache.alarms[i].id, alm_id) == 0) {
+            memset(g_app.row_cache.alarms[i].last_fired_date, 0,
+                   sizeof(g_app.row_cache.alarms[i].last_fired_date));
+            size_t dn = strlen(date);
+            if (dn >= sizeof(g_app.row_cache.alarms[i].last_fired_date)) {
+                dn = sizeof(g_app.row_cache.alarms[i].last_fired_date) - 1;
+            }
+            memcpy(g_app.row_cache.alarms[i].last_fired_date, date, dn);
+            break;
+        }
+    }
+    xSemaphoreGive(g_app.row_cache_lock);
 }
 
 void clock_row_cache_cal(clock_cal_bucket_t *out, size_t *count_io)
@@ -188,4 +208,42 @@ void clock_settings_store(const clock_settings_t *in)
     xSemaphoreTake(g_app.settings_lock, portMAX_DELAY);
     g_app.settings = *in;
     xSemaphoreGive(g_app.settings_lock);
+}
+
+/* NVS mirror of the plaintext alarm cache (§18.3). Single blob; alarms
+ * only (calendar/todos are re-fetched by the engine and are not
+ * alarm-critical). */
+esp_err_t clock_row_cache_restore_nvs(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("rowcache", NVS_READONLY, &h) != ESP_OK) {
+        ESP_LOGI(TAG, "row cache NVS: empty (first boot)");
+        return ESP_OK;   // not an error: empty cache
+    }
+    size_t n = 0;
+    clock_alarm_t alarms[CLOCK_ALARM_MAX];
+    esp_err_t err = nvs_get_blob(h, "cache", NULL, &n);
+    if (err == ESP_OK && n <= sizeof(alarms)) {
+        err = nvs_get_blob(h, "cache", alarms, &n);
+        if (err == ESP_OK) {
+            clock_row_cache_replace(alarms, n / sizeof(clock_alarm_t));
+            ESP_LOGI(TAG, "restored %u alarms from NVS",
+                     (unsigned)(n / sizeof(clock_alarm_t)));
+        }
+    }
+    nvs_close(h);
+    return err == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : err;
+}
+
+void clock_row_cache_save_nvs(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("rowcache", NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    clock_alarm_t alarms[CLOCK_ALARM_MAX];
+    size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+    nvs_set_blob(h, "cache", alarms, n * sizeof(clock_alarm_t));
+    nvs_commit(h);
+    nvs_close(h);
 }

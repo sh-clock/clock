@@ -26,14 +26,19 @@ uint32_t bus_crc32(const uint8_t *data, size_t len)
 
 size_t bus_frame_encode(uint8_t type, const uint8_t *body, uint16_t len, uint8_t *out)
 {
+    /* Layout (bus_proto.h): magic(2) | ver | type | len(2) | body | crc(4).
+     * Header is 6 bytes; body starts at offset 6; CRC covers header+body
+     * and sits AFTER the body. BUS_FRAME_OVERHEAD = 6 header + 4 crc. */
     out[0] = BUS_MAGIC0;
     out[1] = BUS_MAGIC1;
     out[2] = BUS_VERSION;
     out[3] = type;
     out[4] = (uint8_t)(len & 0xFF);
     out[5] = (uint8_t)(len >> 8);
-    for (uint16_t i = 0; i < len; i++) {
-        out[BUS_FRAME_OVERHEAD + i] = body[i];
+    if (len && body) {
+        for (uint16_t i = 0; i < len; i++) {
+            out[6 + i] = body[i];
+        }
     }
     uint32_t crc = bus_crc32(out, 6 + (size_t)len);
     out[6 + len]     = (uint8_t)(crc & 0xFF);
@@ -68,6 +73,6 @@ int bus_frame_parse(const uint8_t *buf, size_t buf_len, bus_frame_t *out)
     }
     out->type = buf[3];
     out->len = len;
-    out->body = buf + BUS_FRAME_OVERHEAD;
+    out->body = buf + 6;   /* body starts right after the 6-byte header */
     return (int)total;
 }
