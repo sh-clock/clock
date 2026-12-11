@@ -985,6 +985,9 @@ CONFIG_CLOCK_NIGHT_LUX_THRESHOLD=5
 CONFIG_CLOCK_ABSENCE_TIMEOUT_MIN=10
 # end of Clock configuration
 
+# default:
+# CONFIG_CLOCK_SIM_SCREEN_SMALL is not set
+
 #
 # Compiler options
 #

@@ -49,3 +49,10 @@ menu "Clock configuration"
         default 10
 
 endmenu
+
+config CLOCK_SIM_SCREEN_SMALL
+    bool "Use a small sim screen canvas (160x240) for no-PSRAM testers"
+    default n
+    help
+        The S3 tester has no PSRAM; the full 480x800 RGB888 framebuffer
+        (1.15MB) does not fit in internal RAM. Enable this on S3.

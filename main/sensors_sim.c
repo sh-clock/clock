@@ -135,7 +135,11 @@ void sensor_hal_ld2450_power(bool on)
 
 void sensor_hal_ld6003_power(bool on)
 {
-    ESP_LOGI(TAG, "sim LD6003 EN %d", on);
+    static int s_last_en = -1;
+    if (on != s_last_en) {
+        s_last_en = on;
+        ESP_LOGI(TAG, "sim LD6003 EN %d", on);
+    }
 }
 
 void sensor_hal_screen_power(bool on)

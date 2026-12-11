@@ -13,12 +13,17 @@
 
 #include "clock_model.h"
 #include "sensor_hal.h"
+#include "status_display.h"
 
 static const char *TAG = "ssd1306";
 
 #define SSD1306_ADDR 0x3C
 
 static i2c_master_dev_handle_t s_dev;
+
+/* GDDRAM mirror: status_display renders straight into it (registered as
+ * the render target at init); the I2C push loop below sends it. */
+static uint8_t s_gddram[128 * 4];   /* 128x32 = 4 pages */
 
 static void cmd(uint8_t c)
 {
@@ -42,6 +47,7 @@ esp_err_t sensor_hal_ssd1306_init(void)
     };
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(bus, &dc, &s_dev),
                         TAG, "add dev");
+    status_display_target_gddram_set(s_gddram);
 
     /* init sequence (128x32): charge pump on, display on */
     static const uint8_t init[] = {
@@ -61,8 +67,7 @@ void sensor_hal_ssd1306_statusbar(const clock_status_t *st,
     extern void status_display_render_gddram(uint8_t *gddram,
                                              const clock_status_t *,
                                              const clock_sensors_t *);
-    static uint8_t gddram[128 * 4];   // 128x32 = 4 pages
-    status_display_render_gddram(gddram, st, sn);
+    status_display_render_gddram(s_gddram, st, sn);
 
     /* Push each page: set page + column address, then 128 data bytes. */
     for (int page = 0; page < 4; page++) {
@@ -71,14 +76,9 @@ void sensor_hal_ssd1306_statusbar(const clock_status_t *st,
         cmd(0x10);                    // col high
         uint8_t frame[1 + 128];
         frame[0] = 0x40;             // data control byte
-        memcpy(frame + 1, gddram + page * 128, 128);
+        memcpy(frame + 1, s_gddram + page * 128, 128);
         i2c_master_transmit(s_dev, frame, sizeof(frame), 200);
     }
 }
 
-static uint8_t s_hw_gddram[128 * 4];
 
-void status_display_target_gddram(uint8_t **out)
-{
-    *out = s_hw_gddram;
-}

@@ -14,6 +14,7 @@
  */
 
 #include <string.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <esp_log.h>
 
@@ -37,6 +38,18 @@ static void skip_ws(scan_t *sc)
                              sc->s[sc->i] == '\r' || sc->s[sc->i] == '\t')) {
         sc->i++;
     }
+}
+
+/* Consume the literal token if present (true/false/null). */
+static bool match_lit(scan_t *sc, const char *lit)
+{
+    skip_ws(sc);
+    size_t l = strlen(lit);
+    if (sc->i + l <= sc->n && strncmp(sc->s + sc->i, lit, l) == 0) {
+        sc->i += l;
+        return true;
+    }
+    return false;
 }
 
 static bool eat(scan_t *sc, char c)
@@ -190,8 +203,10 @@ static bool parse_alarm(scan_t *sc, clock_alarm_t *a)
                 return false;
             }
             int y, m, dd;
-            if (sscanf(v, "%4d-%2d-%2d", &y, &m, &dd) != 3) {
-                return false;
+            if (sscanf(v, "%4d-%2d-%2d", &y, &m, &dd) != 3 ||
+                y < 2000 || y > 2127 || m < 1 || m > 12 || dd < 1 || dd > 31) {
+                return false;   /* out-of-range dates silently wrap in the
+                                   16-bit pack — reject instead (§5 strict) */
             }
             a->date_packed = (uint16_t)(((y - 2000) << 9) | (m << 5) | dd);
         } else if (strcmp(key, "hh") == 0) {
@@ -226,24 +241,48 @@ static bool parse_alarm(scan_t *sc, clock_alarm_t *a)
             }
             a->require_exit = b == 1;
         } else {
-            /* forward compat: skip unknown value (§5) */
+            /* forward compat: skip unknown value (§5) — string-aware
+             * (braces/brackets inside quoted strings must not corrupt
+             * the depth count) and literal-aware (true/false/null). */
             skip_ws(sc);
             if (eat(sc, '"')) {
                 char skip[64];
                 read_str(sc, skip, sizeof(skip));
             } else if (eat(sc, '{') || eat(sc, '[')) {
+                char open = sc->s[sc->i - 1];
+                char close = (open == '{') ? '}' : ']';
                 int depth = 1;
+                bool in_str = false;
                 while (sc->i < sc->n && depth > 0) {
-                    if (sc->s[sc->i] == '{' || sc->s[sc->i] == '[') {
-                        depth++;
-                    } else if (sc->s[sc->i] == '}' || sc->s[sc->i] == ']') {
-                        depth--;
+                    char c = sc->s[sc->i];
+                    if (in_str) {
+                        if (c == '\\' && sc->i + 1 < sc->n) {
+                            sc->i += 2;   /* escaped char: skip both */
+                            continue;
+                        }
+                        if (c == '"') {
+                            in_str = false;
+                        }
+                    } else {
+                        if (c == '"') {
+                            in_str = true;
+                        } else if (c == open || c == '[' || c == '{') {
+                            depth++;
+                        } else if (c == close || c == ']' || c == '}') {
+                            depth--;
+                        }
                     }
                     sc->i++;
                 }
+            } else if (match_lit(sc, "true") || match_lit(sc, "false")) {
+                /* booleans consumed */
+            } else if (match_lit(sc, "null")) {
+                /* null consumed */
             } else {
                 long v;
-                read_int(sc, &v);
+                if (!read_int(sc, &v)) {
+                    return false;   /* unknown non-literal garbage */
+                }
             }
         }
         if (eat(sc, ',')) {

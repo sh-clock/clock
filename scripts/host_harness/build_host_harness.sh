@@ -1,0 +1,27 @@
+#!/bin/bash
+# build_host_harness.sh — compile the host visual-audit harness:
+# real ui_*.c/status_*.c + real LVGL (managed component) + fake IDF headers
+# + the model fake. Produces scripts/host_harness/ui_visual_harness.
+set -e
+cd "$(dirname "$0")/../.."   # repo root
+
+LVGL=managed_components/lvgl__lvgl
+OUT=scripts/host_harness/ui_visual_harness
+
+gcc -std=gnu11 -O1 -D_DEFAULT_SOURCE -o "$OUT" \
+  -I scripts/host_harness \
+  -I scripts/host_harness/fake_idf \
+  -I main/include \
+  -I "$LVGL/src" \
+  scripts/host_harness/ui_visual_harness.c \
+  scripts/host_harness/ui_model_fake.c \
+  main/ui_clock_face.c \
+  main/ui_theme.c \
+  main/ui_calendar.c \
+  main/ui_settings.c \
+  main/status_display.c \
+  main/status_font.c \
+  $(find "$LVGL"/src -name "*.c" \
+    | grep -vE "/(drivers|osal|libs|3d|others|debugging|font/(freetype|font_manager|binfont_loader|imgfont)|draw/convert/(helium|neon)/)" ) \
+  -lm scripts/host_harness/lv_os_stub.c
+echo "harness built: $OUT"

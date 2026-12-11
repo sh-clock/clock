@@ -24,10 +24,17 @@
 extern "C" {
 #endif
 
-/* Framebuffer for the main DSI screen: 480x800 RGB888 (ST7701S panel),
- * kept in external RAM on P4/S3 or static in simulation builds. */
+/* Framebuffer for the main DSI screen: RGB888 (ST7701S panel).
+ * The real panel is 480x800 (P4 sim + host visual tests); the S3
+ * tester has no PSRAM so it uses a smaller canvas there. */
+#ifdef CONFIG_CLOCK_SIM_SCREEN_SMALL
+/* 160x240x3 = 115KB: fits S3 internal heap (~250KB after LVGL+app) */
+#define SIM_HW_SCREEN_W 160
+#define SIM_HW_SCREEN_H 240
+#else
 #define SIM_HW_SCREEN_W 480
 #define SIM_HW_SCREEN_H 800
+#endif
 
 uint8_t *sim_hw_screen_fb(void);          // RGB888, W*H*3 bytes
 void sim_hw_screen_power(bool on);

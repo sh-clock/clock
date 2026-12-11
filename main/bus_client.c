@@ -100,6 +100,12 @@ static void handle_frame(const bus_frame_t *f)
     }
     case BUS_T_ROWS_BATCH:
         rows_batch_apply(f->body, f->len);
+        /* Calendar view refreshes from the row cache (its contract:
+         * "called after a ROWS_BATCH lands"). */
+        {
+            extern void ui_calendar_refresh(void);
+            ui_calendar_refresh();
+        }
         break;
     case BUS_T_EVENT: {
         if (f->len < sizeof(bus_event_t)) {

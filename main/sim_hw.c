@@ -26,6 +26,7 @@
 #include <freertos/task.h>
 
 #include "sim_hw.h"
+#include "status_display.h"
 #include "pps_time.h"
 
 static const char *TAG = "simhw";
@@ -59,8 +60,8 @@ void sim_hw_screen_power(bool on)
 void sim_hw_screen_blit(const uint8_t *rgb, uint16_t x, uint16_t y,
                         uint16_t w, uint16_t h)
 {
-    if (!s_screen_on) {
-        return;
+    if (!s_screen_on || !s_fb) {
+        return;   /* framebuffer not allocated: drop, never crash */
     }
     for (uint16_t row = 0; row < h; row++) {
         if (y + row >= SIM_HW_SCREEN_H) {
@@ -78,6 +79,9 @@ void sim_hw_screen_blit(const uint8_t *rgb, uint16_t x, uint16_t y,
 
 void sim_hw_screen_snapshot(const char *path)
 {
+    if (!s_fb) {
+        return;
+    }
     FILE *f = fopen(path, "wb");
     if (!f) {
         ESP_LOGE(TAG, "snapshot open failed");
@@ -194,6 +198,7 @@ esp_err_t sim_hw_ssd1306_init(void)
 {
     memset(s_gddram, 0, sizeof(s_gddram));
     s_ssd1306_on = true;
+    status_display_target_gddram_set(s_gddram);
     return ESP_OK;
 }
 
@@ -240,4 +245,9 @@ void pps_sim_edge(void)
 
 
 
-void status_display_target_gddram(uint8_t **out) { *out = s_gddram; }
+/* Register our GDDRAM as the status display target (called from
+ * sim_hw_ssd1306_init). */
+void sim_hw_ssd1306_set_target(void)
+{
+    status_display_target_gddram_set(s_gddram);
+}

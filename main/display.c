@@ -44,16 +44,28 @@ void display_power(bool on)
 #else
 
 /* Sim/S3: LVGL renders into a draw buffer; flush blits into the
- * emulated panel. A FreeRTOS task pumps lv_timer. */
+ * emulated panel. A FreeRTOS task pumps lv_timer.
+ * Color format is FORCED to RGB888 to match the ST7701S panel emulator
+ * (3 bytes/pixel) — the IDF default is RGB565 which mismatches the
+ * framebuffer stride and channel order. */
 static uint8_t s_draw[480 * 16 * 3];
 static lv_display_t *s_disp;
 static bool s_backlight = true;
 
 static void sim_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
 {
+    /* LVGL RGB888 in-memory byte order is B,G,R (verified empirically);
+     * the emulated panel framebuffer is R,G,B — swap in place. */
     const int w = area->x2 - area->x1 + 1;
     const int h = area->y2 - area->y1 + 1;
     if (w > 0 && h > 0) {
+        size_t n = (size_t)w * h;
+        uint8_t *p = px;
+        for (size_t i = 0; i < n; i++, p += 3) {
+            uint8_t b0 = p[0];
+            p[0] = p[2];
+            p[2] = b0;
+        }
         sim_hw_screen_blit(px, area->x1, area->y1, w, h);
     }
     lv_display_flush_ready(disp);
@@ -82,6 +94,7 @@ esp_err_t display_init(void)
     if (!s_disp) {
         return ESP_FAIL;
     }
+    lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_RGB888);
     lv_display_set_flush_cb(s_disp, sim_flush);
     lv_display_set_buffers(s_disp, s_draw, NULL, sizeof(s_draw),
                             LV_DISPLAY_RENDER_MODE_PARTIAL);

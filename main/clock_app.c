@@ -18,6 +18,8 @@
 
 static const char *TAG = "clock";
 
+static void clock_settings_restore_nvs(void);
+
 static const char *mode_names[CLOCK_MODE_COUNT] = {
     [CLOCK_MODE_ACTIVE]       = "ACTIVE",
     [CLOCK_MODE_DAY_IDLE]     = "DAY_IDLE",
@@ -76,6 +78,7 @@ esp_err_t clock_app_init(void)
         vSemaphoreDelete(g_app.row_cache_lock);
         return ESP_ERR_NO_MEM;
     }
+    clock_settings_restore_nvs();
     ESP_LOGI(TAG, "clock app object initialised (mode=%s)",
              clock_mode_name(g_app.mode));
     return ESP_OK;
@@ -203,11 +206,41 @@ void clock_settings_load(clock_settings_t *out)
     xSemaphoreGive(g_app.settings_lock);
 }
 
+/* Settings persistence (settings NVS blob; the user's plan: "The
+ * user has the option to set ALL options" — they must survive reboot). */
+static void clock_settings_save_nvs(const clock_settings_t *s)
+{
+    nvs_handle_t h;
+    if (nvs_open("clock", NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    nvs_set_blob(h, "settings", s, sizeof(*s));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void clock_settings_restore_nvs(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("clock", NVS_READONLY, &h) != ESP_OK) {
+        return;   /* first boot: defaults stay */
+    }
+    clock_settings_t s;
+    size_t len = sizeof(s);
+    if (nvs_get_blob(h, "settings", &s, &len) == ESP_OK && len == sizeof(s)) {
+        xSemaphoreTake(g_app.settings_lock, portMAX_DELAY);
+        g_app.settings = s;
+        xSemaphoreGive(g_app.settings_lock);
+    }
+    nvs_close(h);
+}
+
 void clock_settings_store(const clock_settings_t *in)
 {
     xSemaphoreTake(g_app.settings_lock, portMAX_DELAY);
     g_app.settings = *in;
     xSemaphoreGive(g_app.settings_lock);
+    clock_settings_save_nvs(in);
 }
 
 /* NVS mirror of the plaintext alarm cache (§18.3). Single blob; alarms

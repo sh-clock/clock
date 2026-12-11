@@ -200,3 +200,74 @@ All four ran with instructions to assume nothing is correct and verify against r
 - NEXT (session 3): QEMU boot test of the P4 image + visual audit (render via sim framebuffer -> PPM -> VLM), re-audit pass on the fixed code (esp. row_json forward-compat skip + settings persistence + ui_calendar refresh wiring), stress tests.
 - Known deferred: glTF wallpaper renderer, X25519 setup channel full flow, OTA Ed25519 verify, settings NVS persistence, ui_calendar_refresh caller, row_json string-with-braces edge in unknown-field skip.
 
+
+## Session log 2026-12-11 (session 3 — QEMU boots + visual audit + deferred fixes)
+
+### Sandbox was wiped again — full recovery executed per commandments
+Recloned from sh-clock/clock (HEAD 18440ab), reinstalled ESP-IDF v6.1.1 + QEMU
+(esp-develop-9.2.2-20261109 riscv32+xtensa; libslirp from Debian trixie .deb
+extracted to /home/z/qemu/lib, LD_LIBRARY_PATH), all 3 targets rebuilt clean.
+
+### QEMU boot tests (real emulator runs, full-system)
+- **S3 tester: PASS.** Merged 16MB image booted in qemu-system-xtensa -M esp32s3.
+  Serial log shows the FULL boot: row-cache NVS restore -> PPS init (MCPWM cap IO20)
+  -> sim banner -> sim display up (160x240) -> alarm engine (queue=16 esc=12) ->
+  bus client up (uart4 @2Mbaud) -> GPS epoch set -> power-mode automaton:
+  ACTIVE -> DAY_IDLE -> NIGHT_SLEEP (midnight local, dark) -> NIGHT_STANDBY at
+  t+30s when the scripted timeline turns light on with presence -> LD6003 EN
+  re-enabled. Exactly per the user's power-mode spec.
+- S3 config fixes made by these runs: CONFIG_SPIRAM off for the tester (QEMU has
+  no PSRAM and real no-PSRAM S3 boards would abort too); sim screen canvas now
+  Kconfig-able (CONFIG_CLOCK_SIM_SCREEN_SMALL=160x240, fits internal heap);
+  NULL-guards in sim_hw blit/snapshot (a 460KB alloc failure crashed blit).
+- **P4: blocked by QEMU's PSRAM model, honestly documented.** qemu esp32p4
+  provides the 64MB cached PSRAM window (esp32p4_psram_mem.c, identity MMU) but
+  does NOT emulate the MSPI hex-PSRAM chip-probe transaction IDF performs
+  (write+readback via FIFO); probe reads 0 => "PSRAM chip is not connected" =>
+  app aborts (its .rodata XIPs into 0x48000000). A PSRAM-ignore variant boots
+  further but cannot execute the app. Conclusion: full-system P4 emulation is
+  not possible with this QEMU build; S3 covers all shared logic (same code
+  path), and the P4's DSI/display path is covered by the host LVGL harness.
+
+### Visual audit (host harness, real code, real LVGL, full 480x800)
+scripts/host_harness: the REAL ui_clock_face/ui_theme/ui_calendar/ui_settings/
+status_display/status_font compiled on host with real LVGL (managed component),
+fake IDF headers, model fakes. 5 PPM snapshots -> pixel-peeping analysis:
+- FOUND+FIXED a REAL color bug: LVGL RGB888 in-memory byte order is B,G,R
+  (proven empirically: 0xFF0000 renders as 00 00 ff). Both sim flush
+  (display.c) and harness wrote LVGL bytes as RGB => every color channel-
+  swapped. Fixed with a BGR->RGB swap in both flush paths.
+- FOUND+FIXED: on-target sim display ran LVGL at RGB565 (IDF default) while
+  the framebuffer/blit assumed RGB888 (stride+channel corruption). Now forces
+  LV_COLOR_FORMAT_RGB888 before set_buffers.
+- VERIFIED after fixes: night face = PURE BLACK bg + exact #FFB56B (255,181,107)
+  orange text; ACTIVE face layout = 4 sensor chips top-right (x=340..466,
+  y=8..200), big time label centered (x=140..340 = 200px wide, y=344..376);
+  time label ink 38.9%; statusbar: 3 text lines in bands 0-32/32-64/64-96 with
+  ink, band 3 empty (128x32 = 4 pages, correct).
+- GDDRAM target reworked: status_display_target_gddram_set() registered by
+  real driver (ssd1306_hw.c), sim (sim_hw.c), and harness.
+
+### row_json forward-compat fixed (host-tested)
+String-aware unknown-value skip (braces inside quoted strings no longer corrupt
+the depth count), true/false/null literal skip, unknown non-literals rejected,
+date validation (y 2000-2127, m 1-12, d 1-31). Host test /tmp/rj_test.c:
+T1 string-braces PASS, T2 null PASS, T3 invalid date rejected PASS,
+T4 numeric skip PASS, T5 array-with-braces PASS.
+
+### Other fixes this session
+- Settings NVS persistence (blob "settings" in ns "clock": save on store,
+  restore at init) — user options now survive reboot.
+- ui_calendar_refresh() now actually called when a ROWS_BATCH lands
+  (bus_client handle_frame).
+- sensors_sim: LD6003 EN log only on state change (no 1/s spam).
+- audio polarity etc from earlier verified; ssd1306_hw gddram unified.
+
+### State at end of session 3
+- All 3 targets build clean (p4, c61, s3 + p4q QEMU variant).
+- S3 QEMU full-system boot PASS with correct power-mode automaton.
+- Host visual harness passes with verified colors/layout.
+- NEXT: parallel re-audit agents on session-2/3 changes (esp. the new
+  display color-format path, settings persistence, bus_server RX, ws_client),
+  stress tests, then the deferred big features (glTF wallpaper, X25519 setup
+  channel, OTA Ed25519 verify).
