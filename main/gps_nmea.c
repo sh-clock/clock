@@ -1,0 +1,135 @@
+/*
+ * gps_nmea.c — GPS UART2 NMEA pump (AN3126 / u-blox M10, 9600 baud by
+ * default). Parses $GxRMC + $GxGGA minimal fields: date/time, fix,
+ * satellites, HDOP-derived uncertainty. Sets the epoch via
+ * clock_time_set_epoch (NMEA = initial time; 1PPS + MCPWM discipline
+ * refines it — protocol: "NTP completely unnecessary").
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include <string.h>
+#include <stdlib.h>
+#include <esp_log.h>
+#include <driver/uart.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include "clock_model.h"
+#include "clock_app.h"
+#include "sensor_hal.h"
+#include "pps_time.h"
+
+static const char *TAG = "gps";
+
+#define GPS_UART UART_NUM_2
+#define GPS_BUF 512
+
+/* field index -> string (in-place NUL splitting). */
+static int field_split(char *line, char **fields, int max)
+{
+    int n = 0;
+    char *p = line;
+    fields[n++] = p;
+    while (*p && n < max) {
+        if (*p == ',') {
+            *p = 0;
+            fields[n++] = p + 1;
+        } else if (*p == '*') {
+            *p = 0;
+            break;
+        }
+        p++;
+    }
+    return n;
+}
+
+static bool parse_time_date(const char *hhmmss, const char *ddmmyy,
+                            time_t *out)
+{
+    if (strlen(hhmmss) < 6 || strlen(ddmmyy) < 6) {
+        return false;
+    }
+    struct tm tmv = { 0 };
+    tmv.tm_hour = (hhmmss[0]-'0')*10 + (hhmmss[1]-'0');
+    tmv.tm_min  = (hhmmss[2]-'0')*10 + (hhmmss[3]-'0');
+    tmv.tm_sec  = (hhmmss[4]-'0')*10 + (hhmmss[5]-'0');
+    tmv.tm_mday = (ddmmyy[0]-'0')*10 + (ddmmyy[1]-'0');
+    tmv.tm_mon  = (ddmmyy[2]-'0')*10 + (ddmmyy[3]-'0') - 1;
+    int yy      = (ddmmyy[4]-'0')*10 + (ddmmyy[5]-'0');
+    tmv.tm_year = yy + 100;   // 20xx
+    *out = timegm(&tmv);
+    return true;
+}
+
+static void update_snapshot_gnss(bool fix, int sats, uint32_t unc,
+                                 bool connected)
+{
+    clock_sensors_t sn;
+    clock_sensors_load(&sn);
+    sn.gps_fix = fix;
+    sn.gps_sats = (uint8_t)(sats > 255 ? 255 : sats);
+    sn.gps_uncertainty = unc;
+    sn.gps_connected = connected;
+    sn.gps_signal = !fix ? 0 : (sats >= 9 ? 4 : (sats >= 8 ? 3 :
+                   (sats >= 7 ? 2 : 1)));
+    clock_sensors_store(&sn);
+}
+
+void sensor_hal_gps_task(void *arg)
+{
+    const uart_config_t cfg = {
+        .baud_rate = SENSOR_HAL_UART2_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    uart_driver_install(GPS_UART, GPS_BUF, 0, 0, NULL, 0);
+    uart_param_config(GPS_UART, &cfg);
+    uart_set_pin(GPS_UART, SENSOR_HAL_UART2_TX, SENSOR_HAL_UART2_RX,
+                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+
+    static char line[128];
+    size_t ln = 0;
+    uint8_t ch;
+    while (1) {
+        int n = uart_read_bytes(GPS_UART, &ch, 1, pdMS_TO_TICKS(200));
+        if (n <= 0) {
+            continue;
+        }
+        if (ch == '\r') {
+            continue;
+        }
+        if (ch == '\n') {
+            line[ln] = 0;
+            ln = 0;
+            if (strncmp(line, "$G", 2) == 0) {
+                char *fields[20];
+                int nf = field_split(line, fields, 20);
+                /* RMC: time(1) status(2) date(9). GGA: time(1) fix(6)
+                 * sats(7) hdop(8). */
+                if (nf >= 10 && strstr(line, "RMC")) {
+                    time_t t;
+                    if (fields[2][0] == 'A' &&
+                        parse_time_date(fields[1], fields[9], &t)) {
+                        clock_time_set_epoch(t, 0);   // NMEA is UTC
+                        update_snapshot_gnss(true, 0, 0, true);
+                    }
+                } else if (nf >= 9 && strstr(line, "GGA")) {
+                    int sats = atoi(fields[7]);
+                    float hdop = atof(fields[8]);
+                    bool fix = fields[6][0] != '0' && fields[6][0] != 0;
+                    /* rough 2D uncertainty: hdop * ~2.5m CEP */
+                    uint32_t unc = fix ? (uint32_t)(hdop * 25) : 0;
+                    update_snapshot_gnss(fix, sats, unc, true);
+                }
+            }
+            continue;
+        }
+        if (ln < sizeof(line) - 1) {
+            line[ln++] = ch;
+        }
+    }
+}

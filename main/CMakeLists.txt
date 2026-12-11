@@ -1,0 +1,62 @@
+set(app_sources "")
+
+if(NOT CONFIG_CLOCK_ENGINE_BUILD)
+    # ---- P4 application / S3 tester ----
+    list(APPEND app_sources
+        app_main.c
+        clock_app.c
+        alarm_engine.c
+        power_modes.c
+        ui_clock_face.c
+        ui_settings.c
+        ui_calendar.c
+        ui_theme.c
+        status_display.c
+        status_font.c
+        display.c
+        pps_time.c
+        audio_alarm.c
+        row_json.c
+        bus_client.c
+        bus_proto.c
+        alarm_state.c
+        )
+    if(CONFIG_CLOCK_SENSOR_SIM)
+        list(APPEND app_sources sensors_sim.c sim_hw.c)
+    else()
+        list(APPEND app_sources
+            sensors_hw.c
+            scd30.c
+            ld2450.c
+            ld6003.c
+            veml7700.c
+            gps_nmea.c
+            audio_hw.c
+            ws2812_hw.c
+            ssd1306_hw.c
+            )
+    endif()
+else()
+    # ---- C61 network + crypto engine ----
+    list(APPEND app_sources
+        engine_main.c
+        net_client.c
+        net_rows.c
+        crypto_engine.c
+        bus_server.c
+        ws_frame.c
+        ota_engine.c
+        setup_channel.c
+        bus_proto.c
+        )
+endif()
+
+idf_component_register(
+    SRCS ${app_sources}
+    INCLUDE_DIRS "include" "private"
+    REQUIRES nvs_flash esp_timer
+    PRIV_REQUIRES nvs_flash esp_netif esp_event driver esp_driver_mcpwm esp_timer
+        esp_driver_uart esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_driver_ledc
+        esp_driver_rmt esp_lcd esp_rom esp_wifi mbedtls lwip esp_http_client esp-tls
+        esp_lvgl_port esp_lcd_st7701 esp_lcd_touch_gt911 led_strip
+)

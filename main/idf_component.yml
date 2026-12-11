@@ -1,0 +1,10 @@
+# Pull in the shared protocol definitions (bus framing, row model) and LVGL.
+# The engine (C61) uses the same protocol component for framing helpers,
+# so it is registered for every target.
+dependencies:
+  idf: ">=6.1.1,<7"
+  lvgl/lvgl: "^9.2.0"
+  espressif/esp_lvgl_port: "^2.6.0"
+  espressif/esp_lcd_st7701: "^2.0.3"
+  espressif/esp_lcd_touch_gt911: "^1.2.2"
+  espressif/led_strip: "^3.0.0"

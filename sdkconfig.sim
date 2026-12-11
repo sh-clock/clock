@@ -1,0 +1,2 @@
+# Turn on sensor simulation (applied on top of any target sdkconfig)
+CONFIG_CLOCK_SENSOR_SIM=y

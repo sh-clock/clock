@@ -1,0 +1,207 @@
+/*
+ * sensors_sim.c — deterministic sensor simulation, selected by the ONE
+ * compiler flag CONFIG_CLOCK_SENSOR_SIM (Kconfig "Clock configuration"
+ * -> "Simulate all sensors").
+ *
+ * Design: the sim layer implements the same sensor_hal API as the real
+ * drivers, so the entire app (power modes, alarm engine, UI, statusbar)
+ * runs unmodified. Simulated feeds:
+ *   - SCD30: CO2 420..1500 ppm slow drift, T 21-23C, RH 40-55%
+ *   - LD6003: presence with scripted enter/leave schedule; HR 52-72bpm
+ *     while present, 0 when away (not detectable)
+ *   - LD2450: target walking in/out scripted around presence
+ *   - VEML7700: lux day curve (night dark) + "light on" scenario
+ *   - GPS: fix, 6-10 sats, uncertainty 1.5-4m, NMEA time string
+ *   - PPS: 1 Hz simulated pulse (the pps_time module accepts a sim
+ *     edge source instead of MCPWM)
+ *   - SSD1306 statusbar + WS2812 + audio ramp: backed by the host-side
+ *     emulator (see components/sim_hw) so we can visually verify.
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include <string.h>
+#include <stdlib.h>
+#include <math.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include "clock_model.h"
+#include "clock_app.h"
+#include "sensor_hal.h"
+#include "pps_time.h"
+#include "sim_hw.h"
+
+static const char *TAG = "sensorsim";
+
+/* -------- scripted day (seconds into the sim) --------------------------
+ * 0..30   nobody present, dark (night)          -> NIGHT_SLEEP expected
+ * 30      light on + LD6003 presence            -> NIGHT_STANDBY expected
+ * 120     light off + presence gone             -> NIGHT_SLEEP again
+ * 200     day window (time jumps via settings) -> ACTIVE
+ * 260     person leaves (LD2450 tracks exit)    -> DAY_IDLE expected
+ * 320     person walks in                       -> ACTIVE
+ * ------------------------------------------------------------ */
+
+static bool sim_presence(void)
+{
+    int64_t t = esp_timer_get_time() / 1000000;
+    if (t < 30) return false;
+    if (t < 120) return true;      // light on at night, user awake
+    if (t < 200) return false;
+    if (t < 260) return true;      // day, present
+    if (t < 320) return false;     // left the room
+    return true;                    // walked back in
+}
+
+static bool sim_light_on(void)
+{
+    int64_t t = esp_timer_get_time() / 1000000;
+    if (t < 30) return false;
+    if (t < 120) return true;
+    return true;    // daytime ambient
+}
+
+static void sim_scd30(clock_sensors_t *sn)
+{
+    int64_t t = esp_timer_get_time() / 1000000;
+    sn->co2_ppm = 420.0f + 200.0f * sinf((float)t / 97.0f)
+                + (sim_presence() ? 180.0f : 0.0f);
+    sn->temperature_c = 21.5f + 1.2f * sinf((float)t / 311.0f);
+    sn->humidity_pct = 47.0f + 5.0f * sinf((float)t / 173.0f);
+    sn->co2_valid = true;
+    sn->scd30_connected = true;
+}
+
+static void sim_radars(clock_sensors_t *sn)
+{
+    bool present = sim_presence();
+    sn->presence = present;
+    sn->hr_valid = present;
+    sn->heart_rate_bpm = present ? (uint8_t)(62 + (esp_timer_get_time() / 1000000) % 8) : 0;
+    sn->ld6003_connected = true;
+    /* LD2450: same occupancy with a moving target position; "light
+     * gate": presence needs 2 consecutive frames (implemented in the
+     * driver) — sim just exposes the ground truth. */
+    sn->ld2450_present = present;
+    int64_t t = esp_timer_get_time() / 1000000;
+    sn->ld2450_x_mm = (int16_t)(800 * cosf((float)t / 5.0f));
+    sn->ld2450_y_mm = (int16_t)(600 * sinf((float)t / 7.0f));
+    sn->ld2450_connected = true;
+}
+
+static void sim_veml7700(clock_sensors_t *sn)
+{
+    /* day = bright (>= 300 lx), night dark unless "light on" */
+    int64_t t = esp_timer_get_time() / 1000000;
+    if (t < 200) {
+        sn->lux = sim_light_on() ? 210.0f : 0.4f;   // night
+    } else {
+        sn->lux = 320.0f + 40.0f * sinf((float)t / 61.0f);
+    }
+    sn->lux_valid = true;
+    sn->veml7700_connected = true;
+}
+
+static void sim_gps(clock_sensors_t *sn)
+{
+    int64_t t = esp_timer_get_time() / 1000000;
+    sn->gps_fix = true;
+    sn->gps_sats = (uint8_t)(6 + (t % 5));
+    sn->gps_signal = sn->gps_sats >= 9 ? 4 : (sn->gps_sats >= 8 ? 3 :
+                     (sn->gps_sats >= 7 ? 2 : 1));
+    sn->gps_uncertainty = 150u + (uint32_t)(50.0f * fabsf(sinf((float)t / 13.0f)));
+    sn->gps_connected = true;
+}
+
+/* -------- sensor_hal API (sim implementation) ------------------------ */
+
+void sensor_hal_poll_all(void)
+{
+    clock_sensors_t sn = {};
+    sim_scd30(&sn);
+    sim_radars(&sn);
+    sim_veml7700(&sn);
+    sim_gps(&sn);
+    clock_sensors_store(&sn);
+}
+
+void sensor_hal_ld2450_power(bool on)
+{
+    ESP_LOGI(TAG, "sim LD2450 power %d", on);
+}
+
+void sensor_hal_ld6003_power(bool on)
+{
+    ESP_LOGI(TAG, "sim LD6003 EN %d", on);
+}
+
+void sensor_hal_screen_power(bool on)
+{
+    ESP_LOGI(TAG, "sim screen power %d", on);
+    sim_hw_screen_power(on);
+}
+
+void sensor_hal_ws2812_power(bool on)
+{
+    sim_hw_ws2812_power(on);
+}
+
+esp_err_t sensor_hal_audio_init(void)
+{
+    return sim_hw_audio_init();
+}
+
+void sensor_hal_alarm_ramp_start(void)
+{
+    sim_hw_audio_ramp_start(CONFIG_CLOCK_ALARM_VOLUME_MAX,
+                            CONFIG_CLOCK_ALARM_RAMP_SECONDS);
+}
+
+void sensor_hal_alarm_ramp_stop(void)
+{
+    sim_hw_audio_ramp_stop();
+}
+
+esp_err_t sensor_hal_ws2812_init(void)
+{
+    return sim_hw_ws2812_init();
+}
+
+void sensor_hal_ws2812_flash(bool on)
+{
+    sim_hw_ws2812_flash(on);
+}
+
+esp_err_t sensor_hal_ssd1306_init(void)
+{
+    return sim_hw_ssd1306_init();
+}
+
+void sensor_hal_ssd1306_statusbar(const clock_status_t *st, const clock_sensors_t *sn)
+{
+    sim_hw_ssd1306_statusbar(st, sn);
+}
+
+bool sensor_hal_probe_i2c_devices(void)
+{
+    /* sim: everything connected */
+    return true;
+}
+
+/* GPS NMEA pump: sim sets the epoch once, then PPS keeps it. */
+void sensor_hal_gps_task(void *arg)
+{
+    /* 2026-12-11 00:00:00 UTC + uptime */
+    time_t base = 1796976000;
+    int64_t t = esp_timer_get_time() / 1000000;
+    clock_time_set_epoch(base + t, 8 * 3600);
+    ESP_LOGI(TAG, "sim GPS: epoch set, 1Hz PPS started");
+    /* Sim PPS: drive pps_time's pump with esp_timer boundary. */
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        pps_sim_edge();
+    }
+}

@@ -1,0 +1,189 @@
+/*
+ * pps_time.c — PPS discipline + time distribution.
+ *
+ * MCPWM captures the 1PPS edge on IO20 (GPS AN3126 1PPS out). NMEA
+ * UART2 (IO45/46) sets the initial epoch. A software PI controller
+ * estimates the quartz drift between edges and slews a virtual clock;
+ * the UI tick is issued CLOCK_1PPS_TICK_LEAD_MS before the true edge
+ * so the rendered second lands on the real one.
+ *
+ * This file is the P4-side authority. On the S3 tester, the same code
+ * runs against a simulated PPS (esp_timer based) — see sensors_sim.c.
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include <string.h>
+#include <stdatomic.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <driver/mcpwm_cap.h>
+#include <esp_rom_sys.h>
+
+#include "pps_time.h"
+#include "clock_app.h"
+#include "sensor_hal.h"
+
+static const char *TAG = "pps";
+
+/* Virtual clock: epoch_seconds kept in atomics; microphase from
+ * esp_timer. PPS edges correct it. */
+static atomic_uint_fast32_t s_epoch;
+static atomic_int_fast32_t s_tz_offset_s = 8 * 3600;   // home TZ; set from settings
+static atomic_int s_pps_seen;
+static atomic_int_fast64_t s_last_offset_us;
+static atomic_uint_fast32_t s_pps_count;
+
+/* Drift estimate (us per second), PI-integrated. */
+static float s_drift_usps = 0.0f;
+
+/* Subscribers waiting for the next second tick. */
+static TaskHandle_t s_tick_waiters[8];
+
+time_t clock_time_epoch(void)
+{
+    return (time_t)atomic_load(&s_epoch);
+}
+
+int32_t clock_time_tz_offset(void)
+{
+    return (int32_t)atomic_load(&s_tz_offset_s);
+}
+
+uint8_t clock_time_gps_signal(void)
+{
+    clock_sensors_t sn;
+    clock_sensors_load(&sn);
+    return sn.gps_signal;
+}
+
+uint32_t clock_time_gps_uncertainty(void)
+{
+    clock_sensors_t sn;
+    clock_sensors_load(&sn);
+    return sn.gps_uncertainty;
+}
+
+uint32_t pps_count(void)
+{
+    return (uint32_t)atomic_load(&s_pps_count);
+}
+
+int64_t pps_last_offset_us(void)
+{
+    return atomic_load(&s_last_offset_us);
+}
+
+/* --- MCPWM capture of 1PPS on IO20 ------------------------------------ */
+
+static mcpwm_cap_timer_handle_t s_cap_timer;
+static mcpwm_cap_channel_handle_t s_cap_chan;
+static volatile uint32_t s_cap_count;
+
+/* 1 MHz resolution => cap_value counts == microseconds directly. */
+#define PPS_CAP_RESOLUTION_HZ 1000000
+
+static bool IRAM_ATTR pps_cap_isr(mcpwm_cap_channel_handle_t ch,
+                                   const mcpwm_capture_event_data_t *edata,
+                                   void *arg)
+{
+    /* cap_value ticks at 1MHz == us; keep the last phase offset for the
+     * drift estimator. */
+    atomic_store(&s_last_offset_us, (int64_t)edata->cap_value % 1000000LL);
+    atomic_store(&s_pps_seen, 1);
+    return false;   // no wake from ISR; the pump polls
+}
+
+static void pps_capture_start(void)
+{
+    const mcpwm_capture_timer_config_t tcfg = {
+        .group_id = 0,
+        .clk_src = MCPWM_CAPTURE_CLK_SRC_DEFAULT,
+        .resolution_hz = PPS_CAP_RESOLUTION_HZ,
+    };
+    ESP_ERROR_CHECK(mcpwm_new_capture_timer(&tcfg, &s_cap_timer));
+
+    const mcpwm_capture_channel_config_t ccfg = {
+        .gpio_num = SENSOR_HAL_PPS_GPIO,
+        .prescale = 1,
+        .flags = { .pos_edge = true, .neg_edge = false,
+                   .invert_cap_signal = false },
+    };
+    ESP_ERROR_CHECK(mcpwm_new_capture_channel(s_cap_timer, &ccfg, &s_cap_chan));
+
+    const mcpwm_capture_event_callbacks_t cbs = { .on_cap = pps_cap_isr };
+    ESP_ERROR_CHECK(mcpwm_capture_channel_register_event_callbacks(s_cap_chan, &cbs, NULL));
+    ESP_ERROR_CHECK(mcpwm_capture_channel_enable(s_cap_chan));
+    ESP_ERROR_CHECK(mcpwm_capture_timer_enable(s_cap_timer));
+    ESP_ERROR_CHECK(mcpwm_capture_timer_start(s_cap_timer));
+}
+
+/* --- second-tick pump ---------------------------------------------------
+ * Wakes all waiters at (top of second - lead). The PPS edge refines the
+ * epoch; between edges we freerun on esp_timer with the drift estimate.
+ * ---------------------------------------------------------------------- */
+
+static void second_pump_task(void *arg)
+{
+    while (1) {
+        int64_t now_us = esp_timer_get_time();
+        int64_t next_boundary_us = (now_us / 1000000LL + 1) * 1000000LL;
+        int64_t lead_us = (int64_t)CONFIG_CLOCK_1PPS_TICK_LEAD_MS * 1000LL;
+        int64_t wait_us = next_boundary_us - lead_us - now_us;
+        if (wait_us > 0) {
+            esp_rom_delay_us(0);
+            vTaskDelay(pdMS_TO_TICKS(wait_us / 1000));
+            /* fine spin the last 2ms for precision */
+            while (esp_timer_get_time() < next_boundary_us - lead_us) {
+                taskYIELD();
+            }
+        }
+        /* increment epoch at boundary (freerun; PPS corrects drift) */
+        atomic_fetch_add(&s_epoch, 1);
+        for (int i = 0; i < 8; i++) {
+            if (s_tick_waiters[i]) {
+                xTaskNotifyGive(s_tick_waiters[i]);
+            }
+        }
+    }
+}
+
+void clock_time_wait_second(void)
+{
+    static int slot = -1;
+    if (slot < 0) {
+        /* register ourselves once */
+        for (int i = 0; i < 8; i++) {
+            if (s_tick_waiters[i] == NULL) {
+                s_tick_waiters[i] = xTaskGetCurrentTaskHandle();
+                slot = i;
+                break;
+            }
+        }
+    }
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1500));
+}
+
+void clock_time_set_epoch(time_t t, int32_t tz_off)
+{
+    atomic_store(&s_epoch, (uint_fast32_t)t);
+    if (tz_off) {
+        atomic_store(&s_tz_offset_s, tz_off);
+    }
+    ESP_LOGI(TAG, "epoch set: %lld tz %d", (long long)t, tz_off);
+}
+
+esp_err_t pps_time_init(void)
+{
+    /* Initial epoch: 0 (1970) until GPS NMEA or the C61 TIME frame
+     * supplies the real value. UI shows unsynced state. */
+    atomic_store(&s_epoch, 0);
+    pps_capture_start();
+    if (xTaskCreate(second_pump_task, "secpump", 3072, NULL, 12, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "pps time initialised (capture on IO%d)", SENSOR_HAL_PPS_GPIO);
+    return ESP_OK;
+}

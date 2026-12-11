@@ -1,0 +1,79 @@
+#pragma once
+/*
+ * sensor_hal.h — the single hardware abstraction seam.
+ *
+ * EVERY sensor/peripheral driver is accessed through this header. With
+ * CONFIG_CLOCK_SENSOR_SIM=y the sim implementations are linked in
+ * (sensors_sim.c) and no hardware peripheral is touched. The one flag
+ * controls the whole build (user requirement).
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include "clock_model.h"
+#include <esp_err.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- pin map (user's table, verbatim) ------------------------------------ */
+#define SENSOR_HAL_I2C_SDA   16
+#define SENSOR_HAL_I2C_SCL   17
+#define SENSOR_HAL_I2C_FREQ  100000   // 100 kHz (SCD30 max)
+#define SENSOR_HAL_UART1_RX  32        // LD2450 @256000
+#define SENSOR_HAL_UART1_TX  33
+#define SENSOR_HAL_UART1_BAUD 256000
+#define SENSOR_HAL_UART3_RX  18        // LD6003 @115200
+#define SENSOR_HAL_UART3_TX  19
+#define SENSOR_HAL_UART3_BAUD 115200
+#define SENSOR_HAL_UART2_RX  45        // GPS NMEA
+#define SENSOR_HAL_UART2_TX  46
+#define SENSOR_HAL_UART2_BAUD 9600
+#define SENSOR_HAL_PPS_GPIO  20        // 1PPS -> MCPWM capture
+#define SENSOR_HAL_RADAR_EN  21        // LD2450 MOSFET
+#define SENSOR_HAL_LD6003_EN 7         // TPS62827 EN
+#define SENSOR_HAL_VEML7700_INT 8
+#define SENSOR_HAL_AMP_SD     9
+#define SENSOR_HAL_WS2812_DIN 10
+#define SENSOR_HAL_I2S_BCLK   4
+#define SENSOR_HAL_I2S_LRC    5
+#define SENSOR_HAL_I2S_DIN    6
+#define SENSOR_HAL_BACKLIGHT_PIN 26   // WT99 P4 DSI backlight PWM
+
+/* ---- sensor drivers (hw or sim, one flag decides) ------------------------ */
+
+/* Polls every sensor present in the current power mode; updates the
+ * app snapshot. Called from the sensor task at ~1 Hz. */
+void sensor_hal_poll_all(void);
+
+/* Power gating: the power-mode engine calls these when transitioning. */
+void sensor_hal_ld2450_power(bool on);    // RADAR_EN MOSFET
+void sensor_hal_ld6003_power(bool on);    // EN pin on TPS62827
+void sensor_hal_screen_power(bool on);
+void sensor_hal_ws2812_power(bool on);   // run LEDs from the alarm task
+
+/* GPS NMEA pump: parses $GxRMC/$GxGGA, sets the epoch (pps_time), and
+ * updates gps fields in the snapshot. Called from its own task. */
+void sensor_hal_gps_task(void *arg);
+
+/* I2C devices present/health (for honest disconnected reporting). */
+bool sensor_hal_probe_i2c_devices(void);
+
+/* Audio (MAX98357A + I2S): alarm ramp 0..volume over ramp seconds. */
+esp_err_t sensor_hal_audio_init(void);
+void sensor_hal_alarm_ramp_start(void);
+void sensor_hal_alarm_ramp_stop(void);
+
+/* WS2812B: white full-brightness flash pattern for alarm LIGHT. */
+esp_err_t sensor_hal_ws2812_init(void);
+void sensor_hal_ws2812_flash(bool on);
+
+/* SSD1306 status display: statusbar (GPS, uncertainty, wifi+c61, next
+ * alarm). */
+esp_err_t sensor_hal_ssd1306_init(void);
+void sensor_hal_ssd1306_statusbar(const clock_status_t *st, const clock_sensors_t *sn);
+
+#ifdef __cplusplus
+}
+#endif

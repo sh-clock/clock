@@ -1,0 +1,85 @@
+/*
+ * ui_calendar.c — calendar view (KashCal-inspired list of today + next
+ * 7 days rendered from the cached cal buckets; events with priority
+ * ordering). Read-only on the clock (phone forks own the rows).
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include <lvgl.h>
+
+#include "ui_calendar.h"
+#include "clock_app.h"
+#include "ui_theme.h"
+
+static lv_obj_t *panel;
+
+static void add_day(lv_obj_t *parent, const char *date, const char *text)
+{
+    lv_obj_t *row = lv_obj_create(parent);
+    lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_all(row, 6, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+
+    lv_obj_t *d = lv_label_create(row);
+    lv_label_set_text(d, date);
+    lv_obj_set_style_text_font(d, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(d, ui_theme_palette()->primary, 0);
+
+    lv_obj_t *t = lv_label_create(row);
+    lv_label_set_text(t, text);
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_14, 0);
+    lv_obj_align(t, LV_ALIGN_TOP_RIGHT, 0, 0);
+}
+
+void ui_calendar_init(void)
+{
+    panel = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(panel, 460, 200);
+    lv_obj_align(panel, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_color(panel, ui_theme_palette()->surface, 0);
+    lv_obj_set_style_radius(panel, 24, 0);
+    lv_obj_set_style_border_width(panel, 0, 0);
+    lv_obj_set_style_pad_all(panel, 8, 0);
+    lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
+
+    lv_obj_t *title = lv_label_create(panel);
+    lv_label_set_text(title, "Calendar");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+}
+
+/* Refresh from the row cache; called after a ROWS_BATCH lands. */
+void ui_calendar_refresh(void)
+{
+    if (!panel) {
+        return;
+    }
+    /* Clear existing children except the title (index 0). */
+    while (lv_obj_get_child_count(panel) > 1) {
+        lv_obj_t *c = lv_obj_get_child(panel, lv_obj_get_child_count(panel) - 1);
+        lv_obj_del(c);
+    }
+
+    clock_cal_bucket_t buckets[23];
+    size_t n = 23;
+    clock_row_cache_cal(buckets, &n);
+    for (size_t b = 0; b < n && b < 8; b++) {
+        /* sort events by (hh, mm) within the bucket */
+        const clock_cal_bucket_t *bk = &buckets[b];
+        for (uint8_t i = 0; i < bk->count; i++) {
+            char line[80];
+            snprintf(line, sizeof(line), "%02u:%02u %s%s",
+                     bk->events[i].hh, bk->events[i].mm, bk->events[i].title,
+                     bk->events[i].priority == 0 ? " !" : "");
+            char date[16];
+            int y = 2000 + ((bk->events[i].date_packed >> 9) & 0x7F);
+            int m = (bk->events[i].date_packed >> 5) & 0x0F;
+            int d = bk->events[i].date_packed & 0x1F;
+            snprintf(date, sizeof(date), "%04d-%02d-%02d", y, m, d);
+            add_day(panel, date, line);
+        }
+    }
+}

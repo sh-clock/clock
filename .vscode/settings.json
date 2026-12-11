@@ -1,0 +1,33 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "P4 App (esp32p4)",
+            "sdkconfig": "sdkconfig.p4",
+            "buildDirectory": "build-p4",
+            "customTaskBeforeBuild": "",
+            "idfTarget": "esp32p4",
+            "openOCDTarget": "esp32p4",
+            "overrideValue": "idf.customTaskBeforeBuild=",
+            "flashBaudRate": "460800"
+        },
+        {
+            "name": "C61 Engine (esp32c61)",
+            "sdkconfig": "sdkconfig.c61",
+            "buildDirectory": "build-c61",
+            "idfTarget": "esp32c61",
+            "openOCDTarget": "esp32c61",
+            "overrideValue": "idf.customTaskBeforeBuild=",
+            "flashBaudRate": "460800"
+        },
+        {
+            "name": "S3 Tester (esp32s3)",
+            "sdkconfig": "sdkconfig.s3",
+            "buildDirectory": "build-s3",
+            "idfTarget": "esp32s3",
+            "openOCDTarget": "esp32s3",
+            "overrideValue": "idf.customTaskBeforeBuild=",
+            "flashBaudRate": "460800"
+        }
+    ]
+}

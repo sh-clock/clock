@@ -1,0 +1,60 @@
+#pragma once
+/*
+ * clock_app.h — global app object and accessors.
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include "clock_model.h"
+#include <esp_err.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    /* atomic sensor snapshot */
+    struct {
+        uint32_t seq;
+        clock_sensors_t data;
+    } sensors;
+
+    /* plaintext row cache (engine keeps it fresh; L4 offline authority) */
+    struct {
+        clock_alarm_t alarms[CLOCK_ALARM_MAX];
+        size_t alarm_count;
+        clock_cal_bucket_t cal_buckets[23];
+        size_t cal_bucket_count;
+        clock_todo_t todos[CLOCK_TODO_MAX];
+        size_t todo_count;
+    } row_cache;
+    SemaphoreHandle_t row_cache_lock;
+
+    clock_settings_t settings;
+    SemaphoreHandle_t settings_lock;
+
+    clock_mode_t mode;
+    clock_status_t status;
+} clock_app_t;
+
+clock_app_t *clock_app(void);
+esp_err_t clock_app_init(void);
+
+void clock_sensors_store(const clock_sensors_t *in);
+void clock_sensors_load(clock_sensors_t *out);
+
+size_t clock_row_cache_alarms(clock_alarm_t *out, size_t cap);
+void clock_row_cache_replace(const clock_alarm_t *alarms, size_t count);
+void clock_row_cache_cal(clock_cal_bucket_t *out, size_t *count_io);
+void clock_row_cache_cal_replace(const clock_cal_bucket_t *buckets, size_t count);
+void clock_row_cache_todo(clock_todo_t *out, size_t *count_io);
+void clock_row_cache_todo_replace(const clock_todo_t *todos, size_t count);
+
+void clock_settings_load(clock_settings_t *out);
+void clock_settings_store(const clock_settings_t *in);
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,165 @@
+# WORKLOG — SH-CLOCK (ESP32-P4 + C61 split clock, S3 tester)
+
+Repos:
+- `sh-clock/clock`      — this monorepo (P4 app + C61 engine + S3 tester, single VSCode ESP-IDF project)
+- `sh-clock/clock-c61`  — (reserved) standalone C61 engine export
+- `sh-clock/clock-s3`   — (reserved) standalone S3 tester export
+- `sh-clock/harnesses`  — test harnesses (QEMU runners, fake sensors, protocol conformance)
+- `sh-clock/clock-app`  — phone app fork (BlackyHawky Clock, GPL-3.0)
+
+## THE COMMANDMENTS (embedded verbatim per user order — DO NOT DELETE)
+
+- PRIORITISE ACCURACY ABOVE ALL ELSE
+- PRIORITISE ACCURACY ABOVE ALL ELSE
+- PRIORITISE ACCURACY ABOVE ALL ELSE
+
+- TEST ALL WORK PRIOR TO SHIPPING
+- UILISE VLM and PIXEL PEEPING capabilities to ENSURE the OUTPUT IS CORRECT
+- DO NOT ONLY PERFORM A SMOKE TEST - A FULL AUDIT MUST BE CONDUCTED
+- USE MULTIPLE PARALLEL AGENTS TO PERFORM CONSTANT CODE CHECKS
+- Once an error is identified, pause, check to the offending lines and surrounding context to ensure it is NOT a FALSE POSTIVE
+- If a seperate platform is being used (i.e ESP32-S3 AND ESP32-P4, EMULATE IT AS BEST AS POSSIBLE)
+    - You do not have root. Download a reputable toolchain from a reputable source.
+    - IF POSSIBLE, use well ESTABLISHED EMULATORS to achieve this purpose.
+    IF THIS IS NOT POSSIBLE (i.e certain hardware components):
+    - ATTEMPT TO EMULATE ALL HARDWARE COMPONENTS (i.e ILI9488 based screen) using a HOMEMADE EMULATOR built VIA reputable DOCUMENTATION!
+- PIRORITISE COPYING VERBATIM CODE FROM Open Source Projects that allow this (i.e Have GPL or similar licences) (to reduce chance of LLM induced error)
+    - PORT LOGIC where required, ensuring the functionality remains VERBATIM.
+- Once a SIGNIFICANT portion is written, launch 3+ parallel agents to AUDIT the new sections of code - IT IS BETTER TO PREVENT BUGS DURING THE WRITING OF CODE rather than HUNT them down in the future!
+- If ANY ERRORS are found, Continue launching audit agents until NO MORE ERRORS ARE FOUND
+- ENSURE ALL agents do not have a corrupted context - I.e ENSURE the AGENTS DO NOT ASSUME ANY CODE IS CORRECT - THEY MUST be CRITICAL and HARSH on their inspections
+- Perfom CONSISTENT Pushes To an EXTERNAL REPO (if possible) to ENSURE PROGRESS IS NOT LOST should a hang or crash occur
+- VISUAL audits are just as important as code audits - DO NOT ASSUME THAT code translates to the correct visuals
+- YOU ARE NOT TO stop AUDITING until ALL ERRORS have been removed
+- AUDITING MUST be conducted like a REAL HUMAN DEVELOPER.
+    - This means ACTUALLY COMMUNICATING with the UI and ENSURING it works AS INTENDED.
+    - You are ALLOWED and ENCOURAGED to use harnesses AND debugging code - as long as it is on a seperate branch.
+- PARALLEL agents MUST utilise the shared WORKLOG.MD to COORDINATE audits - I.e they are to combine all found errors and cross check them.
+- ACCURACY IS VALUED OVER EVERYTHING
+- Efficiency is the SECOND most valued thing - CODE MUST BE EFFICIENT!
+    An example of what NOT to do is to write a full FIPS js implementation of AES when the native crypto libaries exist!
+- Do NOT use shortcuts. Do not use MANUAL PATCHES/HACKS - ALL CODE MUST BE FULLY UNDERSTOOD - Do **NOT** implement patches/hacks to 'fix' the OUTPUT!!
+- If CONTEXT is running out: STOP and report what has been done. The ORDER to CONTINUE will be given!
+- READ RELEVANT CODE FULLY - DO NOT SKIM READ
+- DO NOT HALLUCINATE OR 'overthink' REFERENCES UNTIL HARD EVIDENCE can be EXTRACTED from REAL REPOS OR relevant DOCUMENTATION
+- DO NOT ASSUME ANYTHING WITHOUT EVIDENCE
+- The KEY AIM is for PRODUCTION READY, BUG FREE CODE. If there are BUGS unearthed by normal usage, you HAVE FAILED.
+
+- Once the code is written and audited, STRESS TEST with multiple parallel agents with Common AND niche cases.
+    THIS must COVER A significant proportion of use cases.
+    If errors are unearthed, YOU MUST FIX THEM using the method PINNED ABOVE.
+    DO NOT apply a FIX, NOT TEST AND SHIP. YOU MUST CONTINUE FIXING AND TESTING UNTIL NO ERRORS ARE FOUND.
+    DO NOT BE LAZY. You MUST ACT AS IF YOU ARE A REAL DEVELOPER, but EVEN MORE METICULOUS.
+
+- If a GITHUB PAT is given, (you should be) allowed to utilise github codespaces. ...
+- ... (codespace budget rules acknowledged: 120 core-hours/month, 15GB storage; turn off when done)
+- Another benefit is you have root and SSH and decent compute power plus larger storage PLUS (free) permeanant repo storage for code - use these to your advantage.
+- The same goes for github actions - you are allowed and encouraged to use it if it is a faster alternative. ...
+- Your inbuilt summary is almost always outdated or wrong, do not rely on it during thinking time.
+- Note: your sandbox is very unreliable and will clear periodically (assume every new prompt). Do NOT rely on it for long term storage!
+- If Crashes occur, READ the worklog AND check sandbox state. If Sandbox is wiped, reclone repos (that is exactly why I want consistent remote pushes)
+
+- DO NOT BE LAZY. DO NOT FAIL.
+
+- IF IT IS NOT POSSIBLE TO MEET THESE COMMANDMENTS, STOP AND REPORT WHY.
+
+- RESPOND IN ENGLISH ONLY.
+- RESPOND IN ENGLISH ONLY.
+
+## HARDWARE (verified facts)
+
+Board: wireless-tag **WT99P461_S1_1V1** (user calls it "ESP32P4C61-TINY"; Waveshare does NOT sell a board with
+that exact name — verified against waveshare.com product category listing 2026-12-11; the wireless-tag board is
+the P4+C61 tiny board. On-module C61 talks to P4 over SPI full-duplex via ESP-Hosted on the WT99 sample:
+MOSI=GPIO14, MISO=GPIO15, CLK=GPIO18, CS=GPIO19, handshake=GPIO16, data-ready=GPIO17, slave-reset=GPIO13.
+The wireless tag board has NO headers on it yet; the S3 devkit does.)
+
+- P4: ESP32-P4NRW32X-S1: dual-core RISC-V @400MHz, 32MB PSRAM on-module, 16MB flash (WT99 sdkconfig).
+- C61: ESP32-C61-M,
+single core RISC-V + WiFi/BLE. Chip revision min 0x0014 (v6.1.1 Kconfig).
+- Screen: Waveshare 4.3inch-DSI-Touch-A: ST7701S MIPI-DSI 2-lane, 480x800 (RGB888), GT911 touch over I2C routed
+  through the DSI FPC, 500cd/m2. DSI lane rate per Waveshare sample code (verified against Waveshare esp-idf port
+  below).
+- I2C bus: SSD1306 0x3C, SCD30 0x61, VEML7700 0x10, GT911 0x5D/0x14 (GT911 0x5D chosen).
+- S3: devkit with headers — used as the TESTER (sensor simulation + protocol conformance host).
+
+## User pin map (verbatim from the plan; board pins not connected yet, so pin map is authoritative)
+
+| Pin | Signal | Notes |
+|---|---|---|
+| IO4 | I2S_BCLK | MAX98357A |
+| IO5 | I2S_LRC | MAX98357A |
+| IO6 | I2S_DIN | MAX98357A |
+| IO7 | LD6003_EN | TPS62827 EN (LP-domain pin, radar gating) |
+| IO8 | VEML7700_INT | threshold interrupt (LP pin, wake-on-light) |
+| IO9 | AMP_SD | MAX98357A shutdown |
+| IO10 | WS_DIN | WS2812B (RMT) |
+| IO16 | I2C0_SDA | SDA |
+| IO17 | I2C0_SCL | 100 kHz (SCD30 max) |
+| IO18 | UART3_RX | LD6003 @115200 |
+| IO19 | UART3_TX | LD6003 |
+| IO20 | PPS_CAP | GPS 1PPS → MCPWM capture |
+| IO21 | RADAR_EN | LD2450 MOSFET gate |
+| IO32 | UART1_RX | LD2450 @256000 |
+| IO33 | UART1_TX | LD2450 |
+| IO45 | UART2_RX | GPS AN3126 NMEA/UBX |
+| IO46 | UART2_TX | GPS |
+
+## Architecture decisions (verified against protocol v5.0 upload)
+
+- Monorepo, ONE VSCode ESP-IDF v6.1.1 project: targets `esp32p4` (app), `esp32c61` (engine), `esp32s3` (tester).
+- P4 = display/alarm app: NO keys, NO network. C61 = network+crypto engine: AES1+AUTH_CLOCK in NVS,
+  AES-GCM software (mbedTLS), esp_websocket / esp_http_client, SNTP. NOT esp_hosted (protocol §18.2) —
+  the C61 is a standalone protocol client over its own WiFi; the P4 talks to it via UART RPC
+  (protocol §18.4 sketch: CONFIG_VER, ROWS_BATCH, EVENT, PRESENCE, TIME, NET_STATE, OTA_BLOCK, SAS_SHOW /
+  ROWS_ACK, TELEMETRY, EXIT_PROOF, OTA_BEGIN/COMMIT, SAS_CONFIRM).
+- Sensor simulation: ONE compiler flag `CONFIG_CLOCK_SENSOR_SIM` (Kconfig bool) — when set, all sensor drivers
+  (SCD30, LD2450, LD6003, VEML7700, GPS, GT911, SSD1306, WS2812) are replaced by simulated data feeds. Also
+  honored identically on S3 tester.
+- S3 tester = same clock app built for esp32s3 with ILI9488 SPI display emulator harness + sensor sim; used to
+  exercise the full state machine, alarm engine, protocol client (against a local fake Worker), and render the UI.
+
+## Log
+
+YYYY-MM-DD HH:MM — event — author
+
+## Session log 2026-12-11 (build session 1)
+
+### DONE (verified by real compiles with the official ESP-IDF v6.1.1 toolchain)
+- Toolchain: ESP-IDF v6.1.1 (git clone, install.sh, riscv32+xtensa GCC 15.2) — WORKING.
+- QEMU: espressif qemu esp-develop-9.2.2-20261109 (riscv32: esp32p4/esp32c61 machines; xtensa: esp32s3) installed at /home/z/qemu/qemu/bin with LD_LIBRARY_PATH=/home/z/qemu/lib (libslirp extracted from Ubuntu jammy deb, no root).
+- Monorepo /home/z/my-project/clock = ONE VSCode ESP-IDF project, 3 targets:
+  * esp32p4 — clock app (LVGL9 + esp_lvgl_port + esp_lcd_st7701 DSI + GT911 + led_strip v3): BUILDS.
+  * esp32c61 — engine (net_client, crypto via mbedTLS v4 PSA API, bus_server, ws_frame, ota, setup_channel): BUILDS.
+  * esp32s3 — tester with CONFIG_CLOCK_SENSOR_SIM=y: BUILDS (after moving the 1.15MB sim framebuffer to SPIRAM).
+- Sensor simulation behind ONE flag: CONFIG_CLOCK_SENSOR_SIM (Kconfig; sensors_sim.c+sim_hw.c vs sensors_hw.c+drivers). Same flag honored on P4/S3.
+- Bus protocol v5.0 §18.4 frames: bus_proto.c (CRC-32, magic, ver, resync parse) with encode/parse used by both P4 bus_client and C61 bus_server.
+- Alarm engine: weekly/once, 05:00 floor, last_fired NVS suppression (alarm_state.c), require_exit escalation 5min re-ring + 360min cap -> MISSED, snooze/silence.
+- Power modes state machine per plan: NIGHT_STANDBY/NIGHT_SLEEP/DAY_IDLE/ACTIVE/ALARM with lux+time window+presence rules.
+- pps_time: MCPWM capture (IDF 6.1.1 real API: mcpwm_capture_*, 1MHz resolution) + second pump with CLOCK_1PPS_TICK_LEAD_MS.
+- Crypto (C61, PSA): HKDF "clock-v5/<domain>" subkeys, GCM row decrypt AAD u8(len(id))||id||u32be(ver)||u32be(ep), WS AAD "ws"||kind||u32be(ts), occ HMAC hex16. Tag fail => DROP (T2).
+- CI: .github/workflows/ci.yml builds all 3 targets on push.
+- License: GPL-3.0 (inherited from repo LICENSE).
+
+### BLOCKERS (report per commandments)
+- PAT has READ ONLY access (no Contents:write) — every push/API-write returns 403.
+  Need Contents:Read+write (+Workflows:Read+write for CI file) on a fine-grained PAT for sh-clock/* repos to push.
+  Meanwhile everything is committed locally in /home/z/my-project/clock and snapshotted to download/.
+
+### NOT DONE YET (next session, in order)
+1. Audit pass (3+ parallel agents): alarm engine edge cases, power-mode transitions, row_json strictness, bus framing fuzz, PSA crypto vs protocol spec.
+2. QEMU boot test of the three images (qemu-system-riscv32 -M esp32p4 etc.), serial log audit, fix boot panics.
+3. Visual audit: render UI via sim framebuffer -> PPM snapshot -> VLM/pixel peeping (sim_hw_screen_snapshot exists).
+4. Stress tests: parallel agents with common+niche cases; fix until clean.
+5. glTF wallpaper renderer (ACTIVE mode) — not started (deferred by design to after core audit).
+6. X25519 setup channel full implementation (setup_channel.c is stage-1 stub).
+7. OTA Ed25519 verify + esp_serial_flasher reflash of engine (ota_engine.c is stub).
+
+### Facts verified this session (for future agents, do NOT re-derive)
+- "ESP32P4C61-TINY" does not exist on Waveshare (checked waveshare.com category listing + wiki). The wireless-tag WT99P461_S1_1V1 is the P4+C61 tiny board; esp_hosted SPI pins from its sdkconfig: MOSI=14, MISO=15, CLK=18, CS=19, handshake=16, data-ready=17, slave-reset=13. User's pin map (IO16/17 I2C etc.) takes precedence as the board has no headers yet.
+- ESP-IDF v6.1.1 tag exists; supports esp32p4/esp32c61/esp32s3 (Kconfig + toolchains verified).
+- esp_lcd_st7701 v2.0.3 (targets s3/s31/p4), esp_lvgl_port 2.8.0, lvgl 9.2, led_strip v3 (v2.5.5 breaks on IDF6).
+- mbedTLS v4 in IDF6: classic gcm/hkdf headers moved; use PSA crypto API (psa/crypto.h).
+- i2c_device_config_t uses .device_address (not .dev_addr); i2s_std uses .gpio_cfg; MCPWM capture uses mcpwm_capture_* types.
+- The S3 sdkconfig needs CONFIG_LV_FONT_MONTSERRAT_48=y (p4 got it appended too).
+

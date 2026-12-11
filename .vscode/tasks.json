@@ -1,0 +1,60 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build P4",
+            "type": "shell",
+            "command": "idf.py -B build-p4 -DSDKCONFIG=../sdkconfig.p4 build",
+            "options": {
+                "env": {
+                    "IDF_TARGET": "esp32p4"
+                }
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "Build C61",
+            "type": "shell",
+            "command": "idf.py -B build-c61 -DSDKCONFIG=../sdkconfig.c61 build",
+            "options": {
+                "env": {
+                    "IDF_TARGET": "esp32c61"
+                }
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "Build S3 Tester",
+            "type": "shell",
+            "command": "idf.py -B build-s3 -DSDKCONFIG=../sdkconfig.s3 build",
+            "options": {
+                "env": {
+                    "IDF_TARGET": "esp32s3"
+                }
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "QEMU P4",
+            "type": "shell",
+            "command": "idf.py -B build-p4 -DSDKCONFIG=../sdkconfig.p4 qemu monitor",
+            "options": {
+                "env": {
+                    "IDF_TARGET": "esp32p4"
+                }
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "QEMU S3",
+            "type": "shell",
+            "command": "idf.py -B build-s3 -DSDKCONFIG=../sdkconfig.s3 qemu monitor",
+            "options": {
+                "env": {
+                    "IDF_TARGET": "esp32s3"
+                }
+            },
+            "problemMatcher": []
+        }
+    ]
+}

@@ -1,0 +1,17 @@
+# Build outputs
+build*/
+sdkconfig.old
+dependencies.lock
+managed_components/
+
+# QEMU artifacts
+qemu_flash.bin
+flasher_args.json
+
+# Editor
+.clangd
+.cache/
+
+# Test artifacts (keep harness sources, not binaries)
+test*/**/*.bin
+*.log

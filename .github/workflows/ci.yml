@@ -1,0 +1,32 @@
+name: CI
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32p4, esp32c61, esp32s3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: ESP-IDF setup
+        run: |
+          mkdir -p ~/esp
+          git clone --depth 1 --branch v6.1.1 --recurse-submodules --shallow-submodules https://github.com/espressif/esp-idf.git ~/esp/idf
+          ~/esp/idf/install.sh ${{ matrix.target }}
+          . ~/esp/idf/export.sh
+      - name: Build ${{ matrix.target }}
+        run: |
+          . ~/esp/idf/export.sh
+          idf.py -B build-${{ matrix.target }} -DSDKCONFIG=sdkconfig.${{ matrix.target }} \
+                 -DSDKCONFIG_DEFAULTS="sdkconfig.${{ matrix.target }};sdkconfig.sim" build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fw-${{ matrix.target }}
+          path: |
+            build-${{ matrix.target }}/*.bin
+            build-${{ matrix.target }}/bootloader/*.bin
+          retention-days: 7

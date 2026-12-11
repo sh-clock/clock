@@ -1,0 +1,73 @@
+/*
+ * bus_proto.c — frame encode/parse + CRC-32 (IEEE, reflected, poly
+ * 0xEDB88320) for the P4<->C61 UART RPC. Pure C, no dynamic allocation,
+ * runs on all three targets and in host-side unit tests.
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include "bus_proto.h"
+
+uint32_t bus_crc32(const uint8_t *data, size_t len)
+{
+    /* Table-free bitwise implementation: short frames, cheap on all
+     * targets; avoids a 1KiB table in .rodata. Same result as zlib's
+     * crc32(0, data, len) with init pre/post-inverted handling. */
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+size_t bus_frame_encode(uint8_t type, const uint8_t *body, uint16_t len, uint8_t *out)
+{
+    out[0] = BUS_MAGIC0;
+    out[1] = BUS_MAGIC1;
+    out[2] = BUS_VERSION;
+    out[3] = type;
+    out[4] = (uint8_t)(len & 0xFF);
+    out[5] = (uint8_t)(len >> 8);
+    for (uint16_t i = 0; i < len; i++) {
+        out[BUS_FRAME_OVERHEAD + i] = body[i];
+    }
+    uint32_t crc = bus_crc32(out, 6 + (size_t)len);
+    out[6 + len]     = (uint8_t)(crc & 0xFF);
+    out[7 + len]     = (uint8_t)((crc >> 8) & 0xFF);
+    out[8 + len]     = (uint8_t)((crc >> 16) & 0xFF);
+    out[9 + len]     = (uint8_t)((crc >> 24) & 0xFF);
+    return BUS_FRAME_OVERHEAD + (size_t)len;
+}
+
+int bus_frame_parse(const uint8_t *buf, size_t buf_len, bus_frame_t *out)
+{
+    if (buf_len < BUS_FRAME_OVERHEAD) {
+        return 0;
+    }
+    if (buf[0] != BUS_MAGIC0 || buf[1] != BUS_MAGIC1) {
+        return -1;
+    }
+    if (buf[2] != BUS_VERSION) {
+        return -1;
+    }
+    uint16_t len = (uint16_t)buf[4] | ((uint16_t)buf[5] << 8);
+    size_t total = BUS_FRAME_OVERHEAD + (size_t)len;
+    if (buf_len < total) {
+        return 0;
+    }
+    uint32_t want = (uint32_t)buf[6 + len]
+                 | ((uint32_t)buf[7 + len] << 8)
+                 | ((uint32_t)buf[8 + len] << 16)
+                 | ((uint32_t)buf[9 + len] << 24);
+    if (bus_crc32(buf, 6 + (size_t)len) != want) {
+        return -1;
+    }
+    out->type = buf[3];
+    out->len = len;
+    out->body = buf + BUS_FRAME_OVERHEAD;
+    return (int)total;
+}

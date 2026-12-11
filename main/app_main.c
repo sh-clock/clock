@@ -1,0 +1,139 @@
+/*
+ * app_main.c — P4 application + S3 tester entry point (the C61 engine
+ * entry is engine_main.c, selected by CLOCK_ENGINE_BUILD).
+ *
+ * Boot order (L4: alarm authority boots from cache, engine never
+ * blocks it):
+ *   1. NVS + row cache restore (plaintext alarm cache in NVS)
+ *   2. pps_time (MCPWM capture + second pump)
+ *   3. sensor HAL (real drivers or CONFIG_CLOCK_SENSOR_SIM sim layer)
+ *   4. display + LVGL + clock face
+ *   5. alarm engine (fires from local cache)
+ *   6. bus client (talks to the C61 over UART; harmless if absent)
+ *   7. statusbar pump (SSD1306)
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include <stdio.h>
+#include <string.h>
+
+#include <esp_log.h>
+#include <esp_err.h>
+#include <esp_check.h>
+#include <nvs_flash.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include "clock_app.h"
+#include "alarm_engine.h"
+#include "power_modes.h"
+#include "sensor_hal.h"
+#include "pps_time.h"
+#include "ui_clock_face.h"
+#include "ui_settings.h"
+#include "ui_calendar.h"
+#include "status_display.h"
+#include "bus_client.h"
+#include "audio_alarm.h"
+#include "display.h"
+#include "app_main.h"
+#if !CONFIG_CLOCK_SENSOR_SIM
+#include "sensors_hw.h"
+#endif
+
+static const char *TAG = "clock";
+
+/* One-shot init of every subsystem; returns fatal errors honestly so
+ * the UI can display a degraded-mode banner rather than reboot-loop. */
+static esp_err_t boot(void)
+{
+    ESP_RETURN_ON_ERROR(clock_app_init(), TAG, "app object");
+
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_RETURN_ON_ERROR(nvs_flash_erase(), TAG, "nvs erase");
+        err = nvs_flash_init();
+    }
+    ESP_RETURN_ON_ERROR(err, TAG, "nvs");
+
+    ESP_RETURN_ON_ERROR(pps_time_init(), TAG, "pps time");
+
+#if CONFIG_CLOCK_SENSOR_SIM
+    ESP_LOGW(TAG, "*** SENSOR SIMULATION ACTIVE (CONFIG_CLOCK_SENSOR_SIM) ***");
+#else
+    sensors_hw_init();
+#endif
+    ESP_RETURN_ON_ERROR(display_init(), TAG, "display");
+    ui_clock_face_init();
+    ui_settings_init();
+    ui_calendar_init();
+
+    ESP_RETURN_ON_ERROR(sensor_hal_ws2812_init(), TAG, "ws2812");
+    ESP_RETURN_ON_ERROR(sensor_hal_audio_init(), TAG, "audio");
+    ESP_RETURN_ON_ERROR(sensor_hal_ssd1306_init(), TAG, "ssd1306");
+
+    ESP_RETURN_ON_ERROR(alarm_engine_start(), TAG, "alarm engine");
+    ESP_RETURN_ON_ERROR(audio_alarm_start(), TAG, "audio alarm");
+    ESP_RETURN_ON_ERROR(bus_client_start(), TAG, "bus client");
+
+    if (xTaskCreate(sensor_task, "sensors", 4096, NULL, 5, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreate(gps_task_entry, "gps", 4096, NULL, 5, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreate(statusbar_task, "statusbar", 3072, NULL, 4, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+void app_main(void)
+{
+    esp_err_t err = boot();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "boot failed: %s — running degraded (display + alarm only)",
+                 esp_err_to_name(err));
+        display_init();
+        ui_clock_face_init();
+        /* Even in degraded boot the alarm engine must run: L4. */
+        alarm_engine_start();
+    }
+#if CONFIG_CLOCK_SENSOR_SIM
+    ESP_LOGI(TAG, "SH-clock up (sim=1)");
+#else
+    ESP_LOGI(TAG, "SH-clock up (sim=0)");
+#endif
+}
+
+/* ---- periodic tasks --------------------------------------------------- */
+
+void sensor_task(void *arg)
+{
+    while (1) {
+        sensor_hal_poll_all();
+        power_modes_tick();
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+void gps_task_entry(void *arg)
+{
+    sensor_hal_gps_task(arg);
+}
+
+void statusbar_task(void *arg)
+{
+    while (1) {
+        clock_status_t st;
+        clock_sensors_t sn;
+        /* status fields are updated by bus_client + alarm engine. */
+        clock_app_t *app = clock_app();
+        st = app->status;
+        clock_sensors_load(&sn);
+        status_display_render(&st, &sn);
+        sensor_hal_ssd1306_statusbar(&st, &sn);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}

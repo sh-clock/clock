@@ -1,0 +1,105 @@
+/*
+ * display.c — MIPI-DSI ST7701S panel bring-up (P4) and sim framebuffer
+ * (S3 tester + CONFIG_CLOCK_SENSOR_SIM builds). LVGL 9 renders to the
+ * same 480x800 logical canvas in both paths; the sim blits to the
+ * emulated panel so host tests can snapshot pixels.
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include <esp_log.h>
+#include <esp_err.h>
+#include <string.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <lvgl.h>
+
+#include "display.h"
+#include "sim_hw.h"
+
+static const char *TAG = "display";
+
+#if CONFIG_IDF_TARGET_ESP32P4 && !CONFIG_CLOCK_SENSOR_SIM
+
+/* Real panel: Waveshare 4.3" DSI (ST7701S) 480x800 RGB888, 2 lanes.
+ * Implementation in private/display_p4.inc (keeps DSI headers out of
+ * the sim path). */
+#include "display_p4.inc"
+
+esp_err_t display_init(void)
+{
+    return display_p4_init();
+}
+
+void display_set_backlight(uint8_t pct)
+{
+    display_p4_backlight(pct);
+}
+
+void display_power(bool on)
+{
+    display_p4_power(on);
+}
+
+#else
+
+/* Sim/S3: LVGL renders into a draw buffer; flush blits into the
+ * emulated panel. A FreeRTOS task pumps lv_timer. */
+static uint8_t s_draw[480 * 16 * 3];
+static lv_display_t *s_disp;
+static bool s_backlight = true;
+
+static void sim_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
+{
+    const int w = area->x2 - area->x1 + 1;
+    const int h = area->y2 - area->y1 + 1;
+    if (w > 0 && h > 0) {
+        sim_hw_screen_blit(px, area->x1, area->y1, w, h);
+    }
+    lv_display_flush_ready(disp);
+}
+
+static uint32_t lv_tick_cb(void)
+{
+    /* LVGL9: lv_tick_get_elapsed returns ms since last call */
+    lv_tick_inc(10);
+    return 10;
+}
+
+static void lv_pump_task(void *arg)
+{
+    while (1) {
+        uint32_t next = lv_timer_handler();
+        vTaskDelay(pdMS_TO_TICKS(next > 10 ? 10 : (next ? next : 5)));
+    }
+}
+
+esp_err_t display_init(void)
+{
+    lv_init();
+    lv_tick_set_cb(lv_tick_cb);
+    s_disp = lv_display_create(SIM_HW_SCREEN_W, SIM_HW_SCREEN_H);
+    if (!s_disp) {
+        return ESP_FAIL;
+    }
+    lv_display_set_flush_cb(s_disp, sim_flush);
+    lv_display_set_buffers(s_disp, s_draw, NULL, sizeof(s_draw),
+                            LV_DISPLAY_RENDER_MODE_PARTIAL);
+    if (xTaskCreate(lv_pump_task, "lvgl", 8192, NULL, 6, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "sim display up (%dx%d)", SIM_HW_SCREEN_W, SIM_HW_SCREEN_H);
+    return ESP_OK;
+}
+
+void display_set_backlight(uint8_t pct)
+{
+    s_backlight = pct > 0;
+}
+
+void display_power(bool on)
+{
+    sim_hw_screen_power(on);
+}
+
+#endif

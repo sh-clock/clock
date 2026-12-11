@@ -1,0 +1,51 @@
+menu "Clock configuration"
+
+    config CLOCK_ENGINE_BUILD
+        bool "Build as C61 network/crypto engine (no app, no display)"
+        default n
+        help
+            Selects the split-clock engine personality. On the C61 target this
+            is forced on; on S3/P4 it stays off.
+
+    config CLOCK_SENSOR_SIM
+        bool "Simulate all sensors (one flag for the whole repo)"
+        default n
+        help
+            When enabled, every sensor driver (SCD30, LD2450, LD6003,
+            VEML7700, GPS, GT911 touch, SSD1306 status display, WS2812 LEDs)
+            is replaced by a deterministic simulated data feed. Sensor
+            disconnection reporting is exercised through the same interface.
+
+    config CLOCK_1PPS_TICK_LEAD_MS
+        int "Draw-ahead lead time so the second tick lands on the real second"
+        range -500 500
+        default 0
+        help
+            Fixed offset (ms) subtracted from the PPS-disciplined epoch when
+            scheduling the second tick: positive values fire the tick early
+            to hide rendering latency.
+
+    config CLOCK_ALARM_VOLUME_MAX
+        int "Alarm ramp target volume (percent)"
+        range 0 100
+        default 60
+        help
+            60% on the MAX98357A feeding a 3W/4ohm speaker matches a loud
+            smartphone speaker; hard cap in software.
+
+    config CLOCK_ALARM_RAMP_SECONDS
+        int "Alarm ramp duration (s)"
+        range 0 3600
+        default 120
+
+    config CLOCK_NIGHT_LUX_THRESHOLD
+        int "Light level below which NIGHT is considered (lx, VEML7700)"
+        range 0 1000
+        default 5
+
+    config CLOCK_ABSENCE_TIMEOUT_MIN
+        int "Minutes of LD6003 absence before ACTIVE -> DAY_IDLE"
+        range 1 240
+        default 10
+
+endmenu

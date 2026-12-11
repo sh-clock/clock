@@ -1,0 +1,34 @@
+{
+    "version": "0.2.0",
+    "id": "clock",
+    "configurations": [
+        {
+            "name": "P4 App",
+            "type": "gdbtarget",
+            "request": "launch",
+            "cwd": "${workspaceFolder}",
+            "gdb": "${config:idf.customExtraGdbPath}",
+            "target": "remote target",
+            "postLaunchTask": "ESP-IDF: Run qemu",
+            "windows": {
+                "gdb": "${config:idf.customExtraGdbPath}"
+            }
+        },
+        {
+            "name": "S3 Tester",
+            "type": "gdbtarget",
+            "request": "launch",
+            "cwd": "${workspaceFolder}",
+            "gdb": "${config:idf.customExtraGdbPath}",
+            "target": "remote target"
+        },
+        {
+            "name": "C61 Engine",
+            "type": "gdbtarget",
+            "request": "launch",
+            "cwd": "${workspaceFolder}",
+            "gdb": "${config:idf.customExtraGdbPath}",
+            "target": "remote target"
+        }
+    ]
+}
