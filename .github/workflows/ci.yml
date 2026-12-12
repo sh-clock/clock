@@ -7,7 +7,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [esp32p4, esp32c61, esp32s3]
+        include:
+          - idf: esp32p4
+            cfg: p4
+          - idf: esp32c61
+            cfg: c61
+          - idf: esp32s3
+            cfg: s3
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,17 +22,17 @@ jobs:
         run: |
           mkdir -p ~/esp
           git clone --depth 1 --branch v6.1.1 --recurse-submodules --shallow-submodules https://github.com/espressif/esp-idf.git ~/esp/idf
-          ~/esp/idf/install.sh ${{ matrix.target }}
+          ~/esp/idf/install.sh ${{ matrix.idf }}
           . ~/esp/idf/export.sh
-      - name: Build ${{ matrix.target }}
+      - name: Build ${{ matrix.idf }}
         run: |
           . ~/esp/idf/export.sh
-          idf.py -B build-${{ matrix.target }} -DSDKCONFIG=sdkconfig.${{ matrix.target }} \
-                 -DSDKCONFIG_DEFAULTS="sdkconfig.${{ matrix.target }};sdkconfig.sim" build
+          idf.py -B build-${{ matrix.idf }} -DSDKCONFIG=sdkconfig.${{ matrix.cfg }} \
+                 -DSDKCONFIG_DEFAULTS="sdkconfig.${{ matrix.cfg }};sdkconfig.sim" build
       - uses: actions/upload-artifact@v4
         with:
-          name: fw-${{ matrix.target }}
+          name: fw-${{ matrix.idf }}
           path: |
-            build-${{ matrix.target }}/*.bin
-            build-${{ matrix.target }}/bootloader/*.bin
+            build-${{ matrix.idf }}/*.bin
+            build-${{ matrix.idf }}/**/bootloader/*.bin
           retention-days: 7
