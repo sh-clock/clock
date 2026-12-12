@@ -271,3 +271,55 @@ T4 numeric skip PASS, T5 array-with-braces PASS.
   display color-format path, settings persistence, bus_server RX, ws_client),
   stress tests, then the deferred big features (glTF wallpaper, X25519 setup
   channel, OTA Ed25519 verify).
+
+## Session log 2026-12-12 (session 4 — crash recovery + re-audit + critical fixes)
+
+Sandbox wiped again mid-session-4; full recovery executed (reclone 436f07a,
+IDF v6.1.1 + QEMU reinstalled, session-4 fixes re-applied via the persisted
+scripts/patch_session4.py — the crash-recovery-safe idempotent patcher).
+
+### Parallel re-audit (3 agents: display/sim, C61 engine, alarm/settings/pps) — found:
+
+CRITICAL (fixed this session, verified by rebuild + QEMU boot):
+1) display.c: lv_tick_set_cb returning constant 10 froze lv_tick_elaps at 0
+   => NO LVGL timer (incl. refresh) ever fired in ESP32 sim builds — screen
+   would never draw on-device. Fixed: tick owned inline in lv_pump_task.
+2) sim_hw.c: s_fb never allocated (sim_hw_screen_fb() had zero callers) =>
+   every blit silently dropped, PPM snapshot wrote nothing. Fixed: display_init
+   allocates it up front.
+3) net_rows.c: send_row_to_p4 stack overflow (frame[1102] with pt up to 8192)
+   => crash on any large calendar row. Fixed: pt_len/id length guard.
+4) ws_client.c: exit-proof flush wrote a ~109-byte sealed frame into a 42-byte
+   stack array => crash on first proof; also https:// scheme rejected by
+   esp_websocket_client (only ws/wss). Fixed: static buffer + wss:// build.
+5) net_client.c: esp_wifi_connect() never called (STA_START ignored) => the
+   station NEVER connected to WiFi, ever. Fixed: connect on STA_START.
+6) app_main.c: clock_app_init (settings/row-cache NVS restore) ran BEFORE
+   nvs_flash_init => user settings reset to defaults on every reboot. Fixed:
+   NVS init moved first.
+
+MAJOR (found, partially fixed):
+7) alarm_engine.c next_ts: ONCE candidates mixed epoch spaces (UTC vs
+   wall-shifted) => wrong "time to next alarm" for once-alarms. Fixed: both
+   spaces now wall-value.
+
+KNOWN REMAINING (honest status, top of next session):
+- No local UI input surface yet: alarm silence/snooze handlers + GT911 touch
+  indev + LD2450-exit -> exit-proof bridge are unwired (an ALARM rings until
+  power-cycle; require_exit alarms end via MISSED after escalation cap).
+  This is the TOP priority for session 5.
+- ws TLS: no CA cert / Authorization on the WS upgrade yet.
+- bus_server.c frame-guard hardening applied in the pre-crash session
+  (verify in next audit round).
+- glTF wallpaper renderer, X25519 setup channel, OTA Ed25519 verify remain
+  stubs/deferred (documented in the session-3 entry).
+
+### Verification this session
+- All 3 targets build clean with fixes (p4/c61/s3).
+- S3 QEMU full-system boot PASS: sim display up, alarm engine, bus client,
+  GPS epoch, power automaton transitions all present in serial log.
+
+THE COMMANDMENTS (user's standing orders — see original plan): ACCURACY
+ABOVE ALL; TEST ALL WORK PRIOR TO SHIPPING; FULL AUDITS + MULTIPLE PARALLEL
+AGENTS; VISUAL AUDITS VIA VLM/PIXEL PEEPING; CONSISTENT PUSHES TO REMOTE;
+IF CONTEXT RUNS OUT: STOP AND REPORT; RECOVER VIA WORKLOG + RECLONE.

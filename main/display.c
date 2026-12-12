@@ -71,16 +71,12 @@ static void sim_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
     lv_display_flush_ready(disp);
 }
 
-static uint32_t lv_tick_cb(void)
-{
-    /* LVGL9: lv_tick_get_elapsed returns ms since last call */
-    lv_tick_inc(10);
-    return 10;
-}
-
 static void lv_pump_task(void *arg)
 {
+    /* Own the tick inline: a lv_tick_set_cb that returns a constant
+     * freezes lv_tick_elaps at 0 => no LVGL timer ever fires. */
     while (1) {
+        lv_tick_inc(10);
         uint32_t next = lv_timer_handler();
         vTaskDelay(pdMS_TO_TICKS(next > 10 ? 10 : (next ? next : 5)));
     }
@@ -89,7 +85,9 @@ static void lv_pump_task(void *arg)
 esp_err_t display_init(void)
 {
     lv_init();
-    lv_tick_set_cb(lv_tick_cb);
+    /* Allocate the emulated panel framebuffer NOW: blit/snapshot
+     * silently no-op while s_fb is NULL. */
+    (void)sim_hw_screen_fb();
     s_disp = lv_display_create(SIM_HW_SCREEN_W, SIM_HW_SCREEN_H);
     if (!s_disp) {
         return ESP_FAIL;

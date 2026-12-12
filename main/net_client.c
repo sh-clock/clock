@@ -48,7 +48,9 @@ static EventGroupHandle_t s_events;
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id,
                        void *data)
 {
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();   /* IDF does not auto-connect the station */
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         bus_server_net_state(false, INT8_MIN);
         esp_wifi_connect();   // auto-reconnect, net loop applies backoff
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {

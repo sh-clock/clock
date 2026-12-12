@@ -126,7 +126,10 @@ static void ws_task(void *arg)
 esp_err_t ws_client_start(void)
 {
     char url[256];
-    snprintf(url, sizeof(url), "%s/ws", CLOCK_SERVER_URL_DEFAULT);
+    /* wss:// - esp_websocket_client only accepts ws/wss schemes. */
+    const char *host = CLOCK_SERVER_URL_DEFAULT +
+        (strncmp(CLOCK_SERVER_URL_DEFAULT, "https://", 8) == 0 ? 8 : 0);
+    snprintf(url, sizeof(url), "wss://%s/ws", host);
     const esp_websocket_client_config_t cfg = {
         .uri = url,
         .ping_interval_sec = WS_PING_INTERVAL_S,

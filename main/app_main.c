@@ -49,14 +49,15 @@ static const char *TAG = "clock";
  * the UI can display a degraded-mode banner rather than reboot-loop. */
 static esp_err_t boot(void)
 {
-    ESP_RETURN_ON_ERROR(clock_app_init(), TAG, "app object");
-
+    /* NVS first: clock_app_init restores settings + row cache from NVS. */
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_RETURN_ON_ERROR(nvs_flash_erase(), TAG, "nvs erase");
         err = nvs_flash_init();
     }
     ESP_RETURN_ON_ERROR(err, TAG, "nvs");
+
+    ESP_RETURN_ON_ERROR(clock_app_init(), TAG, "app object");
 
     /* Restore the plaintext alarm cache from NVS BEFORE the alarm
      * engine starts (§18.3: the engine reads a local plaintext cache;

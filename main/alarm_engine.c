@@ -329,7 +329,7 @@ uint32_t alarm_engine_next_ts(void)
                 struct tm t2 = { .tm_year = y - 1900, .tm_mon = m - 1,
                                  .tm_mday = d, .tm_hour = a->hh,
                                  .tm_min = a->mm, .tm_sec = 0 };
-                time_t t = timegm(&t2) - clock_time_tz_offset();
+                time_t t = timegm(&t2);   /* wall-value space, like weekly */
                 candidate = (uint32_t)t;
             }
         } else {
