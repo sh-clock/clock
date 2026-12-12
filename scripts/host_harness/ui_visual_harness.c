@@ -128,17 +128,19 @@ int main(int argc, char **argv)
     snprintf(path, sizeof(path), "%s_night.ppm", prefix);
     write_ppm(path);
 
-    /* ---- 3) calendar view ---- */
+    /* ---- 3) calendar view (own screen: show + refresh) ---- */
     seed_time(7, 30, 0);
     power_modes_set(CLOCK_MODE_ACTIVE);
     ui_calendar_init();
+    ui_calendar_show();
     ui_calendar_refresh();
     pump(500);
     snprintf(path, sizeof(path), "%s_calendar.ppm", prefix);
     write_ppm(path);
 
-    /* ---- 4) settings view ---- */
+    /* ---- 4) settings view (own screen: show) ---- */
     ui_settings_init();
+    ui_settings_show();
     pump(500);
     snprintf(path, sizeof(path), "%s_settings.ppm", prefix);
     write_ppm(path);

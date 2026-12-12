@@ -5,7 +5,10 @@
 set -e
 cd "$(dirname "$0")/../.."   # repo root
 
-LVGL=managed_components/lvgl__lvgl
+# LVGL source: the component cache copy (stable path across clean builds;
+# falls back to managed_components when present).
+LVGL=${LVGL_SRC:-$(ls -d /home/z/.cache/Espressif/ComponentManager/service_*/lvgl__lvgl_9.6.0* 2>/dev/null | head -1)}
+if [ -z "$LVGL" ] || [ ! -d "$LVGL/src" ]; then LVGL=managed_components/lvgl__lvgl; fi
 OUT=scripts/host_harness/ui_visual_harness
 
 gcc -std=gnu11 -O1 -D_DEFAULT_SOURCE -o "$OUT" \
