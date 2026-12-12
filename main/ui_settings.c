@@ -15,6 +15,7 @@
 
 #include "ui_settings.h"
 #include "ui_theme.h"
+#include "ui_clock_face.h"
 #include "clock_app.h"
 
 static lv_obj_t *scr;
@@ -105,4 +106,7 @@ void ui_settings_init(void)
         lv_obj_add_state(sw, LV_STATE_CHECKED);
     }
     lv_obj_add_event_cb(sw, switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    /* Swipe anywhere on the view cycles to the next one. */
+    ui_view_attach_gesture(scr);
 }

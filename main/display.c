@@ -17,6 +17,7 @@
 
 #include "display.h"
 #include "sim_hw.h"
+#include "gt911.h"
 
 static const char *TAG = "display";
 
@@ -68,7 +69,7 @@ void display_power(bool on)
  * Color format is FORCED to RGB888 to match the ST7701S panel emulator
  * (3 bytes/pixel) — the IDF default is RGB565 which mismatches the
  * framebuffer stride and channel order. */
-static uint8_t s_draw[480 * 16 * 3];
+static uint8_t s_draw[SIM_HW_SCREEN_W * 16 * 3];
 static lv_display_t *s_disp;
 static bool s_backlight = true;
 
@@ -104,6 +105,20 @@ static void lv_pump_task(void *arg)
     }
 }
 
+/* Sim touch indev: the sim touch source (sim_hw.c) injects logical
+ * samples via gt911_inject_sample(); this read cb pulls them out —
+ * exactly the pipeline the real-hw GT911 indev uses, so QEMU/harness
+ * drives the UI through the same LVGL input path. */
+static void sim_touch_indev_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    gt911_sample_t s;
+    gt911_get_sample(&s);
+    data->point.x = s.x;
+    data->point.y = s.y;
+    data->state = s.pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
 esp_err_t display_init(void)
 {
     s_lv_mutex = xSemaphoreCreateMutex();
@@ -125,6 +140,22 @@ esp_err_t display_init(void)
     if (xTaskCreate(lv_pump_task, "lvgl", 8192, NULL, 6, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
+#if CONFIG_CLOCK_SENSOR_SIM
+    /* Touch input: sim source file/hook -> gt911_inject_sample() ->
+     * the indev below. Started only under the ONE sim flag. */
+    lv_indev_t *indev = lv_indev_create();
+    if (!indev) {
+        return ESP_FAIL;
+    }
+    lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(indev, sim_touch_indev_read);
+    lv_indev_set_display(indev, s_disp);
+    esp_err_t terr = sim_hw_touch_init();
+    if (terr != ESP_OK) {
+        ESP_LOGW(TAG, "sim touch source failed: %s",
+                 esp_err_to_name(terr));
+    }
+#endif
     ESP_LOGI(TAG, "sim display up (%dx%d)", SIM_HW_SCREEN_W, SIM_HW_SCREEN_H);
     return ESP_OK;
 }

@@ -128,6 +128,12 @@ void sensor_task(void *arg)
 {
     while (1) {
         sensor_hal_poll_all();
+        /* Relay the LD2450 verdict to the alarm engine: during ALARM it
+         * is the primary presence sensor (the LD6003 is powered down);
+         * "nobody in the room for N seconds" ends a ringing alarm. */
+        clock_sensors_t sn;
+        clock_sensors_load(&sn);
+        alarm_engine_set_presence(sn.ld2450_present);
         power_modes_tick();
         vTaskDelay(pdMS_TO_TICKS(1000));
     }

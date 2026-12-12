@@ -26,6 +26,7 @@
 #include "clock_app.h"
 #include "alarm_engine.h"
 #include "pps_time.h"
+#include "bus_client.h"
 
 static const char *TAG = "alarm";
 
@@ -79,9 +80,14 @@ static void emit(clock_alarm_event_kind_t kind, const clock_alarm_t *a,
     }
 }
 
+/* Ring tracking (see the user-facing termination surface below): a
+ * forward decl so ring() can feed it before the full block. */
+static void ring_track(const clock_alarm_t *a);
+
 static void ring(const clock_alarm_t *a, const char *date, uint32_t ts)
 {
     emit(CLOCK_ALARM_RING, a, date, ts);
+    ring_track(a);
 }
 
 /* ---- scheduler tick ---------------------------------------------------- */
@@ -277,15 +283,234 @@ static void escalation_tick(void)
     }
 }
 
+/* ---- user-facing termination surface (§11 interaction model) --------
+ * The alarm rings until one of: SILENCED (user tap / LD2450 absence),
+ * SNOOZED (user hold: absolute re-ring), or MISSED (escalation cap).
+ *
+ * A ring opens an escalation slot ONLY for require_exit alarms (see
+ * alarm_engine_ring_seen), so "what is ringing" is tracked separately in
+ * s_ring[]. All public setters below run from other tasks (UI, sensor)
+ * and are guarded by s_lock against the 1 Hz scheduler tick. */
+
+#define SNOOZE_CAP_MIN 30
+#define RING_SLOTS CLOCK_ALARM_MAX
+
+static SemaphoreHandle_t s_lock;
+static char s_ring[RING_SLOTS][48];     /* alarm ids currently ringing */
+static int s_ring_n;
+static bool s_person_present = true;
+static uint32_t s_absent_since;          /* epoch the LD2450 said "gone" */
+static bool s_absent_latched;            /* N s of absence => person left */
+
+/* Called from ring() — always inside the locked tick. */
+static void ring_track(const clock_alarm_t *a)
+{
+    for (int i = 0; i < s_ring_n; i++) {
+        if (strcmp(s_ring[i], a->id) == 0) {
+            return;
+        }
+    }
+    if (s_ring_n < RING_SLOTS) {
+        size_t aln = strlen(a->id);
+        if (aln >= sizeof(s_ring[0])) {
+            aln = sizeof(s_ring[0]) - 1;
+        }
+        memcpy(s_ring[s_ring_n], a->id, aln);
+        s_ring[s_ring_n][aln] = 0;
+        s_ring_n++;
+    }
+}
+
+static void ring_untrack(const char *alm)
+{
+    for (int i = 0; i < s_ring_n; i++) {
+        if (strcmp(s_ring[i], alm) == 0) {
+            memmove(s_ring[i], s_ring[i + 1],
+                    (size_t)(s_ring_n - 1 - i) * sizeof(s_ring[0]));
+            s_ring_n--;
+            return;
+        }
+    }
+}
+
+bool alarm_is_active(void)
+{
+    return s_ring_n > 0;
+}
+
+/* End ONE ringing alarm: emits kind (the audio/LED executor listens on
+ * the event queue), closes any escalation slot and stops tracking it.
+ * Caller holds s_lock. */
+static void end_one(const clock_alarm_t *a, clock_alarm_event_kind_t kind)
+{
+    emit(kind, a, "", (uint32_t)clock_time_epoch());
+    for (int j = 0; j < ESCALATION_SLOTS; j++) {
+        if (g_eng.esc[j].active && strcmp(g_eng.esc[j].alm, a->id) == 0) {
+            g_eng.esc[j].active = false;
+        }
+    }
+    ring_untrack(a->id);
+}
+
+void alarm_user_silence(void)
+{
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    /* Snapshot the cache once; end every non-require_exit ringing alarm. */
+    clock_alarm_t alarms[CLOCK_ALARM_MAX];
+    size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+    for (size_t i = 0; i < n; i++) {
+        const clock_alarm_t *a = &alarms[i];
+        if (a->require_exit) {
+            continue;   /* §11: ends via exit proof or the cap, not a tap */
+        }
+        bool ringing = false;
+        for (int k = 0; k < s_ring_n; k++) {
+            if (strcmp(s_ring[k], a->id) == 0) {
+                ringing = true;
+                break;
+            }
+        }
+        if (ringing) {
+            end_one(a, CLOCK_ALARM_SILENCED);
+        }
+    }
+    ESP_LOGI(TAG, "user silenced (%d still ringing)", s_ring_n);
+    xSemaphoreGive(s_lock);
+}
+
+void alarm_user_snooze(uint16_t minutes)
+{
+    if (!s_lock) {
+        return;
+    }
+    if (minutes > SNOOZE_CAP_MIN) {
+        minutes = SNOOZE_CAP_MIN;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    clock_alarm_t alarms[CLOCK_ALARM_MAX];
+    size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+    for (size_t i = 0; i < n; i++) {
+        const clock_alarm_t *a = &alarms[i];
+        if (a->require_exit) {
+            continue;   /* not snoozable either (§11) */
+        }
+        /* Only alarms that are actually ringing: end_one emits SNOOZED. */
+        bool ringing = false;
+        for (int k = 0; k < s_ring_n; k++) {
+            if (strcmp(s_ring[k], a->id) == 0) {
+                ringing = true;
+                break;
+            }
+        }
+        if (!ringing) {
+            continue;
+        }
+        /* alarm_engine_snooze() emits SNOOZED and arms the absolute
+         * re-ring; here just close the escalation slot and stop
+         * tracking (not audible again until the re-ring fires). */
+        for (int j = 0; j < ESCALATION_SLOTS; j++) {
+            if (g_eng.esc[j].active && strcmp(g_eng.esc[j].alm, a->id) == 0) {
+                g_eng.esc[j].active = false;
+            }
+        }
+        ring_untrack(a->id);
+        alarm_engine_snooze(a->id, minutes);
+    }
+    ESP_LOGI(TAG, "user snoozed %u min", minutes);
+    xSemaphoreGive(s_lock);
+}
+
+void alarm_engine_set_presence(bool person_present)
+{
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (person_present) {
+        if (!s_person_present) {
+            ESP_LOGI(TAG, "LD2450: person present again");
+        }
+        s_person_present = true;
+        s_absent_since = 0;
+        s_absent_latched = false;
+    } else if (s_person_present) {
+        s_person_present = false;
+        s_absent_since = (uint32_t)clock_time_epoch();
+        ESP_LOGI(TAG, "LD2450: nobody in the room");
+    }
+    xSemaphoreGive(s_lock);
+}
+
+/* LD2450 absence -> exit proof ends the ringing require_exit alarms
+ * (§11: "person left => alarm ends"). Runs on the alarm task tick so
+ * engine state is single-threaded here; the public setter above only
+ * records the verdict. */
+static void presence_tick(void)
+{
+    if (s_ring_n == 0 || s_person_present || s_absent_latched) {
+        return;
+    }
+    uint32_t now = (uint32_t)clock_time_epoch();
+    if (s_absent_since == 0 || now < s_absent_since) {
+        s_absent_since = now;   /* time stepped back (GPS resync): re-arm */
+        return;
+    }
+    if (now - s_absent_since < (uint32_t)CONFIG_CLOCK_ALARM_EXIT_ABSENCE_SECONDS) {
+        return;
+    }
+    s_absent_latched = true;
+    time_t local = clock_time_epoch() + clock_time_tz_offset();
+    struct tm tmv;
+    localtime_r(&local, &tmv);
+    char today[11];
+    strftime(today, sizeof(today), "%Y-%m-%d", &tmv);
+    clock_alarm_t alarms[CLOCK_ALARM_MAX];
+    size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+    for (size_t i = 0; i < n; i++) {
+        const clock_alarm_t *a = &alarms[i];
+        bool ringing = false;
+        for (int k = 0; k < s_ring_n; k++) {
+            if (strcmp(s_ring[k], a->id) == 0) {
+                ringing = true;
+                break;
+            }
+        }
+        if (!ringing) {
+            continue;
+        }
+        if (a->require_exit) {
+            alarm_engine_notify_exit_proof(a->id, today);
+            bus_client_send_exit_proof(a->id, today);
+            ESP_LOGI(TAG, "exit proof (LD2450 absence %us) for %s",
+                     (unsigned)(now - s_absent_since), a->id);
+        }
+        end_one(a, CLOCK_ALARM_SILENCED);
+    }
+    /* Person is gone: any pending snooze re-ring of theirs dies too. */
+    for (int j = 0; j < CLOCK_ALARM_MAX; j++) {
+        g_snooze[j].active = false;
+    }
+}
+
 static void alarm_task(void *arg)
 {
     while (1) {
         /* Wait for the PPS-disciplined top-of-second tick. pps_time
          * blocks until the next second boundary (lead applied). */
         clock_time_wait_second();
+        if (s_lock) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+        }
         schedule_tick();
         snooze_tick();
         escalation_tick();
+        presence_tick();
+        if (s_lock) {
+            xSemaphoreGive(s_lock);
+        }
     }
 }
 
@@ -364,6 +589,10 @@ esp_err_t alarm_engine_start(void)
     if (!g_eng.queue) {
         return ESP_ERR_NO_MEM;
     }
+    s_lock = xSemaphoreCreateMutex();
+    if (!s_lock) {
+        return ESP_ERR_NO_MEM;
+    }
     /* Restore last_fired suppression state from NVS. */
     alarm_state_load_all();
     if (xTaskCreate(alarm_task, "alarm", 4096, NULL, 10, NULL) != pdPASS) {
@@ -376,7 +605,7 @@ esp_err_t alarm_engine_start(void)
 
 /* Ring events also open escalation slots (called from the bus/event pump
  * and by audio_alarm's event loop). */
-void alarm_engine_ring_seen(const clock_alarm_event_t *ev)
+static void ring_seen_locked(const clock_alarm_event_t *ev)
 {
     if (ev->kind != CLOCK_ALARM_RING) {
         return;
@@ -408,4 +637,14 @@ void alarm_engine_ring_seen(const clock_alarm_event_t *ev)
         }
     }
     ESP_LOGW(TAG, "escalation slots exhausted for %s", ev->alarm.id);
+}
+
+void alarm_engine_ring_seen(const clock_alarm_event_t *ev)
+{
+    /* Called from the audio task AND the bus RX task; writes g_eng.esc[]
+     * so it must hold s_lock like every other writer (audit #2). */
+    if (!s_lock) { return; }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    ring_seen_locked(ev);
+    xSemaphoreGive(s_lock);
 }

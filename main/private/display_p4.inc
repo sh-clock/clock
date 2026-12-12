@@ -1,6 +1,7 @@
 /*
  * display_p4.inc — real ST7701S 4.3" DSI panel bring-up (Waveshare
- * 4.3inch-DSI-Touch-A: 480x800 RGB888, 2 data lanes, GT911 touch on
+ * 4.3inch-DSI-Touch-A: 480x800 RGB888 portrait-native scan, 2 data lanes,
+ * GT911 touch on
  * I2C through the FPC). Included from display.c only on the real-hw
  * P4 build (not the sim path).
  *
@@ -148,16 +149,20 @@ esp_err_t display_p4_init(void)
         .buffer_size = 0,          // 0: use internal DPI framebuffer
         .double_buffer = false,
         .trans_size = 0,
-        .hres = P4_LCD_H_RES,
+        .hres = P4_LCD_H_RES,   /* panel native scan (portrait) */
         .vres = P4_LCD_V_RES,
         .monochrome = false,
-        .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = false },
+        /* Clock is mounted HORIZONTALLY on a portrait-native panel:
+         * swap_xy + mirror_y => logical 800x480 landscape canvas.
+         * This is the reference the GT911 touch coordinate transform
+         * is derived from (gt911.h) — keep the two in sync. */
+        .rotation = { .swap_xy = true, .mirror_x = false, .mirror_y = true },
         .rounder_cb = NULL,
         .color_format = LV_COLOR_FORMAT_RGB888,
         .flags = {
             .buff_dma = 0,
             .buff_spiram = 0,
-            .sw_rotate = 0,
+            .sw_rotate = 1,
             .swap_bytes = 0,
             .full_refresh = 1,
             .direct_mode = 0,
@@ -170,7 +175,33 @@ esp_err_t display_p4_init(void)
     if (!d) {
         return ESP_FAIL;
     }
+    /* Actually apply the rotation: with flags.sw_rotate=1 the
+     * swap_xy/mirror_y flags in disp_cfg.rotation are NOT consumed by
+     * esp_lvgl_port (verified against 2.9.3: lvgl_port_disp_rotation_
+     * update returns early for sw_rotate and nothing calls
+     * lv_display_set_rotation) — the LVGL display stays 480x800
+     * portrait unless we rotate it here. ROTATION_90 makes the logical
+     * canvas 800x480 landscape (lv_display_get_horizontal_resolution
+     * swaps hres/vres at 90/270) and the flush path software-rotates
+     * into the native 480x800 scan. This call is ALSO the reference the
+     * GT911 touch transform is derived from (gt911.h) — keep in sync. */
+    display_lock();
+    lv_display_set_rotation(d, LV_DISPLAY_ROTATION_90);
+    display_unlock();
     s_p4_inited = true;
+
+    /* GT911 touch: same FPC, shared I2C0 bus (built by sensors_hw_init,
+     * which runs before display_init in boot()). Touch coordinates are
+     * transformed from the panel's native portrait space to the logical
+     * landscape canvas inside gt911_touch.c (derivation in gt911.h).
+     * Non-fatal: a missing touch controller must not kill the clock. */
+    extern i2c_master_bus_handle_t sensors_i2c_bus(void);
+    extern esp_err_t gt911_init(void *bus);
+    esp_err_t terr = gt911_init(sensors_i2c_bus());
+    if (terr != ESP_OK) {
+        ESP_LOGW(TAG, "gt911 touch unavailable: %s (continuing)",
+                 esp_err_to_name(terr));
+    }
     return ESP_OK;
 }
 

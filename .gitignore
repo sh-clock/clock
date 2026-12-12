@@ -15,3 +15,6 @@ flasher_args.json
 # Test artifacts (keep harness sources, not binaries)
 test*/**/*.bin
 *.log
+core
+download_visual/
+build-*/

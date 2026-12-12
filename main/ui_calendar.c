@@ -13,6 +13,7 @@
 #include "ui_calendar.h"
 #include "clock_app.h"
 #include "ui_theme.h"
+#include "ui_clock_face.h"
 
 static lv_obj_t *scr;
 static lv_obj_t *panel;
@@ -53,6 +54,9 @@ void ui_calendar_init(void)
     lv_obj_t *title = lv_label_create(panel);
     lv_label_set_text(title, "Calendar");
     lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+
+    /* Swipe anywhere on the view cycles to the next one. */
+    ui_view_attach_gesture(scr);
 }
 
 /* Refresh from the row cache; called after a ROWS_BATCH lands. */

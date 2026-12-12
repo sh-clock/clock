@@ -15,15 +15,169 @@
 
 #include "clock_app.h"
 #include "power_modes.h"
+#include "alarm_engine.h"
 #include "ui_clock_face.h"
+#include "ui_calendar.h"
+#include "ui_settings.h"
 #include "ui_theme.h"
 #include "pps_time.h"
+#include "display.h"
 
 static lv_obj_t *scr;
 static lv_obj_t *time_label;
 static lv_obj_t *chips[4];
 static lv_obj_t *wallpaper;
+static lv_obj_t *alarm_banner;
 static char chip_texts[4][32];
+
+/* ---- ALARM banner (M3 style): "ALARM - tap to silence / hold to
+ * snooze" with SILENCE / SNOOZE buttons, wired to the alarm engine
+ * user API. Shown only while an alarm actually rings. The callbacks
+ * fire inside the LVGL pump task (event processing), so no extra
+ * display_lock is needed here; every other LVGL call site in this file
+ * runs under ui_tick_task's existing display_lock()/display_unlock(). */
+
+static void silence_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    alarm_user_silence();
+}
+
+static void snooze_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    alarm_user_snooze(CONFIG_CLOCK_ALARM_SNOOZE_MIN);
+}
+
+static void build_alarm_banner(void)
+{
+    const ui_palette_t *p = ui_theme_palette();
+
+    alarm_banner = lv_obj_create(scr);
+    ui_style_chip(alarm_banner);
+    lv_obj_set_size(alarm_banner, lv_pct(84), LV_SIZE_CONTENT);
+    lv_obj_align(alarm_banner, LV_ALIGN_BOTTOM_MID, 0, -16);
+    lv_obj_set_flex_flow(alarm_banner, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(alarm_banner, 10, 0);
+
+    lv_obj_t *title = lv_label_create(alarm_banner);
+    lv_obj_set_width(title, lv_pct(100));
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(title, p->error, 0);
+    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(title, "ALARM");
+
+    lv_obj_t *hint = lv_label_create(alarm_banner);
+    lv_obj_set_width(hint, lv_pct(100));
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(hint, p->on_surface, 0);
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(hint, "tap to silence / hold to snooze");
+
+    lv_obj_t *row = lv_obj_create(alarm_banner);
+    lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_all(row, 4, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+
+    lv_obj_t *btn_silence = lv_button_create(row);
+    lv_obj_set_flex_grow(btn_silence, 1);
+    lv_obj_set_height(btn_silence, 48);
+    lv_obj_set_style_radius(btn_silence, 24, 0);
+    lv_obj_set_style_bg_color(btn_silence, p->error, 0);
+    lv_obj_set_style_bg_opa(btn_silence, LV_OPA_COVER, 0);
+    lv_obj_t *ls = lv_label_create(btn_silence);
+    lv_obj_set_style_text_font(ls, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(ls, lv_color_hex(0x131318), 0);
+    lv_obj_center(ls);
+    lv_label_set_text(ls, "SILENCE");
+    lv_obj_add_event_cb(btn_silence, silence_btn_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *btn_snooze = lv_button_create(row);
+    lv_obj_set_flex_grow(btn_snooze, 1);
+    lv_obj_set_height(btn_snooze, 48);
+    lv_obj_set_style_radius(btn_snooze, 24, 0);
+    lv_obj_set_style_bg_color(btn_snooze, p->primary, 0);
+    lv_obj_set_style_bg_opa(btn_snooze, LV_OPA_COVER, 0);
+    lv_obj_t *lz = lv_label_create(btn_snooze);
+    lv_obj_set_style_text_font(lz, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(lz, lv_color_hex(0x131318), 0);
+    lv_obj_center(lz);
+    lv_label_set_text(lz, "SNOOZE");
+    lv_obj_add_event_cb(btn_snooze, snooze_btn_cb, LV_EVENT_CLICKED, NULL);
+
+    /* Hidden until an alarm actually rings (ui_clock_face_tick). */
+    lv_obj_add_flag(alarm_banner, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* ---- view switcher (touch-driven) ------------------------------------- */
+
+typedef enum {
+    VIEW_CLOCK = 0,
+    VIEW_CALENDAR,
+    VIEW_SETTINGS,
+    VIEW_COUNT,
+} clock_view_t;
+
+static clock_view_t s_view = VIEW_CLOCK;
+
+/* Restore the clock face as the active screen. build_face() deletes
+ * and recreates its screen on power-mode changes; when returning from
+ * calendar/settings the existing screen is simply loaded again (it was
+ * never deleted — only lv_scr_load moved away from it). If the face
+ * was torn down (mode change while another view was active), rebuild.
+ */
+static void build_face(void);
+
+void ui_clock_face_show(void)
+{
+    if (scr) {
+        lv_scr_load(scr);
+    } else {
+        build_face();
+    }
+}
+
+/* Cycle: clock face -> calendar -> settings -> clock face. Called from
+ * LVGL event callbacks (already inside the LVGL task/lock context of
+ * the pump) and from the touch swipe handler; callers that are not
+ * the pump task must hold display_lock()/display_unlock(). */
+void ui_view_next(void)
+{
+    s_view = (clock_view_t)((s_view + 1) % VIEW_COUNT);
+    switch (s_view) {
+    case VIEW_CLOCK:
+        ui_clock_face_show();
+        break;
+    case VIEW_CALENDAR:
+        ui_calendar_refresh();
+        ui_calendar_show();
+        break;
+    case VIEW_SETTINGS:
+    default:
+        ui_settings_show();
+        break;
+    }
+}
+
+/* Swipe/tap gesture on the current screen cycles the view. Attached to
+ * every screen so the whole face is one large hit area (no small
+ * buttons to hunt on a 4.3" clock). */
+static void view_gesture_cb(lv_event_t *e)
+{
+    lv_dir_t dir = lv_indev_get_gesture_dir(lv_event_get_indev(e));
+    if (dir == LV_DIR_LEFT || dir == LV_DIR_RIGHT) {
+        ui_view_next();
+    }
+}
+
+void ui_view_attach_gesture(lv_obj_t *screen)
+{
+    if (!screen) {
+        return;
+    }
+    lv_obj_add_event_cb(screen, view_gesture_cb, LV_EVENT_GESTURE, NULL);
+}
 
 static void build_face(void)
 {
@@ -60,7 +214,10 @@ static void build_face(void)
         lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
     }
 
+    build_alarm_banner();
+
     lv_scr_load(scr);
+    ui_view_attach_gesture(scr);
 }
 
 void ui_clock_face_init(void)
@@ -120,11 +277,25 @@ void ui_clock_face_tick(void)
         }
     }
 
-    /* Night standby re-themes the face (black + orange). */
+    /* Mode re-theme (black+orange night face) FIRST: build_face()
+     * recreates the ALARM banner hidden, so the banner-visibility block
+     * below must run AFTER the rebuild — otherwise the fresh banner
+     * stays hidden until the next 1 Hz tick (verified via the visual
+     * harness: alarm banner absent from the alarm snapshot). */
     static clock_mode_t last_mode;
     clock_mode_t m = power_modes_get();
-    if (m != last_mode) {
+    if (m != last_mode || !alarm_banner) {
         last_mode = m;
         build_face();
+    }
+
+    /* ALARM banner: visible only while an alarm actually rings (the
+     * SILENCE / SNOOZE buttons live on it). */
+    if (alarm_banner) {
+        if (alarm_is_active()) {
+            lv_obj_clear_flag(alarm_banner, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(alarm_banner, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 }

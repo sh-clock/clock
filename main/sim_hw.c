@@ -243,6 +243,76 @@ void pps_sim_edge(void)
     pps_sim_mark_edge();
 }
 
+/* ---------------- GT911 touch simulation ------------------------------ */
+/* Headless touch source: lines of "x y state" (LOGICAL landscape
+ * coords, state 1=press / 0=release) from a file, re-opened on each
+ * pass so the harness can rewrite it between passes. Samples are fed
+ * into gt911_inject_sample() — the same indev pipeline as real hw. */
+
+#include "gt911.h"
+
+#ifndef SIM_HW_TOUCH_EVENTS_PATH
+#define SIM_HW_TOUCH_EVENTS_PATH "/tmp/touch_events"
+#endif
+
+static void sim_hw_touch_task(void *arg)
+{
+    (void)arg;
+    char path[128];
+    snprintf(path, sizeof(path), "%s", SIM_HW_TOUCH_EVENTS_PATH);
+    while (1) {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            char line[96];
+            while (fgets(line, sizeof(line), f)) {
+                int x, y, st;
+                if (line[0] == '#' || line[0] == '\n' ||
+                        sscanf(line, "%d %d %d", &x, &y, &st) != 3) {
+                    continue;
+                }
+                /* A press line is held ~150 ms then auto-released so a
+                 * harness "tap" is a complete press/release cycle and
+                 * a swipe is a series of press lines. */
+                gt911_sample_t s = { 0 };
+                s.x = x;
+                s.y = y;
+                s.pressed = st != 0;
+                s.points = st ? 1 : 0;
+                gt911_inject_sample(&s);
+                if (st) {
+                    vTaskDelay(pdMS_TO_TICKS(150));
+                    gt911_sample_t rel = { 0 };
+                    rel.pressed = false;
+                    rel.points = 0;
+                    gt911_inject_sample(&rel);
+                }
+            }
+            fclose(f);
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+}
+
+void sim_hw_touch_post(int32_t logical_x, int32_t logical_y, bool pressed)
+{
+    gt911_sample_t s = { 0 };
+    s.x = logical_x;
+    s.y = logical_y;
+    s.pressed = pressed;
+    s.points = pressed ? 1 : 0;
+    gt911_inject_sample(&s);
+}
+
+esp_err_t sim_hw_touch_init(void)
+{
+    if (xTaskCreate(sim_hw_touch_task, "simtouch", 4096, NULL, 5, NULL)
+            != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "sim touch source up (%s)", SIM_HW_TOUCH_EVENTS_PATH);
+    return ESP_OK;
+}
+
 
 
 /* Register our GDDRAM as the status display target (called from

@@ -112,6 +112,16 @@ static void bus_rx_task(void *arg)
             have -= (size_t)used;
             continue;
         }
+        if (used == 0 && have >= sizeof(buf) - 1) {
+            /* corrupted length pins have at buffer-full forever (B1) */
+            size_t next = 1;
+            while (next < have - 1) {
+                if (buf[next] == BUS_MAGIC0 && buf[next + 1] == BUS_MAGIC1) break;
+                next++;
+            }
+            memmove(buf, buf + next, have - next);
+            have -= next;
+        }
         if (used < 0) {
             size_t next = 1;
             while (next < have - 1) {

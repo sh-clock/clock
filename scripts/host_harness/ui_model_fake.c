@@ -84,12 +84,14 @@ void clock_settings_store(const clock_settings_t *in)
 /* ---- power modes ---- */
 
 static clock_mode_t g_mode = CLOCK_MODE_ACTIVE;
+static bool s_alarm_active = false;   /* alarm banner visibility for the harness */
 
 clock_mode_t power_modes_get(void)
 {
     return g_mode;
 }
 
+void harness_alarm_set(bool on) { s_alarm_active = on; }
 void power_modes_set(clock_mode_t m)
 {
     g_mode = m;
@@ -159,3 +161,9 @@ void harness_set_fake_sensors(void)
 {
     clock_sensors_store(&g_fake_sensors);
 }
+
+/* ---- alarm engine stubs for the harness (ui banner binds these) ---- */
+#include <stdbool.h>
+bool alarm_is_active(void) { return s_alarm_active; }
+void alarm_user_silence(void) { s_alarm_active = false; }
+void alarm_user_snooze(uint16_t minutes) { (void)minutes; s_alarm_active = false; }

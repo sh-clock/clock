@@ -337,3 +337,127 @@ IF CONTEXT RUNS OUT: STOP AND REPORT; RECOVER VIA WORKLOG + RECLONE.
    ui_tick_task and the bus-RX calendar refresh all hold it.
    QEMU re-run: 0 crashes over 85 s including the NIGHT transitions that
    reliably crashed before. All 3 targets rebuild clean.
+
+## Session log 2026-12-12 (session 5 — GT911 touch indev)
+
+### Agent: gt911 touch
+- COORDINATE TRANSFORM DERIVATION (the load-bearing decision):
+  * Panel: Waveshare 4.3-DSI-TOUCH-A, 480x800 PORTRAIT-native; clock mounted
+    horizontally => app logical canvas 800x480 LANDSCAPE (sim_hw.h
+    SIM_HW_SCREEN_W/H; real-hw P4 path).
+  * display_p4.inc declares rotation flags swap_xy=true, mirror_y=true (the
+    esp_lcd/MADCTL MV+MY bit pair == 90-deg rotation) with flags.sw_rotate=1.
+    CRITICAL FINDING (verified against esp_lvgl_port 2.9.3 source): with
+    sw_rotate=1 those flags are NOT consumed — lvgl_port_disp_rotation_update
+    returns early for sw_rotate and NOTHING calls lv_display_set_rotation, so
+    the LVGL display stayed 480x800 portrait and the "landscape canvas" only
+    existed in the sim. The landscape intent was never actually rendered on
+    real hw. FIXED this session: display_p4.inc now calls
+    lv_display_set_rotation(d, LV_DISPLAY_ROTATION_90) after
+    lvgl_port_add_disp_dsi — LVGL swaps hres/vres (800x480 logical) and the
+    flush path software-rotates into the native 480x800 DPI scan.
+  * With ROTATION_90 the flush mapping (esp_lvgl_port lvgl_port_rotate_area,
+    identical to LVGL lv_display_rotate_area ROTATION_90 case) is
+        native (X,Y) = (logical_y, 800-1-logical_x)
+    Corner checks: logical (0,0)->native(0,799); logical (799,0)->native(0,0).
+  * GT911 reports NATIVE-portrait points (raw_x 0..479, raw_y 0..799).
+    Inverting the display mapping so a touch hits the logical pixel the user
+    SEES at that physical spot:
+        from X = y        =>  logical_y = raw_x
+        from Y = 799 - x  =>  logical_x = 799 - raw_y
+    i.e. logical_x = 799 - raw_y, logical_y = raw_x  (ONE mapping,
+    gt911_touch_map(), shared by hw indev + sim indev + host tests).
+    Verified by scripts/gt911_transform_check.py: 4-corner pairing PASS,
+    full-grid round-trip (display_map then touch_map) PASS.
+    Runtime self-check in gt911_init() aborts init if the 4 corners do not
+    land in this exact pairing, so a mis-mapping can never ship silently.
+- DRIVER (main/gt911_touch.c + main/include/gt911.h):
+  * I2C on the existing shared bus (IO16/IO17, 100 kHz, SENSOR_HAL_I2C_FREQ)
+    via sensors_i2c_bus(); addr probe 0x5D then 0x14 (both documented).
+  * 20 Hz polling task reads status reg 0x814E (bit7=ready, bit0..2=count),
+    point data from 0x814F (8 B/point big-endian: track,X_hi,X_lo,Y_hi,Y_lo,
+    area_hi,area_lo), acks each frame by writing 0 to 0x814E (datasheet).
+    Point 0 only (LVGL pointer indev is single-touch); coordinates clamped.
+  * Indev: LV_INDEV_TYPE_POINTER + read cb setting point.x/y + state, bound
+    to lv_display_get_default(), created under display_lock().
+  * gt911_init() is wired from display_p4_init() (non-fatal on missing chip:
+    logs "gt911 touch unavailable" and the clock continues).
+- SIM TOUCH SOURCE (strictly behind CONFIG_CLOCK_SENSOR_SIM):
+  sim_hw.c: sim_hw_touch_init() starts a task reading /tmp/touch_events
+  ("x y state" lines, LOGICAL coords; press auto-released after ~150 ms so a
+  harness tap is a full press/release and a swipe is a series of press lines;
+  file re-opened every pass so harnesses can rewrite it between passes) and
+  feeds gt911_inject_sample(); display.c (sim path) registers the same-style
+  pointer indev whose read cb pulls gt911_get_sample() — same pipeline as hw.
+  sim_hw_touch_post(x,y,pressed) is the programmatic hook for in-harness tests.
+- TOUCH USABLE: ui_view_next() in ui_clock_face.c cycles
+  clock face -> ui_calendar_show() (with ui_calendar_refresh()) ->
+  ui_settings_show() -> back to the clock face (restored via lv_scr_load of
+  its own screen, or rebuilt by build_face() if torn down by a mode change).
+  LV_EVENT_GESTURE handler (left/right swipe) attached to all three screens
+  via ui_view_attach_gesture(); event cbs run inside the LVGL pump context
+  (esp_lvgl_port / sim lv_pump_task), so no extra locking on that path.
+- FILES: main/gt911_touch.c, main/include/gt911.h (new); main/private/
+  display_p4.inc, main/display.c, main/sim_hw.c, main/include/sim_hw.h,
+  main/ui_clock_face.c, main/include/ui_clock_face.h, main/ui_calendar.c,
+  main/ui_settings.c, main/CMakeLists.txt (changed);
+  scripts/gt911_transform_check.py (host verification).
+- BUILDS: all 3 targets clean on ESP-IDF v6.1.1 (p4 app, c61 engine,
+  s3 tester) with the official commands from CI (sdkconfig + sdkconfig.sim
+  defaults). P4 app 0xeb8a0 bytes (77% free), S3 0xa7850, C61 0x1163e0.
+- REMAINING GAPS (honest): (1) no on-device validation yet — QEMU P4
+  full-system boot is blocked by the PSRAM probe issue (session-3 log), so
+  the rotation fix + transform are verified by code-reading the exact
+  component sources (esp_lvgl_port 2.9.3, lvgl 9.6.0, esp_lcd_touch_gt911
+  1.2.2) and the host transform test, not by a real panel; the first real
+  panel boot should confirm the ROTATION_90 direction (if the image is upside
+  down, switch to ROTATION_270 and the transform to logical_x=raw_y,
+  logical_y=479-raw_x in ONE place each). (2) Sim touch injection was not
+  exercised in a QEMU S3 boot this session (scripted tap file written but
+  not booted). (3) alarm silence/snooze touch buttons remain unwired
+  (separate task).
+
+## Session 6 (2026-12-12) — 3-agent parallel audit + fix batch
+
+Landscape confirmed 800x480 everywhere (harness, sim, GT911 transform).
+
+### Fixed this session (all verified by code-read before patch; 3 targets rebuild; QEMU S3 0 crashes):
+1. ui_clock_face tick ordering: mode-rebuild now BEFORE banner-visibility —
+   fresh banner no longer left HIDDEN after mode change (harness-verified:
+   alarm banner renders: 672x140, SILENCE red + SNOOZE purple + labels).
+2. alarm_engine MISSED path: ring_untrack added (ring-slot leak → stuck
+   banner → after 12 leaks an alarm with NO termination surface).
+3. alarm_engine_ring_seen: now under s_lock (was mutated lock-free from
+   audio AND bus RX tasks).
+4. bus_client send_frame: TX mutex (was shared static buffer across
+   alarm/sensor/audio tasks).
+5. bus_server RX: resync-to-magic when buffer pinned full by a corrupted
+   length byte (server could wedge forever; client already guarded).
+6. ssd1306 init: page addressing 0x20,0x02 + 0xDA,0x02 COM pins (128x32
+   classic modules need it; init contradicted the page-loop writes).
+7. scd30: I2C error now honestly sets connected=false (was true).
+8. net_rows: row caps now match actual bus capacity (1018/62 vs 1024/63
+   which overflowed BUS_RX_MAX by 4 bytes).
+9. gt911: point-count mask 0x07 (bit3 = key event); self-check want-table
+   now matches the actual map (was: touch init ALWAYS failed on hw).
+10. power_modes NIGHT_SLEEP: LD6003 EN gate no longer self-deadlocks the
+    wake decision (radar stays powered while presence is the wake source).
+11. host harness: fake_idf QueueHandle_t + sdkconfig.h CONFIG values +
+    alarm banner snapshot step + landscape 800x480 all views.
+12. CI root cause CONFIRMED: commit 2ac04e8 (matrix sdkconfig.<p4/c61/s3>
+    fix) was NEVER PUSHED — origin/main f604074 still passes
+    sdkconfig.<idf-target> names that don't exist → all 6 runs die at
+    CMake configure. Pushing this session's commits fixes CI.
+
+### Open findings NOT yet fixed (next session, from the 3 audits):
+- LD2450 64-byte poll buffer overruns in ~3s at 256000 baud (enlarge+drain
+  properly); LD2450/GPS/GT911 never clear *_connected mid-run (no timeouts).
+- DAY_IDLE lockout trap if LD2450 dead; SSD1306 statusbar runs in NIGHT_SLEEP
+  (spec says off); alarm volume/ramp settings are dead (audio_hw uses
+  CONFIG_ constants only); override_schedule setting dead; next_ts wall/epoch
+  mix (statusbar shows wrong countdown); audio ramp starts 0% not 5%.
+- PPS PI discipline documented but unimplemented (stats zero on hw);
+  heartbeat missing on C61 (c61_up always false on hw); engine-echo RING
+  lacks require_exit flag; ramp torn 64-bit read; P4 PSRAM-QEMU still
+  blocked (documented session-3).
+- glTF wallpaper, X25519 setup channel, OTA Ed25519: still deferred.

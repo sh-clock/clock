@@ -224,8 +224,11 @@ static void bus_rx_task(void *arg)
 
 /* ---- TX --------------------------------------------------------------- */
 
+static SemaphoreHandle_t s_tx_lock;   /* alarm/sensor/audio callers */
 static void send_frame(uint8_t type, const void *body, uint16_t len)
 {
+    if (!s_tx_lock) { s_tx_lock = xSemaphoreCreateMutex(); }
+    if (s_tx_lock) { xSemaphoreTake(s_tx_lock, portMAX_DELAY); }
     static uint8_t out[16 + BUS_RX_MAX];
     size_t n = bus_frame_encode(type, (const uint8_t *)body, len, out);
     uart_write_bytes(BUS_UART_NUM, out, n);

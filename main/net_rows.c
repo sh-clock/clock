@@ -110,8 +110,9 @@ static bool extract_b64_field(const char *env, const char *key, uint8_t *out,
  * complexity); the P4 applies them one by one. */
 static void send_row_to_p4(const char *id, uint32_t ver, const uint8_t *pt, size_t pt_len)
 {
-    /* rows_batch_apply on the P4 drops rows beyond these caps anyway. */
-    if (pt_len > 1024 || strlen(id) > 63) {
+    /* 10 overhead + 2 cnt + 8 hdr + 64 id + 1024 = 1108 > BUS_RX_MAX(1104):
+     * cap to what actually fits. (audit B4) */
+    if (pt_len > 1018 || strlen(id) > 62) {
         ESP_LOGW(TAG, "row %s too large for bus (%u bytes) - dropped", id,
                  (unsigned)pt_len);
         return;

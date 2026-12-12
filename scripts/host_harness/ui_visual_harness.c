@@ -2,7 +2,7 @@
  * ui_visual_harness.c — host-side visual audit harness: runs the REAL
  * ui_clock_face.c / ui_theme.c / ui_calendar.c / ui_settings.c /
  * status_display.c / status_font.c code against real LVGL (from the
- * managed component), renders at the REAL panel geometry 480x800,
+ * managed component), renders at the LOGICAL landscape canvas 800x480,
  * and writes PPM snapshots for pixel peeping.
  *
  * Usage: ./ui_visual_harness <out_prefix>
@@ -33,10 +33,14 @@
 
 /* fake-app API (ui_model_fake.c) */
 extern void harness_set_fake_sensors(void);
+extern void harness_alarm_set(bool on);
+extern bool alarm_is_active(void);
 
 static lv_display_t *s_disp;
-static uint8_t s_fb[480 * 800 * 3];
-static uint8_t s_draw[480 * 16 * 3];
+#define HW_W 800   /* logical landscape canvas (panel: 480x800 portrait) */
+#define HW_H 480
+static uint8_t s_fb[HW_W * HW_H * 3];
+static uint8_t s_draw[HW_W * 16 * 3];
 
 static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
 {
@@ -52,14 +56,14 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
             p[2] = b0;
         }
         for (int row = 0; row < h; row++) {
-            if (area->y1 + row >= 800) {
+            if (area->y1 + row >= HW_H) {
                 break;
             }
-            size_t dst = ((size_t)(area->y1 + row) * 480 + area->x1) * 3;
+            size_t dst = ((size_t)(area->y1 + row) * HW_W + area->x1) * 3;
             size_t src = ((size_t)row * w) * 3;
             size_t bytes = (size_t)w * 3;
-            if (area->x1 + w > 480) {
-                bytes = (size_t)(480 - area->x1) * 3;
+            if (area->x1 + w > HW_W) {
+                bytes = (size_t)(HW_W - area->x1) * 3;
             }
             memcpy(s_fb + dst, px + src, bytes);
         }
@@ -83,7 +87,7 @@ static void write_ppm(const char *path)
         fprintf(stderr, "cannot write %s\n", path);
         exit(1);
     }
-    fprintf(f, "P6\n480 800\n255\n");
+    fprintf(f, "P6\n%d %d\n255\n", HW_W, HW_H);
     fwrite(s_fb, 1, sizeof(s_fb), f);
     fclose(f);
     printf("wrote %s\n", path);
@@ -104,7 +108,7 @@ int main(int argc, char **argv)
     char path[256];
 
     lv_init();
-    s_disp = lv_display_create(480, 800);
+    s_disp = lv_display_create(HW_W, HW_H);
     lv_display_set_flush_cb(s_disp, flush_cb);
     lv_display_set_buffers(s_disp, s_draw, NULL, sizeof(s_draw),
                             LV_DISPLAY_RENDER_MODE_PARTIAL);
@@ -145,7 +149,17 @@ int main(int argc, char **argv)
     snprintf(path, sizeof(path), "%s_settings.ppm", prefix);
     write_ppm(path);
 
-    /* ---- 5) SSD1306 statusbar (128x64 GDDRAM -> upscale PPM) ---- */
+    /* ---- 5) ACTIVE face + ALARM banner (silence/snooze buttons) ---- */
+    power_modes_set(CLOCK_MODE_ACTIVE);
+    ui_clock_face_show();
+    harness_alarm_set(true);
+    ui_clock_face_tick();
+    pump(500);
+    snprintf(path, sizeof(path), "%s_alarm.ppm", prefix);
+    write_ppm(path);
+    harness_alarm_set(false);
+
+    /* ---- 6) SSD1306 statusbar (128x64 GDDRAM -> upscale PPM) ---- */
     {
         clock_status_t st = {
             .net = CLOCK_NET_UP,

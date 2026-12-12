@@ -72,9 +72,13 @@ void scd30_poll(clock_sensors_t *sn)
     /* read data ready */
     uint8_t rd[] = { 0x02, 0x02 };
     uint8_t ready[3];
-    if (i2c_master_transmit_receive(s_dev, rd, 2, ready, 3, 100) != ESP_OK ||
-        !(ready[1] & 1)) {
-        sn->scd30_connected = true;
+    if (i2c_master_transmit_receive(s_dev, rd, 2, ready, 3, 100) != ESP_OK) {
+        sn->scd30_connected = false;   /* honest: bus error = disconnected */
+        sn->co2_valid = false;
+        return;
+    }
+    if (!(ready[1] & 1)) {
+        sn->scd30_connected = true;    /* connected, data not ready yet */
         return;
     }
     uint8_t rd2[] = { 0x03, 0x00 };

@@ -174,14 +174,18 @@ void power_modes_tick(void)
             g_p.last_presence_us = now_us;
             return;
         }
-        /* Exit b: light on (lux above threshold) AND LD6003 presence
-         * -> NIGHT_STANDBY while brighter. */
+        /* Exit b: light on AND LD6003 presence -> NIGHT_STANDBY. The EN
+         * gate must not power the radar off here: presence is the wake
+         * source for this very decision (self-deadlock, audit #3). */
         if (sn.lux_valid && sn.lux > (float)s.night_lux_threshold &&
             sn.presence) {
             apply_mode(CLOCK_MODE_NIGHT_STANDBY);
         }
-        /* Re-evaluate the LD6003 EN gate as HR detectability changes. */
-        sensor_hal_ld6003_power(ld6003_wanted(true));
+        if (!sn.hr_valid) {
+            sensor_hal_ld6003_power(true);   /* presence source stays alive */
+        } else {
+            sensor_hal_ld6003_power(ld6003_wanted(true));
+        }
         return;
     }
 

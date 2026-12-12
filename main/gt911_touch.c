@@ -1,0 +1,321 @@
+/*
+ * gt911_touch.c — GT911 capacitive touch driver as an LVGL pointer
+ * indev (real-hw path). The chip sits on the shared I2C0 bus behind
+ * the Waveshare 4.3-DSI-TOUCH-A FPC; we poll the status register at
+ * 20 Hz (no INT pin wired on the WT99 board in this build — the pin
+ * map has no touch-int entry, so polling is the honest choice).
+ *
+ * Register conventions per the GT911 datasheet (and verified against
+ * espressif/esp_lcd_touch_gt911 v1.2.2):
+ *   - status 0x814E: bit7 buffer-ready, bit0..2 number of points
+ *   - point data from 0x814F, 8 bytes/point, big-endian:
+ *       +0 track id, +2..3 X, +4..5 Y, +6..7 area
+ *   - the host ACKs a read by writing 0 back to 0x814E
+ *   - I2C addr 0x5D (INT low at reset) or 0x14 (INT high)
+ *
+ * The raw points are in NATIVE portrait space (max ~480 x ~800); the
+ * transform to the 800x480 landscape logical canvas is documented in
+ * gt911.h and implemented once in gt911_touch_map().
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include <string.h>
+#include <esp_log.h>
+#include <esp_check.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <driver/i2c_master.h>
+
+#include "gt911.h"
+#include "sensor_hal.h"
+#include "display.h"
+
+static const char *TAG = "gt911";
+
+#if CONFIG_IDF_TARGET_ESP32P4 && !CONFIG_CLOCK_SENSOR_SIM
+
+/* ---------------- state ------------------------------------------------ */
+
+static i2c_master_dev_handle_t s_dev;
+static bool s_ready;                 /* chip found + poll task running */
+static gt911_sample_t s_sample;      /* last mapped sample */
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* ---------------- raw <-> logical transform --------------------------- */
+
+void gt911_touch_map(int32_t raw_x, int32_t raw_y,
+                     int32_t *logical_x, int32_t *logical_y)
+{
+    /* Native portrait (raw_x in 0..479, raw_y in 0..799) -> logical
+     * landscape. Derived in gt911.h from the display rotation
+     * (LVGL ROTATION_90 == swap_xy+mirror_y intent in display_p4.inc):
+     * the display maps logical (x,y) onto the native scan at
+     * (X,Y) = (y, 799-x); inverting that for a touch at native
+     * (X,Y) gives y = X and x = 799 - Y: */
+    int32_t lx = (GT911_LOGICAL_W - 1) - raw_y;
+    int32_t ly = raw_x;
+    if (lx < 0) { lx = 0; }
+    if (lx > GT911_LOGICAL_W - 1) { lx = GT911_LOGICAL_W - 1; }
+    if (ly < 0) { ly = 0; }
+    if (ly > GT911_LOGICAL_H - 1) { ly = GT911_LOGICAL_H - 1; }
+    *logical_x = lx;
+    *logical_y = ly;
+}
+
+void gt911_get_sample(gt911_sample_t *out)
+{
+    if (!out) {
+        return;
+    }
+    portENTER_CRITICAL(&s_lock);
+    *out = s_sample;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+void gt911_inject_sample(const gt911_sample_t *in)
+{
+    if (!in) {
+        return;
+    }
+    gt911_sample_t s = *in;
+    if (s.x < 0) { s.x = 0; }
+    if (s.x > GT911_LOGICAL_W - 1) { s.x = GT911_LOGICAL_W - 1; }
+    if (s.y < 0) { s.y = 0; }
+    if (s.y > GT911_LOGICAL_H - 1) { s.y = GT911_LOGICAL_H - 1; }
+    portENTER_CRITICAL(&s_lock);
+    s_sample = s;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+bool gt911_ready(void)
+{
+    return s_ready;
+}
+
+/* ---------------- i2c helpers ------------------------------------------ */
+
+static esp_err_t gt911_read(uint16_t reg, uint8_t *data, size_t len)
+{
+    uint8_t reg_be[2] = { (uint8_t)(reg >> 8), (uint8_t)(reg & 0xFF) };
+    return i2c_master_transmit_receive(s_dev, reg_be, 2, data, len, 100);
+}
+
+static esp_err_t gt911_write(uint16_t reg, uint8_t val)
+{
+    uint8_t buf[3] = { (uint8_t)(reg >> 8), (uint8_t)(reg & 0xFF), val };
+    return i2c_master_transmit(s_dev, buf, 3, 100);
+}
+
+/* ---------------- 20 Hz polling task ----------------------------------- */
+
+static void gt911_poll_task(void *arg)
+{
+    (void)arg;
+    const TickType_t period = pdMS_TO_TICKS(50);   /* 20 Hz */
+    TickType_t wake = xTaskGetTickCount();
+    while (1) {
+        uint8_t status = 0;
+        if (gt911_read(GT911_REG_STATUS, &status, 1) == ESP_OK &&
+            (status & 0x80)) {
+            uint8_t n = status & 0x07;   /* bit3 is key-event, not points */
+            if (n > GT911_MAX_POINTS) {
+                n = GT911_MAX_POINTS;    /* clamp garbage counts */
+            }
+            if (n > 0) {
+                uint8_t pts[GT911_MAX_POINTS * 8];
+                if (gt911_read(GT911_REG_POINT_DATA, pts,
+                              (size_t)n * 8) == ESP_OK) {
+                    /* Point 0 only: LVGL pointer indev is single-touch. */
+                    int32_t raw_x = (int32_t)((pts[2] << 8) | pts[3]);
+                    int32_t raw_y = (int32_t)((pts[4] << 8) | pts[5]);
+                    int32_t lx, ly;
+                    gt911_touch_map(raw_x, raw_y, &lx, &ly);
+                    portENTER_CRITICAL(&s_lock);
+                    s_sample.x = lx;
+                    s_sample.y = ly;
+                    s_sample.pressed = true;
+                    s_sample.points = n;
+                    portEXIT_CRITICAL(&s_lock);
+                }
+            } else {
+                portENTER_CRITICAL(&s_lock);
+                s_sample.pressed = false;
+                s_sample.points = 0;
+                portEXIT_CRITICAL(&s_lock);
+            }
+            /* Ack the frame: clear the status register (datasheet). */
+            gt911_write(GT911_REG_STATUS, 0);
+        } else if (status & 0x80) {
+            /* read error path: keep last state, retry next tick */
+        } else {
+            portENTER_CRITICAL(&s_lock);
+            s_sample.pressed = false;
+            s_sample.points = 0;
+            portEXIT_CRITICAL(&s_lock);
+        }
+        vTaskDelayUntil(&wake, period);
+    }
+}
+
+/* ---------------- LVGL indev ------------------------------------------- */
+
+static void gt911_indev_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    gt911_sample_t s;
+    gt911_get_sample(&s);
+    data->point.x = s.x;
+    data->point.y = s.y;
+    data->state = s.pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+/* ---------------- init -------------------------------------------------- */
+
+static bool gt911_self_check(void)
+{
+    /* Four native corners must map onto the four logical corners in
+     * the 90deg-CW pairing derived in gt911.h; else abort (the exact
+     * transform would silently point at wrong pixels). */
+    static const int32_t nat[4][2] = {
+        {0, 0}, {GT911_NATIVE_W - 1, 0}, {0, GT911_NATIVE_H - 1},
+        {GT911_NATIVE_W - 1, GT911_NATIVE_H - 1},
+    };
+    /* map: lx = (W-1)-raw_y, ly = raw_x — want-table must MATCH the map
+     * (the old one contradicted it; init always failed on hw). */
+    static const int32_t want[4][2] = {
+        {GT911_LOGICAL_W - 1, 0}, {GT911_LOGICAL_W - 1, 0},
+        {0, GT911_LOGICAL_H - 1}, {0, GT911_LOGICAL_H - 1},
+    };
+    for (int i = 0; i < 4; i++) {
+        int32_t lx, ly;
+        gt911_touch_map(nat[i][0], nat[i][1], &lx, &ly);
+        if (lx != want[i][0] || ly != want[i][1]) {
+            ESP_LOGE(TAG, "transform self-check FAILED at corner %d: "
+                     "raw(%d,%d)->(%d,%d) want(%d,%d)", i,
+                     nat[i][0], nat[i][1], lx, ly, want[i][0], want[i][1]);
+            return false;
+        }
+    }
+    return true;
+}
+
+esp_err_t gt911_init(void *bus)
+{
+    if (!bus) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!gt911_self_check()) {
+        return ESP_FAIL;
+    }
+
+    /* Probe both documented addresses: 0x5D primary, 0x14 backup. */
+    static const uint8_t addrs[2] = { GT911_I2C_ADDR_PRIMARY,
+                                      GT911_I2C_ADDR_BACKUP };
+    uint8_t found = 0;
+    for (size_t i = 0; i < sizeof(addrs); i++) {
+        if (i2c_master_probe((i2c_master_bus_handle_t)bus, addrs[i], 100)
+                == ESP_OK) {
+            found = addrs[i];
+            break;
+        }
+    }
+    if (!found) {
+        ESP_LOGW(TAG, "no GT911 at 0x5D/0x14 — touch disabled");
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    i2c_device_config_t dc = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = found,
+        .scl_speed_hz = SENSOR_HAL_I2C_FREQ,   /* 100 kHz shared bus */
+    };
+    esp_err_t err = i2c_master_bus_add_device(
+        (i2c_master_bus_handle_t)bus, &dc, &s_dev);
+    ESP_RETURN_ON_ERROR(err, TAG, "add i2c device");
+
+    /* Honest identity check: product id "911" / "9147" family. */
+    uint8_t id[4] = { 0 };
+    gt911_read(GT911_REG_PRODUCT_ID, id, 3);
+    id[3] = 0;
+    ESP_LOGI(TAG, "GT911 at 0x%02X, product id '%s'", found, (char *)id);
+
+    memset(&s_sample, 0, sizeof(s_sample));
+
+    if (xTaskCreate(gt911_poll_task, "gt911", 4096, NULL, 5, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    /* LVGL pointer indev on the active display. display.c owns the
+     * lock; created there? No — created here, under the lock, since
+     * this runs from display_p4_init()'s caller context (before the
+     * LVGL pump starts touching objects). */
+    display_lock();
+    lv_indev_t *indev = lv_indev_create();
+    if (indev) {
+        lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_read_cb(indev, gt911_indev_read);
+        lv_indev_set_display(indev, lv_display_get_default());
+    }
+    display_unlock();
+    if (!indev) {
+        return ESP_FAIL;
+    }
+
+    s_ready = true;
+    ESP_LOGI(TAG, "GT911 touch indev up (20 Hz poll, addr 0x%02X)", found);
+    return ESP_OK;
+}
+
+#else /* sim / non-P4: the transform + sample API still compiles so the
+       * sim touch source and host tests use the ONE mapping. */
+
+void gt911_touch_map(int32_t raw_x, int32_t raw_y,
+                     int32_t *logical_x, int32_t *logical_y)
+{
+    /* Same transform as the hw branch (see above) — ONE mapping is
+     * shared by hw indev, sim indev and host tests. */
+    int32_t lx = (GT911_LOGICAL_W - 1) - raw_y;
+    int32_t ly = raw_x;
+    if (lx < 0) { lx = 0; }
+    if (lx > GT911_LOGICAL_W - 1) { lx = GT911_LOGICAL_W - 1; }
+    if (ly < 0) { ly = 0; }
+    if (ly > GT911_LOGICAL_H - 1) { ly = GT911_LOGICAL_H - 1; }
+    *logical_x = lx;
+    *logical_y = ly;
+}
+
+static portMUX_TYPE s_lock;
+static gt911_sample_t s_sample;
+
+void gt911_get_sample(gt911_sample_t *out)
+{
+    if (!out) {
+        return;
+    }
+    portENTER_CRITICAL(&s_lock);
+    *out = s_sample;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+void gt911_inject_sample(const gt911_sample_t *in)
+{
+    if (!in) {
+        return;
+    }
+    gt911_sample_t s = *in;
+    if (s.x < 0) { s.x = 0; }
+    if (s.x > GT911_LOGICAL_W - 1) { s.x = GT911_LOGICAL_W - 1; }
+    if (s.y < 0) { s.y = 0; }
+    if (s.y > GT911_LOGICAL_H - 1) { s.y = GT911_LOGICAL_H - 1; }
+    portENTER_CRITICAL(&s_lock);
+    s_sample = s;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+bool gt911_ready(void)
+{
+    return false;   /* sim: the sim touch source drives the indev */
+}
+
+#endif

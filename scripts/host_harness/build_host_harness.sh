@@ -14,6 +14,7 @@ OUT=scripts/host_harness/ui_visual_harness
 gcc -std=gnu11 -O1 -D_DEFAULT_SOURCE -o "$OUT" \
   -I scripts/host_harness \
   -I scripts/host_harness/fake_idf \
+  -include scripts/host_harness/fake_idf/sdkconfig.h \
   -I main/include \
   -I "$LVGL/src" \
   scripts/host_harness/ui_visual_harness.c \

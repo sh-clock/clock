@@ -24,16 +24,19 @@
 extern "C" {
 #endif
 
-/* Framebuffer for the main DSI screen: RGB888 (ST7701S panel).
- * The real panel is 480x800 (P4 sim + host visual tests); the S3
- * tester has no PSRAM so it uses a smaller canvas there. */
+/* Logical (app) canvas for the main screen: LANDSCAPE 800x480 — the clock
+ * is mounted horizontally (user directive). The physical ST7701S panel is
+ * 480x800 portrait-native (Waveshare 4.3-DSI-TOUCH-A spec); the real-hw P4
+ * DSI path keeps the native scan and LVGL renders rotated 90deg (see
+ * display_p4.inc). The sim panel here IS the logical canvas, so
+ * screenshots/QEMU visual checks show exactly what the user sees. */
 #ifdef CONFIG_CLOCK_SIM_SCREEN_SMALL
-/* 160x240x3 = 115KB: fits S3 internal heap (~250KB after LVGL+app) */
-#define SIM_HW_SCREEN_W 160
-#define SIM_HW_SCREEN_H 240
+/* 240x160x3 = 115KB: fits S3 internal heap (~250KB after LVGL+app) */
+#define SIM_HW_SCREEN_W 240
+#define SIM_HW_SCREEN_H 160
 #else
-#define SIM_HW_SCREEN_W 480
-#define SIM_HW_SCREEN_H 800
+#define SIM_HW_SCREEN_W 800
+#define SIM_HW_SCREEN_H 480
 #endif
 
 uint8_t *sim_hw_screen_fb(void);          // RGB888, W*H*3 bytes
@@ -65,6 +68,21 @@ void sim_hw_ssd1306_snapshot(const char *path);
 
 /* PPS simulation edge (drives pps_time in sim builds). */
 void pps_sim_edge(void);
+
+/* GT911 touch simulation (QEMU/harness): a task reads touch events
+ * from a file (default /tmp/touch_events) — one event per line:
+ *   "<x> <y> <0|1>"  (x,y LOGICAL landscape coords, 1=pressed)
+ * Lines are consumed as single touches: a "press" line injects a
+ * PRESSED sample that is auto-RELEASED after ~150 ms, so a swipe is a
+ * quick series of press lines. Blank/comment (#) lines are skipped.
+ * sim_hw_touch_init() starts the task; the file is re-opened on every
+ * pass so a harness can (re)write it between passes. The events feed
+ * gt911_inject_sample() so the SIM uses the exact same indev pipeline
+ * as real hardware (the indev read callback is shared).
+ * Programmable hook: sim_hw_touch_post(x, y, pressed) injects directly
+ * (for tests compiled into the harness). */
+esp_err_t sim_hw_touch_init(void);
+void sim_hw_touch_post(int32_t logical_x, int32_t logical_y, bool pressed);
 
 #ifdef __cplusplus
 }

@@ -14,6 +14,7 @@ if(NOT CONFIG_CLOCK_ENGINE_BUILD)
         status_display.c
         status_font.c
         display.c
+        gt911_touch.c
         pps_time.c
         audio_alarm.c
         row_json.c

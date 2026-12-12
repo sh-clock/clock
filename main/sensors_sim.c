@@ -33,6 +33,8 @@
 #include "sensor_hal.h"
 #include "pps_time.h"
 #include "sim_hw.h"
+#include "power_modes.h"
+#include "alarm_engine.h"
 
 static const char *TAG = "sensorsim";
 
@@ -56,6 +58,36 @@ static bool sim_presence(void)
     return true;                    // walked back in
 }
 
+/* ALARM-exit script: while an alarm rings the scripted occupant stays
+ * until 60 s into the alarm, then leaves (LD2450 -> "nobody in the
+ * room"; the alarm engine ends the alarm via the exit-proof path), and
+ * walks back in 40 s after the last alarm ended. This forces plausible
+ * presence transitions so power_modes + alarm termination can be
+ * exercised end-to-end on sim builds. */
+static bool sim_alarm_absent(int64_t t)
+{
+    static int64_t ring_start = -1;
+    static int64_t end_start = -1;
+    if (alarm_is_active()) {
+        if (ring_start < 0) {
+            ring_start = t;
+        }
+        end_start = -1;
+        return (t - ring_start) >= 60;
+    }
+    if (ring_start >= 0) {
+        ring_start = -1;
+        end_start = t;
+    }
+    if (end_start >= 0) {
+        if (t - end_start < 40) {
+            return true;
+        }
+        end_start = -1;
+    }
+    return false;
+}
+
 static bool sim_light_on(void)
 {
     int64_t t = esp_timer_get_time() / 1000000;
@@ -77,19 +109,30 @@ static void sim_scd30(clock_sensors_t *sn)
 
 static void sim_radars(clock_sensors_t *sn)
 {
-    bool present = sim_presence();
+    int64_t t = esp_timer_get_time() / 1000000;
+    bool present = sim_presence() && !sim_alarm_absent(t);
     sn->presence = present;
     sn->hr_valid = present;
-    sn->heart_rate_bpm = present ? (uint8_t)(62 + (esp_timer_get_time() / 1000000) % 8) : 0;
+    sn->heart_rate_bpm = present ? (uint8_t)(62 + (t % 8)) : 0;
     sn->ld6003_connected = true;
     /* LD2450: same occupancy with a moving target position; "light
      * gate": presence needs 2 consecutive frames (implemented in the
      * driver) — sim just exposes the ground truth. */
     sn->ld2450_present = present;
-    int64_t t = esp_timer_get_time() / 1000000;
     sn->ld2450_x_mm = (int16_t)(800 * cosf((float)t / 5.0f));
     sn->ld2450_y_mm = (int16_t)(600 * sinf((float)t / 7.0f));
     sn->ld2450_connected = true;
+    /* ALARM mode powers the LD6003 down (brownout risk): it reports no
+     * presence/HR then, leaving the LD2450 as the primary sensor. */
+    if (power_modes_get() == CLOCK_MODE_ALARM) {
+        sn->presence = false;
+        sn->hr_valid = false;
+        sn->heart_rate_bpm = 0;
+    }
+    /* Feed the exit-proof verdict (LD2450 is the primary presence sensor
+     * during ALARM; the engine ends a ringing alarm after
+     * CLOCK_ALARM_EXIT_ABSENCE_SECONDS of "nobody in the room"). */
+    alarm_engine_set_presence(sn->ld2450_present);
 }
 
 static void sim_veml7700(clock_sensors_t *sn)
