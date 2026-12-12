@@ -323,3 +323,17 @@ THE COMMANDMENTS (user's standing orders — see original plan): ACCURACY
 ABOVE ALL; TEST ALL WORK PRIOR TO SHIPPING; FULL AUDITS + MULTIPLE PARALLEL
 AGENTS; VISUAL AUDITS VIA VLM/PIXEL PEEPING; CONSISTENT PUSHES TO REMOTE;
 IF CONTEXT RUNS OUT: STOP AND REPORT; RECOVER VIA WORKLOG + RECLONE.
+
+### Session 4 continuation — two more QEMU-uncovered critical bugs (root-caused + fixed)
+8) ui_calendar/ui_settings panels were parented to the clock-face screen,
+   which build_face() deletes+recreates on every mode change => dangling
+   pointers => layout_update_core use-after-free (seen as the QEMU crash).
+   Fixed: each view owns its own hidden screen + ui_calendar_show()/
+   ui_settings_show() entry points.
+9) **LVGL thread-safety (root cause of both observed crashes)**: ui_tick_task
+   called LVGL APIs concurrently with lv_timer_handler in the pump task.
+   LVGL9 is NOT thread-safe => use-after-free in layout_update_core.
+   Fixed: display_lock()/display_unlock() mutex (display.c); pump task,
+   ui_tick_task and the bus-RX calendar refresh all hold it.
+   QEMU re-run: 0 crashes over 85 s including the NIGHT transitions that
+   reliably crashed before. All 3 targets rebuild clean.

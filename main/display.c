@@ -12,12 +12,32 @@
 #include <string.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/semphr.h>
 #include <lvgl.h>
 
 #include "display.h"
 #include "sim_hw.h"
 
 static const char *TAG = "display";
+
+/* LVGL is not thread-safe: one mutex guards every LVGL call that is not
+ * inside the pump task itself. display_lock() is the public API for the
+ * ui_tick/statusbar/alarm tasks. */
+static SemaphoreHandle_t s_lv_mutex;
+
+void display_lock(void)
+{
+    if (s_lv_mutex) {
+        xSemaphoreTake(s_lv_mutex, portMAX_DELAY);
+    }
+}
+
+void display_unlock(void)
+{
+    if (s_lv_mutex) {
+        xSemaphoreGive(s_lv_mutex);
+    }
+}
 
 #if CONFIG_IDF_TARGET_ESP32P4 && !CONFIG_CLOCK_SENSOR_SIM
 
@@ -76,14 +96,20 @@ static void lv_pump_task(void *arg)
     /* Own the tick inline: a lv_tick_set_cb that returns a constant
      * freezes lv_tick_elaps at 0 => no LVGL timer ever fires. */
     while (1) {
+        display_lock();
         lv_tick_inc(10);
         uint32_t next = lv_timer_handler();
+        display_unlock();
         vTaskDelay(pdMS_TO_TICKS(next > 10 ? 10 : (next ? next : 5)));
     }
 }
 
 esp_err_t display_init(void)
 {
+    s_lv_mutex = xSemaphoreCreateMutex();
+    if (!s_lv_mutex) {
+        return ESP_ERR_NO_MEM;
+    }
     lv_init();
     /* Allocate the emulated panel framebuffer NOW: blit/snapshot
      * silently no-op while s_fb is NULL. */

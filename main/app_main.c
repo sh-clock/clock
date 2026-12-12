@@ -74,6 +74,8 @@ static esp_err_t boot(void)
 #endif
     ESP_RETURN_ON_ERROR(display_init(), TAG, "display");
     ui_clock_face_init();
+    /* calendar/settings build their own (hidden) screens — shown later
+     * by ui_calendar_show()/ui_settings_show() from the view switcher. */
     ui_settings_init();
     ui_calendar_init();
 
@@ -142,7 +144,9 @@ void ui_tick_task(void *arg)
 {
     while (1) {
         clock_time_wait_second();
+        display_lock();
         ui_clock_face_tick();
+        display_unlock();
     }
 }
 

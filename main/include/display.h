@@ -20,3 +20,7 @@ void display_power(bool on);
 #ifdef __cplusplus
 }
 #endif
+
+/* LVGL access lock: call around any LVGL API use outside the pump task. */
+void display_lock(void);
+void display_unlock(void);

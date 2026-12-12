@@ -15,3 +15,4 @@ void ui_calendar_refresh(void);
 #ifdef __cplusplus
 }
 #endif
+void ui_calendar_show(void);

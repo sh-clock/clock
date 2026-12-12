@@ -14,6 +14,7 @@
 #include "clock_app.h"
 #include "ui_theme.h"
 
+static lv_obj_t *scr;
 static lv_obj_t *panel;
 
 static void add_day(lv_obj_t *parent, const char *date, const char *text)
@@ -37,8 +38,11 @@ static void add_day(lv_obj_t *parent, const char *date, const char *text)
 
 void ui_calendar_init(void)
 {
-    panel = lv_obj_create(lv_scr_act());
-    lv_obj_set_size(panel, 460, 200);
+    /* Own screen: hidden until ui_calendar_show() (the clock-face screen
+     * is deleted+rebuilt on mode changes — panels parented to it would be
+     * deleted too, leaving this pointer dangling). */
+    scr = lv_obj_create(NULL);
+    panel = lv_obj_create(scr);
     lv_obj_align(panel, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_set_style_bg_color(panel, ui_theme_palette()->surface, 0);
     lv_obj_set_style_radius(panel, 24, 0);
@@ -52,6 +56,13 @@ void ui_calendar_init(void)
 }
 
 /* Refresh from the row cache; called after a ROWS_BATCH lands. */
+void ui_calendar_show(void)
+{
+    if (scr) {
+        lv_scr_load(scr);
+    }
+}
+
 void ui_calendar_refresh(void)
 {
     if (!panel) {

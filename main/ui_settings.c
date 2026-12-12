@@ -17,6 +17,7 @@
 #include "ui_theme.h"
 #include "clock_app.h"
 
+static lv_obj_t *scr;
 static lv_obj_t *panel;
 
 static void slider_cb(lv_event_t *e)
@@ -62,12 +63,21 @@ static lv_obj_t *row_slider(lv_obj_t *parent, const char *label,
     return row;
 }
 
+void ui_settings_show(void)
+{
+    if (scr) {
+        lv_scr_load(scr);
+    }
+}
+
 void ui_settings_init(void)
 {
     clock_settings_t s;
     clock_settings_load(&s);
 
-    panel = lv_obj_create(lv_scr_act());
+    /* Own screen: hidden until ui_settings_show(). */
+    scr = lv_obj_create(NULL);
+    panel = lv_obj_create(scr);
     lv_obj_set_size(panel, 460, 400);
     lv_obj_align(panel, LV_ALIGN_BOTTOM_LEFT, 10, -10);
     lv_obj_set_style_bg_color(panel, ui_theme_palette()->surface, 0);
