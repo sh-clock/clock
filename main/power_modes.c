@@ -22,6 +22,9 @@
  *  - DAY_IDLE -> ACTIVE on LD2450 walk-in; last_presence_us is RESET
  *    on that transition so a just-repowered LD6003 gets its full grace
  *    period instead of being judged on stale absence.
+ *  - DAY_IDLE -> ACTIVE after a 120 s lockout when the LD2450 is
+ *    disconnected: a dead presence sensor must not brick the clock
+ *    (honest reporting; the schedule is a hint, not enforcement).
  *  - Radios suspend is actually signalled over the bus (TELEMETRY).
  *  - alarm_override_schedule (settings): while an alarm is actively
  *    ringing in the night window, the mode automaton defers to ALARM
@@ -51,10 +54,16 @@ static const char *TAG = "power";
 typedef struct {
     clock_mode_t mode;
     int64_t last_presence_us;     // LD6003 presence timestamp
+    int64_t idle_since_us;         // DAY_IDLE entry stamp (lockout timer)
     bool night_window;            // computed each tick
 } power_t;
 
 static power_t g_p = { .mode = CLOCK_MODE_ACTIVE };
+
+/* One-shot "LD2450 disconnected in DAY_IDLE" warning. Reset on every
+ * DAY_IDLE entry (in apply_mode) so each dead-radar episode logs once
+ * instead of spamming at the 1 Hz tick rate. */
+static bool s_warned;
 
 /* Is local time within the night window [night_start, day_start)? */
 static bool in_night_window(const clock_settings_t *s)
@@ -93,6 +102,15 @@ static void apply_mode(clock_mode_t m)
     }
     clock_mode_t prev = g_p.mode;
     g_p.mode = m;
+    /* Stamp the DAY_IDLE lockout window on entry; clear it on entry to
+     * any other mode (the DAY_IDLE tick uses it for the dead-radar
+     * escape). */
+    if (m == CLOCK_MODE_DAY_IDLE) {
+        g_p.idle_since_us = esp_timer_get_time();
+        s_warned = false;
+    } else {
+        g_p.idle_since_us = 0;
+    }
     switch (m) {
     case CLOCK_MODE_ACTIVE:
         sensor_hal_ld2450_power(true);
@@ -241,6 +259,26 @@ void power_modes_tick(void)
         if (sn.ld2450_present) {
             apply_mode(CLOCK_MODE_ACTIVE);
             g_p.last_presence_us = now_us;
+        } else if (!sn.ld2450_connected) {
+            /* Dead-radar lockout escape. A disconnected LD2450 can never
+             * report a walk-in, so without this the clock would sit
+             * with the screen off, unusable, for the whole day. The
+             * system must report honestly when sensors are disconnected
+             * — and the schedule is a hint, not a hard enforcement —
+             * so after a 120 s lockout we give up on the dead radar
+             * and make the clock usable again. LD6003 is off in
+             * DAY_IDLE and cannot serve as a backup wake source; the
+             * timeout is the only honest escape. */
+            if (!s_warned) {
+                ESP_LOGW(TAG, "LD2450 disconnected in DAY_IDLE: "
+                         "lockout escape armed");
+                s_warned = true;
+            }
+            if (g_p.idle_since_us != 0 &&
+                now_us - g_p.idle_since_us > 120000000LL) {
+                apply_mode(CLOCK_MODE_ACTIVE);
+                g_p.last_presence_us = now_us;
+            }
         }
         break;
     default:

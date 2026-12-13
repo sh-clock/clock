@@ -136,6 +136,11 @@ static void handle_frame(const bus_frame_t *f)
         ESP_LOGI(TAG, "SAS digits: %.6s", (const char *)f->body);
         break;
     }
+    case BUS_T_HEARTBEAT:
+        /* RX activity alone marks the engine alive — s_last_engine_rx_us
+         * is stamped at the top of handle_frame for every frame. bit0
+         * (provisioned) is not displayed yet; reserved for the statusbar. */
+        break;
     default:
         break;
     }
@@ -229,9 +234,13 @@ static void send_frame(uint8_t type, const void *body, uint16_t len)
 {
     if (!s_tx_lock) { s_tx_lock = xSemaphoreCreateMutex(); }
     if (s_tx_lock) { xSemaphoreTake(s_tx_lock, portMAX_DELAY); }
+    /* One static encode buffer, many callers (alarm/sensor/audio/night
+     * suspend): the lock must actually be RELEASED or the second TX from
+     * any task (including this one, non-recursive mutex) deadlocks. */
     static uint8_t out[16 + BUS_RX_MAX];
     size_t n = bus_frame_encode(type, (const uint8_t *)body, len, out);
     uart_write_bytes(BUS_UART_NUM, out, n);
+    if (s_tx_lock) { xSemaphoreGive(s_tx_lock); }
 }
 
 void bus_client_suspend_engine(bool suspend)
@@ -315,7 +324,7 @@ void bus_engine_sim_task(void *arg)
         size_t n = bus_frame_encode(BUS_T_TIME, (const uint8_t *)&tm,
                                     sizeof(tm), out);
         uart_write_bytes(BUS_UART_NUM, out, n);
-        vTaskDelay(pdMS_TO_TICKS(5000));
+        vTaskDelay(pdMS_TO_TICKS(2000));   /* match the real C61 heartbeat cadence */
     }
 }
 #endif

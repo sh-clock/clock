@@ -1,10 +1,12 @@
 /*
  * audio_alarm.c — alarm sound+light executor.
  *
- * On RING: LEDs flash white full brightness; sound ramps 0 -> 60%
- * (CONFIG_CLOCK_ALARM_VOLUME_MAX cap) over the settleable period
- * (CONFIG_CLOCK_ALARM_RAMP_SECONDS). Volume is capped in software: the
- * MAX98357A drives a 3W/4ohm speaker at smartphone-loudness parity.
+ * On RING: LEDs flash white full brightness; sound ramps 5% -> the
+ * user-settable target (settings alarm_volume_max) over the
+ * user-settable period (alarm_ramp_seconds). Both are loaded from the
+ * settings store per ring; the CONFIG_* constants are only defaults.
+ * Volume is capped in software: the MAX98357A drives a 3W/4ohm speaker
+ * at smartphone-loudness parity.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -42,9 +44,14 @@ static void alarm_task(void *arg)
             power_modes_alarm_set(true);
             /* LIGHT ON: flash WS2812 white full brightness. */
             sensor_hal_ws2812_flash(true);
-            /* SOUND ON: ramp 0 -> cap over ramp seconds (nonblocking). */
-            sensor_hal_alarm_ramp_start();
-            ESP_LOGI(TAG, "RING %s (light+sound ramp)", ev.alarm.id);
+            /* SOUND ON: the user settings drive the executor — load the
+             * volume cap and ramp period once per ring (nonblocking). */
+            clock_settings_t s;
+            clock_settings_load(&s);
+            sensor_hal_alarm_ramp_start(s.alarm_volume_max,
+                                        s.alarm_ramp_seconds);
+            ESP_LOGI(TAG, "RING %s (light+sound ramp %d%%/%ds)",
+                     ev.alarm.id, s.alarm_volume_max, s.alarm_ramp_seconds);
             break;
         case CLOCK_ALARM_SILENCED:
         case CLOCK_ALARM_MISSED:

@@ -3,8 +3,10 @@
  * pps_time.h — PPS-disciplined clock time source.
  *
  * The GPS 1PPS is captured by MCPWM (IO20); NMEA sets the initial
- * epoch; a PI PLL disciplines the internal quartz between PPS edges.
- * UI/rendering subscribes to top-of-second ticks that fire
+ * epoch; a PI PLL disciplines the internal quartz between PPS edges:
+ * the integrator tracks the quartz rate estimate and the pump slews
+ * the virtual second boundary onto the observed edge (±5 ms/s, never
+ * steps). UI/rendering subscribes to top-of-second ticks that fire
  * CLOCK_1PPS_TICK_LEAD_MS early so drawing lands on the real second.
  *
  * SPDX-License-Identifier: GPL-3.0
@@ -36,6 +38,10 @@ uint32_t clock_time_gps_uncertainty(void);
 /* Raw PPS statistics (for the status bar "estimated uncertainty"). */
 uint32_t pps_count(void);
 int64_t pps_last_offset_us(void);
+
+/* PI integrator: quartz rate estimate (us per second, positive = local
+ * clock gains on GPS); ±200 us/s clamp. */
+int64_t pps_drift_usps(void);
 
 #ifdef __cplusplus
 }

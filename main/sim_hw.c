@@ -7,8 +7,8 @@
  *     physical timing, not app logic; we emulate the pixel interface.
  *   - WS2812B: GRB888 800kHz timing only matters on real wire; we keep
  *     the GRB byte order semantics from the datasheet.
- *   - MAX98357A: 3W/4ohm at 60% — we record the volume envelope the
- *     ramp produces so tests can assert ramp shape (0 -> target over
+ *   - MAX98357A: 3W/4ohm — we record the volume envelope the ramp
+ *     produces so tests can assert ramp shape (5% -> target over
  *     N seconds, no steps above the cap).
  *   - SSD1306: GDDRAM 128x64, 8 pages x 128 columns, bit0 = top row of
  *     the page byte per the datasheet's vertical byte layout.
@@ -138,6 +138,11 @@ static bool s_audio_running;
 static int s_env[64];             // sampled volume for the audit
 static int s_env_len;
 
+/* User spec: "Alarm starts at full brightness leds + 5% volume. it ramps
+ * up over a user settlable period of time" — same curve as audio_hw.c
+ * so envelope tests assert the real behaviour. */
+#define SIM_HW_AUDIO_RAMP_START_PCT 5
+
 esp_err_t sim_hw_audio_init(void)
 {
     s_audio_vol = 0;
@@ -146,8 +151,14 @@ esp_err_t sim_hw_audio_init(void)
 
 void sim_hw_audio_ramp_start(int target_pct, int ramp_seconds)
 {
-    if (target_pct > CONFIG_CLOCK_ALARM_VOLUME_MAX) {
-        target_pct = CONFIG_CLOCK_ALARM_VOLUME_MAX;   // hard cap
+    if (target_pct > 100) {
+        target_pct = 100;   // hard cap
+    }
+    if (target_pct < 0) {
+        target_pct = 0;
+    }
+    if (ramp_seconds < 0) {
+        ramp_seconds = 0;
     }
     s_audio_target = target_pct;
     s_ramp_seconds = ramp_seconds;
@@ -168,9 +179,21 @@ int sim_hw_audio_volume(void)
         return 0;
     }
     int64_t el = esp_timer_get_time() - s_ramp_start_us;
-    int pct = (int)((int64_t)s_audio_target * el /
+    int pct;
+    if (s_ramp_seconds > 0 && s_audio_target > SIM_HW_AUDIO_RAMP_START_PCT) {
+        /* 5% -> target: pct = 5 + (target-5)*elapsed/ramp, clamped
+         * [5, target] — floor of 5 while running, never above target. */
+        pct = SIM_HW_AUDIO_RAMP_START_PCT +
+              (int)((int64_t)(s_audio_target - SIM_HW_AUDIO_RAMP_START_PCT) * el /
                     ((int64_t)s_ramp_seconds * 1000000LL));
-    if (pct > s_audio_target) {
+        if (pct < SIM_HW_AUDIO_RAMP_START_PCT) {
+            pct = SIM_HW_AUDIO_RAMP_START_PCT;
+        }
+        if (pct > s_audio_target) {
+            pct = s_audio_target;
+        }
+    } else {
+        /* Zero ramp or target <= start: straight to the target. */
         pct = s_audio_target;
     }
     s_audio_vol = pct;

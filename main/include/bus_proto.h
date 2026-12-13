@@ -39,6 +39,8 @@ extern "C" {
 #define BUS_T_NET_STATE    0x06             // bus_net_state_t
 #define BUS_T_OTA_BLOCK     0x07             // bus_ota_block_t
 #define BUS_T_SAS_SHOW     0x08             // 6 ASCII digits + NUL
+#define BUS_T_HEARTBEAT    0x09             // u8 engine state flags: bit0 provisioned,
+                                             // bit1 radios_suspended (body len 1)
 /* app -> engine */
 #define BUS_T_ROWS_ACK     0x81             // u32 max_id_stable
 #define BUS_T_TELEMETRY    0x82             // bus_telemetry_t

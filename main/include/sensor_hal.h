@@ -60,9 +60,10 @@ void sensor_hal_gps_task(void *arg);
 /* I2C devices present/health (for honest disconnected reporting). */
 bool sensor_hal_probe_i2c_devices(void);
 
-/* Audio (MAX98357A + I2S): alarm ramp 0..volume over ramp seconds. */
+/* Audio (MAX98357A + I2S): alarm ramp 5%..target percent over the
+ * user-settable ramp seconds (settings-driven; CONFIG_* are defaults). */
 esp_err_t sensor_hal_audio_init(void);
-void sensor_hal_alarm_ramp_start(void);
+void sensor_hal_alarm_ramp_start(int target_pct, int ramp_seconds);
 void sensor_hal_alarm_ramp_stop(void);
 
 /* WS2812B: white full-brightness flash pattern for alarm LIGHT. */
@@ -73,6 +74,12 @@ void sensor_hal_ws2812_flash(bool on);
  * alarm). */
 esp_err_t sensor_hal_ssd1306_init(void);
 void sensor_hal_ssd1306_statusbar(const clock_status_t *st, const clock_sensors_t *sn);
+
+/* Display power for NIGHT_SLEEP (spec: the OLED is off while sleeping;
+ * the init sequence ran once at boot, so wake only needs the display
+ * bit back). Real hw: SSD1306 0xAE/0xAF commands; sim: no-op. */
+void sensor_hal_ssd1306_off(void);
+void sensor_hal_ssd1306_on(void);
 
 #ifdef __cplusplus
 }

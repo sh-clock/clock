@@ -461,3 +461,70 @@ Landscape confirmed 800x480 everywhere (harness, sim, GT911 transform).
   lacks require_exit flag; ramp torn 64-bit read; P4 PSRAM-QEMU still
   blocked (documented session-3).
 - glTF wallpaper, X25519 setup channel, OTA Ed25519: still deferred.
+
+## Session 7 (2026-12-13) — open-defect fix batch (6 parallel agents, all verified)
+
+Sandbox was wiped (expected): repos re-cloned; CI verified GREEN at
+895ecf9 (the session-6 "all runs failing" note was about pre-2ac04e8
+commits; 2ac04e8+fixed the matrix and 895ecf9 passes all 3 targets —
+confirmed via GitHub API before starting).
+
+Fixed this session (each fix verified against the source first; agents
+ran behavioral host A/B harnesses; all 3 targets rebuilt clean rc=0):
+1. LD2450 64-byte poll buffer overrun (main/ld2450.c): 512-byte
+   accumulation buffer + <=128-byte chunk drains + resync-drop-oldest;
+   UART ring 1024 absorbed. Host A/B: old code dropped 5534 ring bytes
+   over 20 s and lost sync permanently; new code 0 drops, exact
+   newest-frame tracking. Dead-radar watchdog added: no valid frame
+   5 s => ld2450_connected=false, present=false (honest reporting).
+   NOTE: watchdog only fires when the radar was seen once
+   (s_last_frame_us != 0); a never-seen radar stays connected=false
+   from boot (snapshot default) — correct.
+2. DAY_IDLE lockout trap (main/power_modes.c): dead LD2450 in DAY_IDLE
+   now warns once and escapes to ACTIVE after a 120 s lockout timer
+   (idle_since_us stamped in apply_mode). LD6003 documented as not a
+   wake source (it is powered down in DAY_IDLE).
+3. statusbar in NIGHT_SLEEP (main/app_main.c, sensor_hal.h,
+   ssd1306_hw.c, sensors_sim.c): statusbar_task now powers the SSD1306
+   off (0xAE) on entering NIGHT_SLEEP and back on (0xAF) on exit,
+   transition-gated (no 500 ms I2C spam). Sim: empty stubs.
+4. alarm volume/ramp settings were dead (audio_alarm.c, audio_hw.c,
+   sensors_sim.c, sim_hw.c, sensor_hal.h): sensor_hal_alarm_ramp_start
+   now takes (target_pct, ramp_seconds); RING loads
+   clock_settings_t and passes the USER settings (NVS) instead of
+   CONFIG_ compile-time constants (Kconfig remains the default).
+   Ramp starts at 5% per spec ("Alarm starts at ... 5% volume"),
+   identical curve in hw + sim envelope (target<5 or ramp==0 =>
+   immediate target).
+5. next_ts wall/epoch mix (alarm_engine.c, status_display.c):
+   candidates now converted to true UTC (wall value minus tz offset)
+   before the `> now` guard; statusbar countdown = next - UTC now.
+   FALSE-POSITIVE partial: the old countdown canceled tz on both
+   sides numerically; the REAL bug was the wall-vs-UTC guard letting a
+   passed alarm (up to |tz| h ago) break out as "next". Fixed + host
+   numeric replica 8/8 pass (was off by exactly tz for stale alarms).
+6. PPS PI discipline IMPLEMENTED (main/pps_time.c/h): second_pump_task
+   chains the virtual second boundary and PI-slews it toward the PPS
+   edge (Kp=0.1, Ki=0.02, drift clamp ±200 us/s, slew cap ±5 ms/s,
+   never steps — NMEA owns absolute steps). ISR now stamps
+   s_last_edge_us (esp_timer) + increments s_pps_count (was dead on
+   hw). Holdover: no edge 10 s => drift decays ×0.99/s. Sim edge path
+   feeds the same estimator. pps_drift_usps() accessor added. Host
+   convergence sim: ±10/±50/+100 us/s quartz walks in and locks.
+7. C61 heartbeat (bus_proto.h, bus_server.c, bus_client.c):
+   BUS_T_HEARTBEAT 0x09 (u8 flags: bit0 provisioned, bit1 radios
+   suspended) sent every 2 s by a new heartbeat task in
+   bus_server_start — c61_up stays true on real hw (was: engine idle
+   => >5 s RX gap => C61:DOWN). Sim loopback TIME task now 2 s too.
+   TX mutex added to bus_server send_frame (was: concurrent callers
+   net/ws/ESP-event tasks shared one static buffer). ALSO FIXED (found
+   during review): bus_client send_frame NEVER RELEASED its TX mutex
+   (xSemaphoreGive missing => second TX deadlocked) — fixed.
+
+Not yet done this session (honest, next session): GPS/GT911 connected
+timeouts (LD2450 done, GPS 60 s + GT911 i2c-err backoff still to do);
+per-alarm override_schedule field (setting exists but is structural
+only — alarm mode always wins while ringing); engine-echo RING
+require_exit flag over the bus; MSP3520/ILI9488 SPI @40 MHz S3 display
+path + glTF wallpaper renderer (agents being dispatched now); QEMU
+re-run + screenshots for this batch.

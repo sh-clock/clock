@@ -83,4 +83,18 @@ void sensor_hal_ssd1306_statusbar(const clock_status_t *st,
     }
 }
 
+/* NIGHT_SLEEP display power (spec: the OLED is off while sleeping).
+ * The full init sequence ran once at boot, so wake only needs the
+ * display-on bit back — 0xAE = display off, 0xAF = display on
+ * (SSD1306 command table). */
+void sensor_hal_ssd1306_off(void)
+{
+    cmd(0xAE);
+}
+
+void sensor_hal_ssd1306_on(void)
+{
+    cmd(0xAF);
+}
+
 

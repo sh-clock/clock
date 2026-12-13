@@ -1,8 +1,9 @@
 /*
  * audio_hw.c — MAX98357A I2S amplifier (pins IO4/5/6, AMP_SD IO9) with
- * the volume ramp the alarm needs: 0 -> CONFIG_CLOCK_ALARM_VOLUME_MAX
- * percent over CONFIG_CLOCK_ALARM_RAMP_SECONDS. A generated sine is
- * scaled by the ramp; the shutdown pin gates the final output.
+ * the volume ramp the alarm needs: 5% -> the user-settable target
+ * percent (clock_settings_t.alarm_volume_max) over the user-settable
+ * ramp seconds (alarm_ramp_seconds). A generated sine is scaled by the
+ * ramp; the shutdown pin gates the final output.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -23,6 +24,11 @@
 static void ramp_task_decl(void *arg);
 
 static const char *TAG = "audio";
+
+/* User spec: "Alarm starts at full brightness leds + 5% volume. it ramps
+ * up over a user settlable period of time" — the ramp begins audibly
+ * at 5%, never silent. */
+#define AUDIO_RAMP_START_PCT 5
 
 static i2s_chan_handle_t s_tx;
 static volatile bool s_ramping;
@@ -66,11 +72,20 @@ esp_err_t sensor_hal_audio_init(void)
     return ESP_OK;
 }
 
-void sensor_hal_alarm_ramp_start(void)
+void sensor_hal_alarm_ramp_start(int target_pct, int ramp_seconds)
 {
+    if (target_pct > 100) {
+        target_pct = 100;
+    }
+    if (target_pct < 0) {
+        target_pct = 0;
+    }
+    if (ramp_seconds < 0) {
+        ramp_seconds = 0;
+    }
     s_ramp_start_us = esp_timer_get_time();
-    s_target_pct = CONFIG_CLOCK_ALARM_VOLUME_MAX;
-    s_ramp_seconds = CONFIG_CLOCK_ALARM_RAMP_SECONDS;
+    s_target_pct = target_pct;
+    s_ramp_seconds = ramp_seconds;
     s_ramping = true;
     gpio_set_level(SENSOR_HAL_AMP_SD, 0);   // LOW = amp active
 }
@@ -90,10 +105,22 @@ static void ramp_task_decl(void *arg)
             continue;
         }
         int64_t el = esp_timer_get_time() - s_ramp_start_us;
-        int pct = s_ramp_seconds > 0
-            ? (int)(s_target_pct * el / ((int64_t)s_ramp_seconds * 1000000LL))
-            : s_target_pct;
-        if (pct > s_target_pct) {
+        int pct;
+        if (s_ramp_seconds > 0 && s_target_pct > AUDIO_RAMP_START_PCT) {
+            /* 5% -> target over ramp_seconds: pct = START + (target -
+             * START) * elapsed/ramp. Never below START while ramping,
+             * never above target. A target <= START or a zero ramp
+             * jumps straight to the target. */
+            pct = AUDIO_RAMP_START_PCT +
+                  (int)((int64_t)(s_target_pct - AUDIO_RAMP_START_PCT) * el /
+                        ((int64_t)s_ramp_seconds * 1000000LL));
+            if (pct < AUDIO_RAMP_START_PCT) {
+                pct = AUDIO_RAMP_START_PCT;
+            }
+            if (pct > s_target_pct) {
+                pct = s_target_pct;
+            }
+        } else {
             pct = s_target_pct;
         }
         /* amplitude scale: 0..100% * 0.9 headroom */

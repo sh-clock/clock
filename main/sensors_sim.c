@@ -201,10 +201,9 @@ esp_err_t sensor_hal_audio_init(void)
     return sim_hw_audio_init();
 }
 
-void sensor_hal_alarm_ramp_start(void)
+void sensor_hal_alarm_ramp_start(int target_pct, int ramp_seconds)
 {
-    sim_hw_audio_ramp_start(CONFIG_CLOCK_ALARM_VOLUME_MAX,
-                            CONFIG_CLOCK_ALARM_RAMP_SECONDS);
+    sim_hw_audio_ramp_start(target_pct, ramp_seconds);
 }
 
 void sensor_hal_alarm_ramp_stop(void)
@@ -231,6 +230,11 @@ void sensor_hal_ssd1306_statusbar(const clock_status_t *st, const clock_sensors_
 {
     sim_hw_ssd1306_statusbar(st, sn);
 }
+
+/* NIGHT_SLEEP display power (spec: OLED off while sleeping): no-op in
+ * sim — the emulated panel has no power-down behaviour to model. */
+void sensor_hal_ssd1306_off(void) {}
+void sensor_hal_ssd1306_on(void) {}
 
 bool sensor_hal_probe_i2c_devices(void)
 {

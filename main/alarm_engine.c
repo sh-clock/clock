@@ -521,7 +521,10 @@ QueueHandle_t alarm_engine_event_queue(void)
 
 /* Next firing time (unix seconds, UTC) across enabled alarms, for the
  * statusbar "time to next alarm" field. Uses the same 05:00 floor and
- * day logic as the scheduler. */
+ * day logic as the scheduler. schedule_tick fires on WALL time (epoch
+ * + tz offset), so the day/hh:mm match tests below run in wall space;
+ * every candidate is then converted to a true UTC epoch (wall value
+ * minus tz offset) before it is compared with `now` or returned. */
 uint32_t alarm_engine_next_ts(void)
 {
     time_t now = clock_time_epoch();
@@ -543,7 +546,7 @@ uint32_t alarm_engine_next_ts(void)
         if (a->last_fired_date[0] && strcmp(today, a->last_fired_date) <= 0) {
             continue;   // suppressed today
         }
-        uint32_t candidate = 0;
+        uint32_t candidate = 0;   /* UTC epoch of the next firing */
         if (a->kind == CLOCK_ALARM_ONCE) {
             int y = 2000 + ((a->date_packed >> 9) & 0x7F);
             int m = (a->date_packed >> 5) & 0x0F;
@@ -555,7 +558,13 @@ uint32_t alarm_engine_next_ts(void)
                                  .tm_mday = d, .tm_hour = a->hh,
                                  .tm_min = a->mm, .tm_sec = 0 };
                 time_t t = timegm(&t2);   /* wall-value space, like weekly */
-                candidate = (uint32_t)t;
+                /* t2 holds WALL fields, so timegm yields a wall value
+                 * (true UTC + tz offset). Subtract the offset ONCE to
+                 * get the UTC epoch; guard against `now` (UTC) too. */
+                time_t t_utc = t - clock_time_tz_offset();
+                if (t_utc > now) {
+                    candidate = (uint32_t)t_utc;
+                }
             }
         } else {
             /* Search the next 8 days for the first day that matches. */
@@ -565,9 +574,14 @@ uint32_t alarm_engine_next_ts(void)
                 localtime_r(&day, &td);
                 if (a->days & day_bit_from_wday(td.tm_wday)) {
                     int secs_today = td.tm_hour * 3600 + td.tm_min * 60 + td.tm_sec;
+                    /* Wall moment of hh:mm: `local`/`day` are wall
+                     * values (UTC + tz offset), so t is too. Convert
+                     * to UTC ONCE (subtract tz offset) because `now`
+                     * is a true UTC epoch. */
                     time_t t = day - secs_today + a->hh * 3600 + a->mm * 60;
-                    if (t > now) {
-                        candidate = (uint32_t)t;
+                    time_t t_utc = t - clock_time_tz_offset();
+                    if (t_utc > now) {
+                        candidate = (uint32_t)t_utc;
                         break;
                     }
                 }

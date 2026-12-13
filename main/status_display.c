@@ -75,8 +75,12 @@ void status_display_render_gddram(uint8_t *gddram, const clock_status_t *st, con
     if (st->next_alarm_ts == 0) {
         draw_str(gddram, 0, 2, "ALARM:none");
     } else {
-        time_t local = clock_time_epoch() + clock_time_tz_offset();
-        long delta = (long)st->next_alarm_ts - (long)local;
+        /* next_alarm_ts is the UTC epoch of the firing moment
+         * (alarm_engine_next_ts), so countdown = next - UTC now. The
+         * wall clock (epoch + tz offset) must NOT be used here: the
+         * alarm fires when wall time hits hh:mm, whose UTC epoch is
+         * next_alarm_ts — the tz offset cancels out. */
+        long delta = (long)st->next_alarm_ts - (long)clock_time_epoch();
         if (delta < 0) {
             delta = 0;
         }

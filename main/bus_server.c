@@ -15,6 +15,7 @@
 #include <esp_check.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/semphr.h>
 
 #include "bus_proto.h"
 #include "bus_server.h"
@@ -35,11 +36,24 @@ bool bus_server_radios_suspended(void)
     return s_radios_suspended;
 }
 
+/* TX mutex: send_frame() is called concurrently from net_task
+ * (NET_STATE/CONFIG_VER/ROWS_BATCH), the ws_task (EVENT), the WiFi
+ * event handler (NET_STATE on disconnect) and the heartbeat task;
+ * the shared static out buffer below is not reentrant. Mirrors the
+ * client's s_tx_lock pattern (bus_client.c). */
+static SemaphoreHandle_t s_tx_lock;
+
 static void send_frame(uint8_t type, const void *body, uint16_t len)
 {
+    if (s_tx_lock) {
+        xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    }
     static uint8_t out[16 + BUS_RX_MAX];
     size_t n = bus_frame_encode(type, (const uint8_t *)body, len, out);
     uart_write_bytes(BUS_UART, out, n);
+    if (s_tx_lock) {
+        xSemaphoreGive(s_tx_lock);
+    }
 }
 
 static void handle_frame(const bus_frame_t *f)
@@ -136,6 +150,22 @@ static void bus_rx_task(void *arg)
     }
 }
 
+/* Periodic heartbeat: the P4's bus_client_engine_alive() is a 5 s RX
+ * window, so the engine must speak unprompted. On hardware nothing
+ * else TXes for minutes at a stretch (NET_SYNC_PERIOD_S is 300 s,
+ * NET_STATE only fires on WiFi events), leaving the statusbar stuck
+ * at C61:DOWN. Sending during radio suspension is fine — the UART is
+ * not a radio. */
+static void heartbeat_task(void *arg)
+{
+    while (1) {
+        uint8_t flags = (crypto_engine_provisioned() ? 1 : 0) |
+                        (bus_server_radios_suspended() ? 2 : 0);
+        send_frame(BUS_T_HEARTBEAT, &flags, 1);
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+}
+
 esp_err_t bus_server_start(void)
 {
     const uart_config_t cfg = {
@@ -152,7 +182,14 @@ esp_err_t bus_server_start(void)
     ESP_RETURN_ON_ERROR(uart_set_pin(BUS_UART, BUS_TX_PIN, BUS_RX_PIN,
                                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE),
                         TAG, "pin");
+    s_tx_lock = xSemaphoreCreateMutex();
+    if (!s_tx_lock) {
+        return ESP_ERR_NO_MEM;
+    }
     if (xTaskCreate(bus_rx_task, "bussrx", 4096, NULL, 8, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreate(heartbeat_task, "busbeat", 2048, NULL, 4, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "bus server up (uart1 @ %d baud, pins %d/%d)",

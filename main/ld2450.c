@@ -23,6 +23,7 @@
 
 #include <string.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <driver/uart.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -44,6 +45,7 @@ static const char *TAG = "ld2450";
 #define TGT_STRIDE   8
 
 static bool s_prev_present;
+static int64_t s_last_frame_us;   /* esp_timer time of last valid frame */
 
 /* ESPHome decode_coordinate(): sign-magnitude int16 in mm. */
 static int16_t decode_coordinate(uint8_t low, uint8_t high)
@@ -124,15 +126,34 @@ void ld2450_init(void)
 
 void ld2450_poll(clock_sensors_t *sn)
 {
-    static uint8_t buf[64];
+    /* Dead-radar watchdog (honest reporting): no valid frame for 5 s
+     * means the radar is gone/unplugged. Report it disconnected and
+     * drop the presence latch so a reconnect debounces from scratch. */
+    if (s_last_frame_us != 0 &&
+        esp_timer_get_time() - s_last_frame_us > 5000000LL) {
+        sn->ld2450_connected = false;
+        sn->ld2450_present = false;
+        s_prev_present = false;
+    }
+
+    /* 512 B sizing: the LD2450 streams 30-byte frames ~10x/s =
+     * ~300 B/s (the 256000-baud link could carry ~25.6 kB/s, but the
+     * sensor only sends the periodic frames). At the 1 Hz sensor-task
+     * poll that is ~300 bytes per poll: 512 B covers ~1.7 s of data
+     * and, with the 1024-byte UART driver ring in front, absorbs
+     * burst/poll jitter. The old 64-byte cap starved the drain, the
+     * ring overflowed after ~3 s and frame sync was lost for good. */
+    static uint8_t buf[512];
     static size_t have;
-    /* Drain everything available in one pass. */
+
+    /* Drain everything available in one pass, in <=128-byte chunks. */
+    uint8_t chunk[128];
     size_t rd = 0;
     while (have + rd < sizeof(buf)) {
-        uint8_t chunk[16];
+        size_t room = sizeof(buf) - (have + rd);
         int n = uart_read_bytes(LD2450_UART, chunk,
-                                have + rd + 16 <= sizeof(buf) ? 16
-                                : (int)(sizeof(buf) - have - rd), 0);
+                                (int)(room < sizeof(chunk) ? room
+                                : sizeof(chunk)), 0);
         if (n <= 0) {
             break;
         }
@@ -145,6 +166,9 @@ void ld2450_poll(clock_sensors_t *sn)
     size_t i = 0;
     while (have - i >= FRAME_LEN) {
         if (buf[i] == 0xAA && buf[i + 1] == 0xFF) {
+            if (frame_valid(buf + i)) {
+                s_last_frame_us = esp_timer_get_time();
+            }
             parse_frame(buf + i, sn);
             i += FRAME_LEN;
         } else {
@@ -154,5 +178,11 @@ void ld2450_poll(clock_sensors_t *sn)
     if (i > 0) {
         memmove(buf, buf + i, have - i);
         have -= i;
+    }
+    /* Full buffer with nothing parsed = unsynced garbage: drop it all.
+     * (Normally the scan above resyncs past garbage and the memmove
+     * keeps only the last 29 bytes as a possible partial frame.) */
+    if (i == 0 && have == sizeof(buf)) {
+        have = 0;
     }
 }

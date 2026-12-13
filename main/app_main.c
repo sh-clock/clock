@@ -158,7 +158,28 @@ void ui_tick_task(void *arg)
 
 void statusbar_task(void *arg)
 {
+    /* NIGHT_SLEEP spec: the SSD1306 must be OFF while sleeping. The
+     * init sequence ran once at boot, so leaving sleep only needs the
+     * 0xAF display-on bit back. Track the transition (was_sleep) so
+     * the mode is polled every 500 ms but the I2C bus is touched only
+     * when the mode actually changes. */
+    static bool was_sleep;
+
     while (1) {
+        if (power_modes_get() == CLOCK_MODE_NIGHT_SLEEP) {
+            if (!was_sleep) {
+                sensor_hal_ssd1306_off();   /* 0xAE: display off */
+                was_sleep = true;
+            }
+            /* Keep the 500 ms delay (no render) so the statusbar
+             * resumes the moment the mode leaves NIGHT_SLEEP. */
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        if (was_sleep) {
+            sensor_hal_ssd1306_on();        /* 0xAF: display back on */
+            was_sleep = false;
+        }
         clock_status_t st;
         clock_sensors_t sn;
         clock_app_t *app = clock_app();
