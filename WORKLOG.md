@@ -601,3 +601,18 @@ allows — otherwise next session.
 Commandments reminder (user standing orders): ACCURACY ABOVE ALL;
 TEST ALL WORK; FULL AUDITS + PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT
 PUSHES; RECOVER VIA WORKLOG + RECLONE.
+
+### Session 8 addendum
+- s3hw build root cause: DISK FULL (ENOSPC -> cmake Labels.txt write
+  failure, masquerading as a generate race). Freed ~5 GB (old build
+  dirs), all 4 targets now rc=0 (p4/c61/s3 sim + s3hw real-hw SPI).
+  build-s3 sim image saved to ~/s3sim/ for QEMU (rebuildable).
+- Visual audit: host UI harness rebuilt with CONFIG_CLOCK_GLT_WALLPAPER=0
+  (fake-IDF harness has no cgltf — wallpaper is verified on host
+  separately by the renderer e2e test) + ENGINE_BUILD=0 added to
+  scripts/host_harness/fake_idf/sdkconfig.h. Fresh snaps of all 5
+  views + statusbar written; PNGs in download/.
+- QEMU S3 full-system boot: first attempt produced an empty serial log
+  (drive/mtd mapping for the esp32s3 machine image needs the proper
+  flash args) — DEFERRED to next session, not silently dropped.
+- glTF host e2e (renderer vs python reference): PASS (matches exactly).
