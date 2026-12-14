@@ -52,8 +52,12 @@ void crypto_engine_occ_hex(const char *alm, const char *date, char out[17]);
 /* Current key epoch (from /config, kept in RAM). */
 uint32_t crypto_engine_epoch(void);
 
-/* Setup channel (§8.5): X25519 + HKDF + SAS; AES1 arrives sealed. */
-esp_err_t crypto_engine_setup_ingest(const uint8_t *sealed, size_t len);
+/* Setup channel (v5.2 bootstrap): install the X25519-derived AES1 +
+ * AUTH_CLOCK (both 32B) into NVS + RAM, mark provisioned and re-derive
+ * the HKDF subkeys. Called by setup_channel.c when a SETUP_REQUEST
+ * passes its HMAC key confirmation. */
+esp_err_t crypto_engine_setup_install(const uint8_t aes1[32],
+                                      const uint8_t auth[32]);
 
 #ifdef __cplusplus
 }

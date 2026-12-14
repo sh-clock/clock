@@ -32,6 +32,10 @@ static lv_obj_t *chips[4];
 static lv_obj_t *wallpaper;
 static lv_obj_t *alarm_banner;
 static char chip_texts[4][32];
+/* Icon prefixes at file scope so the 1 Hz tick can rebuild the FULL
+ * chip label ("<icon> <value>") with the same format build_face() used
+ * — refreshing only the value would drop the icon prefix. */
+static const char *const chip_icons[4] = {"CO2", "HR", "TMP", "HUM"};
 
 /* ---- ALARM banner (M3 style): "ALARM - tap to silence / hold to
  * snooze" with SILENCE / SNOOZE buttons, wired to the alarm engine
@@ -237,7 +241,6 @@ static void build_face(void)
     lv_label_set_text(time_label, "00:00:00");
 
     /* Sensor chips, right-hand corner column: CO2, HR, temp, humidity. */
-    static const char *icons[4] = {"CO2", "HR", "TMP", "HUM"};
     for (int i = 0; i < 4; i++) {
         chips[i] = lv_obj_create(scr);
         ui_style_chip(chips[i]);
@@ -245,7 +248,7 @@ static void build_face(void)
         lv_obj_align(chips[i], LV_ALIGN_TOP_RIGHT, -12, 8 + i * 52);
         lv_obj_t *l = lv_label_create(chips[i]);
         lv_obj_align(l, LV_ALIGN_LEFT_MID, 4, 0);
-        lv_label_set_text_fmt(l, "%s %s", icons[i], chip_texts[i]);
+        lv_label_set_text_fmt(l, "%s %s", chip_icons[i], chip_texts[i]);
         lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
     }
 
@@ -304,11 +307,13 @@ void ui_clock_face_tick(void)
                  (double)sn.humidity_pct);
     }
 
-    /* Refresh chips: label is first child. */
+    /* Refresh chips: label is first child. Re-set the FULL label
+     * ("<icon> <value>", same format as build_face()) — setting only
+     * the value would blank the icon on the first tick after build. */
     for (int i = 0; i < 4; i++) {
         lv_obj_t *l = lv_obj_get_child(chips[i], 0);
         if (l) {
-            lv_label_set_text_fmt(l, "%s", chip_texts[i]);
+            lv_label_set_text_fmt(l, "%s %s", chip_icons[i], chip_texts[i]);
         }
     }
 

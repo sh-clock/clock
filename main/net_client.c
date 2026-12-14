@@ -69,13 +69,14 @@ static esp_err_t wifi_start(void)
     ESP_RETURN_ON_ERROR(esp_wifi_init(&w), TAG, "wifi init");
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "sta");
 
-    /* Credentials: user provisioned via the setup channel (SoftAP),
-     * stored in NVS "clock/wifi_ssid" + "clock/wifi_pass". */
+    /* Credentials: NVS "clock/wifi_ssid" + "clock/wifi_pass". The
+     * v5.2 X25519 pairing delivers the sync keys, NOT the WiFi
+     * credentials — those arrive post-pairing over the secure WS
+     * channel (§10 payload growth: top open item, see WORKLOG). */
     nvs_handle_t h;
     if (nvs_open("clock", NVS_READONLY, &h) != ESP_OK) {
         ESP_LOGW(TAG, "no wifi creds in NVS — engine offline until provisioned");
-        nvs_close(h);
-        return ESP_OK;
+        return ESP_OK;   /* nothing was opened: nothing to close */
     }
     char ssid[33] = { 0 }, pass[65] = { 0 };
     size_t l = sizeof(ssid) - 1;
@@ -276,6 +277,11 @@ static void net_task(void *arg)
 
 esp_err_t net_client_start(void)
 {
+    static bool s_started;
+    if (s_started) {
+        return ESP_OK;
+    }
+    s_started = true;
     s_events = xEventGroupCreate();
     if (!s_events) {
         return ESP_ERR_NO_MEM;

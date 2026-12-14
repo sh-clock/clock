@@ -23,9 +23,10 @@
  *            vertical perspective.
  *   culling  backface by the signed screen-space area (glTF CCW fronts
  *            give a negative area in y-down screen space here), plus a
- *            conservative near-plane skip when any vertex falls behind
- *            the camera (walls passing behind the orbiting camera pop
- *            off instead of tearing).
+ *            near-plane CLIP: triangles straddling z = WP_NEAR are
+ *            Sutherland–Hodgman clipped in view space (the camera
+ *            orbits INSIDE the room, so wall triangles routinely cross
+ *            the near plane) — never dropped whole.
  *   order    painter's sort, far -> near by mean view depth.
  *   fill     pure integer fixed-point (16.16) edge stepping with int64
  *            accumulators — no per-pixel float math; sample points are
@@ -65,7 +66,7 @@ static const char *TAG = "gltf_wp";
 #define WP_W            200
 #define WP_H            120
 #define WP_MAX_TRIS     512     /* per-frame cap */
-#define WP_NEAR         0.05f   /* m; near-plane skip */
+#define WP_NEAR         0.05f   /* m; near-plane clip distance */
 #define WP_CAM_R        1.25f   /* orbit radius, m */
 #define WP_CAM_Y        1.60f   /* eye height, m */
 #define WP_TGT_Y        0.62f   /* look-at height, m */
@@ -78,9 +79,10 @@ static const char *TAG = "gltf_wp";
 #define WP_LIGHT_Y      0.85f
 #define WP_LIGHT_Z      0.42f
 
-/* 16.16 fixed point for the edge stepping. Screen coords stay below
- * ~2^26 in 16.16, so products inside the edge functions remain well
- * inside int64 range. */
+/* 16.16 fixed point for the edge stepping. With the near-plane clip,
+ * vertices ON the plane can project to ~±9000 px (~2^29.1 in 16.16);
+ * worst-case products inside the edge functions reach ~2^60.3 — still
+ * inside int64 range (audit-verified, scripts/audit_clock_verify.py). */
 #define WP_FX_SHIFT     16
 #define WP_FX_ONE       (1LL << WP_FX_SHIFT)
 
@@ -277,6 +279,15 @@ static bool wp_bake_scene(void)
                 uint32_t local = pr->indices
                     ? (uint32_t)cgltf_accessor_read_index(pr->indices, k)
                     : (uint32_t)k;
+                /* Bounds-check EVERY index against this primitive's
+                 * vertex count before it reaches the pos[]/col[] reads
+                 * in passes 3/4 — a corrupt GLB must not OOB-read the
+                 * PSRAM arrays; reject the whole asset instead. */
+                if (local >= (uint32_t)pa->count) {
+                    ESP_LOGE(TAG, "corrupt GLB: index %u >= %u vertices",
+                             local, (uint32_t)pa->count);
+                    goto read_fail;
+                }
                 idx[ii++] = vbase + local;
             }
             for (size_t f = 0; f < n / 3; f++) {
@@ -389,56 +400,123 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
 
     memset(out, 0, (size_t)w * h * sizeof(uint16_t));  /* black bg */
 
-    /* Project + cull into s_draw[]. */
+    /* Project + clip + cull into s_draw[].
+     *
+     * Near-plane CLIP (not skip): the camera orbits INSIDE the room
+     * (r = 1.25 m, walls at +/-1.5 m), so wall triangles routinely
+     * straddle the near plane; dropping them whole punched recurring
+     * black holes into the back wall. Each triangle is clipped in view
+     * space against z >= WP_NEAR with Sutherland–Hodgman (single
+     * plane) BEFORE the perspective divide. The clip runs on 16.16
+     * fixed-point view coordinates (the same WP_FX_ONE units the
+     * rasterizer uses for screen space; the ~4 m room extent stays
+     * below 2^19 in 16.16, so all products fit int64). Positions are
+     * lerped along each clipped edge with the exact t used for z
+     * (integer fixed-point), so the edge stays straight through the
+     * divide; the color/shading is flat per triangle, so clipped
+     * fragments simply keep the whole triangle's color. Output polygon:
+     * 0, 3 or 4 vertices -> 0, 1 or 2 rasterized triangles (fan). */
+    const int64_t near_fx = (int64_t)llrintf(WP_NEAR * (float)WP_FX_ONE);
     int n = 0;
     for (int t = 0; t < s_tri_count && n < WP_MAX_TRIS; t++) {
         const wp_tri_t *tri = &s_tris[t];
-        float sx[3], sy[3], zv[3];
-        bool behind = false;
+        int64_t cvx[3], cvy[3], cvz[3];       /* view space, 16.16 */
         for (int k = 0; k < 3; k++) {
             float dx = tri->v[3 * k + 0] - ex;
             float dy = tri->v[3 * k + 1] - ey;
             float dz = tri->v[3 * k + 2] - ez;
-            float z = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
-            if (z < WP_NEAR) {                 /* near-plane skip */
-                behind = true;
-                break;
-            }
-            float x = dx * rgt[0] + dy * rgt[1] + dz * rgt[2];
-            float y = dx * upv[0] + dy * upv[1] + dz * upv[2];
-            zv[k] = z;
-            sx[k] = w * 0.5f + focal * x / z;
-            sy[k] = h * 0.5f - focal * y / z;
+            cvx[k] = (int64_t)llrintf((dx * rgt[0] + dy * rgt[1] + dz * rgt[2])
+                                      * (float)WP_FX_ONE);
+            cvy[k] = (int64_t)llrintf((dx * upv[0] + dy * upv[1] + dz * upv[2])
+                                      * (float)WP_FX_ONE);
+            cvz[k] = (int64_t)llrintf((dx * fwd[0] + dy * fwd[1] + dz * fwd[2])
+                                      * (float)WP_FX_ONE);
         }
-        if (behind) {
-            continue;
+
+        /* Sutherland–Hodgman against the single plane z >= near_fx:
+         * emit vertex k when it is inside, plus the interpolated point
+         * whenever edge k -> (k+1)%3 crosses the plane. Winding order
+         * of the room-facing side is preserved by construction. */
+        int64_t px[4], py[4], pz[4];
+        int cn = 0;
+        for (int k = 0; k < 3; k++) {
+            int k2 = (k + 1) % 3;
+            bool in_a = cvz[k] >= near_fx;
+            bool in_b = cvz[k2] >= near_fx;
+            if (in_a) {
+                px[cn] = cvx[k];
+                py[cn] = cvy[k];
+                pz[cn] = cvz[k];
+                cn++;
+            }
+            if (in_a != in_b) {
+                /* t = (near - za) / (zb - za) in the shared integer
+                 * fixed-point units; in_a != in_b guarantees dz != 0
+                 * and t_num/dz share a sign, so the quotient is exact
+                 * non-negative fixed-point. Same t lerps x, y and z. */
+                int64_t dz = cvz[k2] - cvz[k];
+                int64_t t_num = near_fx - cvz[k];
+                px[cn] = cvx[k] + (cvx[k2] - cvx[k]) * t_num / dz;
+                py[cn] = cvy[k] + (cvy[k2] - cvy[k]) * t_num / dz;
+                pz[cn] = cvz[k] + (cvz[k2] - cvz[k]) * t_num / dz;
+                cn++;
+            }
+        }
+        if (cn < 3) {
+            continue;   /* fully behind the near plane */
+        }
+
+        /* Perspective divide of the clipped polygon (backface cull and
+         * the painter sort run on the CLIPPED geometry, so a triangle
+         * straddling the near plane no longer wraps around the eye). */
+        float sx[4], sy[4];
+        for (int k = 0; k < cn; k++) {
+            float zf = (float)pz[k] * (1.0f / (float)WP_FX_ONE);
+            sx[k] = w * 0.5f + focal
+                    * ((float)px[k] * (1.0f / (float)WP_FX_ONE)) / zf;
+            sy[k] = h * 0.5f - focal
+                    * ((float)py[k] * (1.0f / (float)WP_FX_ONE)) / zf;
         }
         /* Backface cull by signed screen area. glTF front faces are CCW
          * in 3D; in y-down screen space that projects to a NEGATIVE
-         * area with this formula (verified: camera at +X looking -X, CCW
-         * tri => area2 < 0), so keep area2 < 0 and cull >= 0. */
-        float area2 = (sx[1] - sx[0]) * (sy[2] - sy[0])
-                    - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+         * area (verified: camera at +X looking -X, CCW tri => area2 <
+         * 0), so keep area2 < 0 and cull >= 0. Shoelace sum over the
+         * polygon is identical to the old cross product for cn == 3
+         * and stays valid for the clipped quad (cn == 4). */
+        float area2 = 0.0f;
+        for (int k = 0; k < cn; k++) {
+            int k2 = (k + 1) % cn;
+            area2 += sx[k] * sy[k2] - sx[k2] * sy[k];
+        }
         if (area2 >= 0.0f) {
             continue;
         }
         /* Off-screen bbox reject. */
-        float mnx = fminf(sx[0], fminf(sx[1], sx[2]));
-        float mxx = fmaxf(sx[0], fmaxf(sx[1], sx[2]));
-        float mny = fminf(sy[0], fminf(sy[1], sy[2]));
-        float mxy = fmaxf(sy[0], fmaxf(sy[1], sy[2]));
+        float mnx = sx[0], mxx = sx[0], mny = sy[0], mxy = sy[0];
+        for (int k = 1; k < cn; k++) {
+            mnx = fminf(mnx, sx[k]);
+            mxx = fmaxf(mxx, sx[k]);
+            mny = fminf(mny, sy[k]);
+            mxy = fmaxf(mxy, sy[k]);
+        }
         if (mxx < 0.0f || mnx > (float)(w - 1) ||
             mxy < 0.0f || mny > (float)(h - 1)) {
             continue;
         }
 
-        wp_draw_t *d = &s_draw[n++];
-        for (int k = 0; k < 3; k++) {
-            d->x[k] = (int64_t)llrintf(sx[k] * (float)WP_FX_ONE);
-            d->y[k] = (int64_t)llrintf(sy[k] * (float)WP_FX_ONE);
+        /* Fan the clipped polygon into 1 (cn == 3) or 2 (cn == 4)
+         * triangles; the 512-tri cap applies AFTER clipping. */
+        for (int f0 = 1; f0 + 1 < cn && n < WP_MAX_TRIS; f0++) {
+            int vi[3] = { 0, f0, f0 + 1 };
+            wp_draw_t *d = &s_draw[n++];
+            for (int k = 0; k < 3; k++) {
+                d->x[k] = (int64_t)llrintf(sx[vi[k]] * (float)WP_FX_ONE);
+                d->y[k] = (int64_t)llrintf(sy[vi[k]] * (float)WP_FX_ONE);
+            }
+            d->z = ((float)pz[vi[0]] + (float)pz[vi[1]] + (float)pz[vi[2]])
+                   * (1.0f / 3.0f) * (1.0f / (float)WP_FX_ONE);
+            d->color = tri->color;
         }
-        d->z = (zv[0] + zv[1] + zv[2]) * (1.0f / 3.0f);
-        d->color = tri->color;
     }
     if (n == 0) {
         return false;

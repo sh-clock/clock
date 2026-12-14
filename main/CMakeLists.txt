@@ -20,6 +20,7 @@ if(NOT CONFIG_CLOCK_ENGINE_BUILD)
         row_json.c
         bus_client.c
         bus_proto.c
+        setup_channel.c
         alarm_state.c
         gltf_wallpaper.c
         )

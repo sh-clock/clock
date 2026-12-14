@@ -73,11 +73,22 @@ static esp_err_t boot(void)
     sensors_hw_init();
 #endif
     ESP_RETURN_ON_ERROR(display_init(), TAG, "display");
+    /* ui_clock_face_init() rebuilds the face screen (lv_obj_del /
+     * lv_obj_create / lv_scr_load in build_face()) while the LVGL pump
+     * is ALREADY running (esp_lvgl_port's task on P4 hw, the manual
+     * lv_pump_task on sim/S3) — so it must run under the display lock
+     * like every other UI mutation from app context. */
+    display_lock();
     ui_clock_face_init();
+    display_unlock();
     /* calendar/settings build their own (hidden) screens — shown later
-     * by ui_calendar_show()/ui_settings_show() from the view switcher. */
+     * by ui_calendar_show()/ui_settings_show() from the view switcher.
+     * They run while the pump is already live (lv_obj_create), so they
+     * take the display lock exactly like ui_clock_face_init above. */
+    display_lock();
     ui_settings_init();
     ui_calendar_init();
+    display_unlock();
 
     ESP_RETURN_ON_ERROR(sensor_hal_ws2812_init(), TAG, "ws2812");
     ESP_RETURN_ON_ERROR(sensor_hal_audio_init(), TAG, "audio");

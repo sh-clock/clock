@@ -144,6 +144,12 @@ esp_err_t display_p4_init(void)
     if (err != ESP_OK) {
         return err;
     }
+    /* Port lock is live from here on: lvgl_port_init created the LVGL
+     * task and the mutex it serializes on. Before this point
+     * display_lock() (which delegates to lvgl_port_lock on this
+     * build) stays a guarded no-op — a display_init that fails earlier
+     * (degraded boot) must not crash or hang the UI tasks. */
+    s_port_lock_ready = true;
     const lvgl_port_display_cfg_t disp_cfg = {
         .panel_handle = s_p4_panel,
         .buffer_size = 0,          // 0: use internal DPI framebuffer

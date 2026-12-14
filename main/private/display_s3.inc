@@ -61,7 +61,11 @@ static bool s_s3_inited;
 /* Two 320x20-px RGB565 draw buffers (LVGL renders logical strips into
  * them alternately) plus one native-orientation staging buffer the
  * flush path rotates into. All internal DRAM. */
-static uint8_t s_s3_draw[2][S3_LCD_STRIP_PX * 2];
+/* Both buffers must be 4-byte aligned: LVGL asserts LV_DRAW_BUF_ALIGN
+ * (4) on the draw buffers handed to lv_display_set_buffers. The second
+ * [2] half inherits it (its offset is S3_LCD_STRIP_PX*2 bytes, itself
+ * 4-aligned). Stage buffer had the attribute already. */
+static uint8_t s_s3_draw[2][S3_LCD_STRIP_PX * 2] __attribute__((aligned(4)));
 static uint16_t s_s3_stage[S3_LCD_STRIP_PX] __attribute__((aligned(4)));
 
 static esp_err_t s3_lcd_cmd(uint8_t cmd, const uint8_t *param, size_t len)
@@ -225,6 +229,9 @@ esp_err_t display_s3_init(void)
     err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)S3_LCD_SPI_HOST,
                                   &iocfg, &s_s3_io);
     if (err != ESP_OK) {
+        /* Bus stays initialized on panel-io failure — free it so a
+         * retry / later boot stage can reuse SPI2_HOST. */
+        spi_bus_free(S3_LCD_SPI_HOST);
         return err;
     }
 
@@ -235,7 +242,12 @@ esp_err_t display_s3_init(void)
         .pin_bit_mask = 1ULL << CONFIG_CLOCK_S3_LCD_RST,
         .mode = GPIO_MODE_OUTPUT,
     };
-    gpio_config(&rstcfg);
+    err = gpio_config(&rstcfg);
+    if (err != ESP_OK) {
+        /* Non-fatal: on a warm boot the controller is already out of
+         * reset — log and keep booting. */
+        ESP_LOGE(TAG, "rst gpio_config: %s", esp_err_to_name(err));
+    }
     gpio_set_level((gpio_num_t)CONFIG_CLOCK_S3_LCD_RST, 0);
     vTaskDelay(pdMS_TO_TICKS(10));
     gpio_set_level((gpio_num_t)CONFIG_CLOCK_S3_LCD_RST, 1);
@@ -286,7 +298,11 @@ esp_err_t display_s3_init(void)
         .freq_hz = 5000,
         .clk_cfg = LEDC_AUTO_CLK,
     };
-    ledc_timer_config(&tim);
+    err = ledc_timer_config(&tim);
+    if (err != ESP_OK) {
+        /* Non-fatal: backlight stays in its power-on state — log. */
+        ESP_LOGE(TAG, "ledc_timer_config: %s", esp_err_to_name(err));
+    }
     const ledc_channel_config_t bl = {
         .gpio_num = CONFIG_CLOCK_S3_LCD_BL,
         .speed_mode = LEDC_LOW_SPEED_MODE,
@@ -296,7 +312,11 @@ esp_err_t display_s3_init(void)
         .hpoint = 0,
         .flags = { .output_invert = 0 },
     };
-    ledc_channel_config(&bl);
+    err = ledc_channel_config(&bl);
+    if (err != ESP_OK) {
+        /* Non-fatal: no PWM dimming until then, clock still boots. */
+        ESP_LOGE(TAG, "ledc_channel_config: %s", esp_err_to_name(err));
+    }
 
     /* LVGL on the manual pump: same architecture as the sim path
      * (mutex + pump task + partial buffers), NOT esp_lvgl_port. */
@@ -344,12 +364,31 @@ void display_s3_backlight(uint8_t pct)
 
 void display_s3_power(bool on)
 {
-    /* Kept simple: backlight only (NIGHT_SLEEP just needs the pixels
-     * dark). A full power-down would send DISPOFF (0x28) / DISPON
-     * (0x29) — or SLPIN 0x10 + re-SLPOUT for the lowest draw — over
-     * the panel-io; revisit if the sleep-mode budget needs it. */
+    /* Backlight gating stays the PRIMARY power mechanism (NIGHT_SLEEP
+     * just needs the pixels dark). On top of it, stop/start the
+     * controller scan-out: DISPOFF (0x28) going down, DISPON (0x29)
+     * coming up — both single-byte commands, trivially safe, queued on
+     * the panel-io queue behind any in-flight flush. Ordering: kill
+     * the backlight BEFORE DISPOFF (some panels flash a non-black
+     * frame when scan-out stops), DISPON BEFORE relighting.
+     * Deliberately NOT done here: the lowest-draw SLPIN (0x10) /
+     * re-SLPOUT (0x11) upgrade — it needs the 120 ms oscillator
+     * re-stabilisation delay before the first flush; revisit only if
+     * the sleep-mode budget requires it. */
     if (!s_s3_inited) {
         return;
     }
-    display_s3_backlight(on ? 100 : 0);
+    if (!on) {
+        display_s3_backlight(0);
+        esp_err_t err = s3_lcd_cmd(ILI9488_DISPOFF, NULL, 0);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "ili9488 DISPOFF: %s", esp_err_to_name(err));
+        }
+    } else {
+        esp_err_t err = s3_lcd_cmd(ILI9488_DISPON, NULL, 0);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "ili9488 DISPON: %s", esp_err_to_name(err));
+        }
+        display_s3_backlight(100);
+    }
 }

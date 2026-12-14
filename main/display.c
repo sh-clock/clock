@@ -23,9 +23,60 @@
 
 static const char *TAG = "display";
 
-/* LVGL is not thread-safe: one mutex guards every LVGL call that is not
- * inside the pump task itself. display_lock() is the public API for the
- * ui_tick/statusbar/alarm tasks. */
+/* LVGL is not thread-safe: every LVGL call outside the pump task itself
+ * must hold display_lock(). It is the public API for the ui_tick /
+ * statusbar / alarm / bus / wallpaper tasks.
+ *
+ * WHICH lock to take depends on who pumps LVGL:
+ *  - P4 real hw: the managed espressif/esp_lvgl_port component pumps
+ *    LVGL from its own task, serialized behind the PORT's internal
+ *    mutex. A repo-local FreeRTOS mutex is never taken by that task,
+ *    so it would make display_lock() a NO-OP against the pump — the
+ *    audited race (use-after-free on a deleted screen). Delegate to
+ *    the port lock instead (verified component header signatures:
+ *      bool lvgl_port_lock(uint32_t timeout_ms);  -> false on timeout
+ *      void lvgl_port_unlock(void);
+ *  - sim + S3 real hw: this file's manual pump task (sim) /
+ *    display_s3.inc's pump task (S3) serialize on s_lv_mutex.
+ *
+ * On the P4 path the port lock exists from lvgl_port_init() onward;
+ * s_port_lock_ready (set by display_p4_init right after a successful
+ * lvgl_port_init) guards the window before that, mirroring the sim
+ * path's `if (s_lv_mutex)` guard — a failed display_init must leave
+ * display_lock() a safe no-op, not a crash. */
+#if CONFIG_IDF_TARGET_ESP32P4 && !CONFIG_CLOCK_SENSOR_SIM
+
+#include <esp_lvgl_port.h>
+
+/* Defined here (before display_p4.inc is included below) so the lock
+ * helpers can test it; set in display_p4_init(). */
+static bool s_port_lock_ready;
+
+void display_lock(void)
+{
+    if (!s_port_lock_ready) {
+        return;
+    }
+    /* Unbounded take, matching the pump task's own lvgl_port_lock(0)
+     * semantics (esp_lvgl_port maps 0 -> portMAX_DELAY). The previous
+     * bounded-wait + shared held-flag version could strand the port
+     * lock forever: task B's 1000 ms timeout cleared the flag while
+     * task A still held the recursive mutex, A's unlock was then
+     * skipped and the pump blocked for good. lvgl_port_unlock() is
+     * xSemaphoreGiveRecursive, so a paired take/give per caller is
+     * always balanced with no flag. */
+    lvgl_port_lock(0);
+}
+
+void display_unlock(void)
+{
+    if (s_port_lock_ready) {
+        lvgl_port_unlock();
+    }
+}
+
+#else /* sim + S3 real hw: repo mutex around the manual pump */
+
 static SemaphoreHandle_t s_lv_mutex;
 
 void display_lock(void)
@@ -41,6 +92,8 @@ void display_unlock(void)
         xSemaphoreGive(s_lv_mutex);
     }
 }
+
+#endif
 
 #if CONFIG_IDF_TARGET_ESP32P4 && !CONFIG_CLOCK_SENSOR_SIM
 

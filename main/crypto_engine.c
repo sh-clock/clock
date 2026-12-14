@@ -274,8 +274,31 @@ void crypto_engine_occ_hex(const char *alm, const char *date, char out[17])
     out[16] = 0;
 }
 
-esp_err_t crypto_engine_setup_ingest(const uint8_t *sealed, size_t len)
+esp_err_t crypto_engine_setup_install(const uint8_t aes1[32],
+                                      const uint8_t auth[32])
 {
-    (void)sealed; (void)len;
-    return ESP_ERR_NOT_SUPPORTED;   // setup_channel owns the X25519 flow
+    /* X25519 setup channel (bus_proto.h v5.2): the keys were DERIVED
+     * on-device from the pairing handshake — they never crossed the
+     * wire. Persists exactly like the boot-time NVS layout so
+     * crypto_engine_init() finds them next boot. */
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    esp_err_t err = nvs_set_blob(h, NVS_AES1, aes1, 32);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, NVS_AUTH, auth, 32);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    memcpy(s_aes1, aes1, sizeof(s_aes1));
+    s_provisioned = true;   /* AES1 + AUTH_CLOCK now both present */
+    derive_subkeys();
+    ESP_LOGI(TAG, "setup: AES1 + AUTH_CLOCK installed, subkeys derived");
+    return ESP_OK;
 }

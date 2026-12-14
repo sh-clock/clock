@@ -10,6 +10,7 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 #include <lvgl.h>
 #include <esp_log.h>
 
@@ -20,6 +21,46 @@
 
 static lv_obj_t *scr;
 static lv_obj_t *panel;
+
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+/* v5.2 setup channel widgets (created in ui_settings_init). */
+static lv_obj_t *s_setup_status;
+static lv_obj_t *s_setup_pass;
+static lv_obj_t *s_setup_qr;
+#endif
+
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+/* Called from the bus rx task via setup_channel.c WITH display_lock
+ * held (same pattern as ui_calendar_refresh). state: 1 = QR active
+ * (unpaired), 2 = paired; qr/pass are NULL until an announce lands. */
+void ui_settings_setup_update(int state, const char *qr, const char *pass)
+{
+    if (!scr) {
+        return;   /* UI not initialized (degraded boot) */
+    }
+    if (s_setup_status) {
+        lv_label_set_text(s_setup_status,
+                          state == 2 ? "Paired — sync active"
+                                     : "Scan to pair this clock");
+    }
+    if (s_setup_pass && pass) {
+        lv_label_set_text(s_setup_pass, pass);
+    }
+#if LV_USE_QRCODE
+    if (s_setup_qr) {
+        if (state == 2) {
+            /* Paired: the QR served its out-of-channel purpose. */
+            lv_obj_add_flag(s_setup_qr, LV_OBJ_FLAG_HIDDEN);
+        } else if (qr && lv_qrcode_update(s_setup_qr, qr, strlen(qr))
+                            == LV_RESULT_OK) {
+            lv_obj_clear_flag(s_setup_qr, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+#else
+    (void)qr;
+#endif
+}
+#endif
 
 static void slider_cb(lv_event_t *e)
 {
@@ -106,6 +147,42 @@ void ui_settings_init(void)
         lv_obj_add_state(sw, LV_STATE_CHECKED);
     }
     lv_obj_add_event_cb(sw, switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+    /* v5.2 setup channel: pairing panel — QR of the C61's X25519 pub +
+ * password (out-of-channel artifact, NOT encrypted; format per
+ * bus_proto.h). Real QR via lv_qrcode (LVGL 9.2+/9.6 libs/qrcode,
+ * CONFIG_LV_USE_QRCODE); payload fallback as text if the lib is off. */
+    {
+        lv_obj_t *row2 = lv_obj_create(panel);
+        lv_obj_set_size(row2, lv_pct(100), LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_all(row2, 8, 0);
+        lv_obj_set_flex_flow(row2, LV_FLEX_FLOW_ROW);
+
+        lv_obj_t *col = lv_obj_create(row2);
+        lv_obj_set_size(col, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_all(col, 0, 0);
+        lv_obj_set_style_border_width(col, 0, 0);
+        lv_obj_t *t2 = lv_label_create(col);
+        lv_label_set_text(t2, "Device pairing");
+        lv_obj_set_style_text_font(t2, &lv_font_montserrat_20, 0);
+        s_setup_status = lv_label_create(col);
+        lv_label_set_text(s_setup_status, "Waiting for engine...");
+        s_setup_pass = lv_label_create(col);
+        lv_label_set_text(s_setup_pass, "");
+        lv_obj_set_style_text_font(s_setup_pass, &lv_font_montserrat_20, 0);
+#if LV_USE_QRCODE
+        s_setup_qr = lv_qrcode_create(row2);
+        lv_qrcode_set_size(s_setup_qr, 100);
+        lv_qrcode_set_dark_color(s_setup_qr, lv_color_hex(0x000000));
+        lv_qrcode_set_light_color(s_setup_qr, lv_color_hex(0xFFFFFF));
+        lv_obj_add_flag(s_setup_qr, LV_OBJ_FLAG_HIDDEN);
+#else
+        s_setup_qr = NULL;
+#endif
+    }
+#endif
 
     /* Swipe anywhere on the view cycles to the next one. */
     ui_view_attach_gesture(scr);

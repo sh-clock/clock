@@ -21,6 +21,7 @@
 #include "bus_server.h"
 #include "crypto_engine.h"
 #include "clock_model.h"
+#include "setup_channel.h"
 
 static const char *TAG = "bussrv";
 
@@ -99,6 +100,15 @@ static void handle_frame(const bus_frame_t *f)
     case BUS_T_ROWS_ACK:
         ESP_LOGI(TAG, "frame type %02x received (handled in ota/setup pass)",
                  f->type);
+        break;
+    case BUS_T_SETUP_REQUEST:
+        /* v5.2 setup channel: X25519 + HKDF + HMAC verify; a failed MAC
+         * is dropped inside, never acknowledged. */
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+        setup_channel_on_request(f->body, f->len);
+#else
+        ESP_LOGW(TAG, "SETUP_REQUEST ignored (CLOCK_SETUP_CHANNEL off)");
+#endif
         break;
     default:
         break;
@@ -221,6 +231,11 @@ void bus_server_rows_batch(const uint8_t *body, uint16_t len)
 {
     /* body layout produced by net_rows.c (count + rows); forwarded as-is. */
     send_frame(BUS_T_ROWS_BATCH, body, len);
+}
+
+void bus_server_setup_announce(const bus_setup_announce_t *a)
+{
+    send_frame(BUS_T_SETUP_ANNOUNCE, (const uint8_t *)a, sizeof(*a));
 }
 
 void bus_server_event(uint8_t kind, const char *alm, const char *date,

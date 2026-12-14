@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "bus_proto.h"   /* bus_setup_announce_t (v5.2) */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -19,6 +21,9 @@ void bus_server_config_ver(uint32_t ep);
 void bus_server_time(uint32_t epoch, int32_t tz_off);
 void bus_server_rows_batch(const uint8_t *body, uint16_t len);
 bool bus_server_radios_suspended(void);
+/* v5.2 setup channel: announce the C61 X25519 identity while
+ * unprovisioned (setup_channel.c owns the cadence). */
+void bus_server_setup_announce(const bus_setup_announce_t *a);
 
 #ifdef __cplusplus
 }

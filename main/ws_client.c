@@ -129,6 +129,11 @@ static void ws_task(void *arg)
 
 esp_err_t ws_client_start(void)
 {
+    static bool s_started;
+    if (s_started) {
+        return ESP_OK;
+    }
+    s_started = true;
     char url[256];
     /* wss:// - esp_websocket_client only accepts ws/wss schemes. */
     const char *host = CLOCK_SERVER_URL_DEFAULT +

@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: GPL-3.0
  */
 
+#include "sdkconfig.h"
 #include "clock_model.h"
 #include <esp_err.h>
 
@@ -35,7 +36,14 @@ extern "C" {
 #define SENSOR_HAL_LD6003_EN 7         // TPS62827 EN
 #define SENSOR_HAL_VEML7700_INT 8
 #define SENSOR_HAL_AMP_SD     9
-#define SENSOR_HAL_WS2812_DIN 10
+#if CONFIG_IDF_TARGET_ESP32S3
+/* S3 tester: GPIO10 is the ILI9488 SPI CS (CLOCK_S3_LCD_CS default),
+ * so the WS2812 data line moves to a free pin there (provisional —
+ * match the tester's actual wiring). */
+#define SENSOR_HAL_WS2812_DIN 48
+#else
+#define SENSOR_HAL_WS2812_DIN 10        /* P4 pin map: IO10 WS_DIN */
+#endif
 #define SENSOR_HAL_I2S_BCLK   4
 #define SENSOR_HAL_I2S_LRC    5
 #define SENSOR_HAL_I2S_DIN    6

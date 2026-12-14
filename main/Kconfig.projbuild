@@ -75,6 +75,27 @@ menu "Clock configuration"
             camera). Every other mode keeps the pure black background;
             disable to render the flat black wallpaper only.
 
+    config CLOCK_SETUP_CHANNEL
+        bool "X25519 setup channel (bootstrap pairing + QR)"
+        default y
+        help
+            v5.2 bus protocol setup channel. C61 engine: static X25519
+            identity in NVS + SETUP_ANNOUNCE while unprovisioned; P4/S3
+            app: ephemeral X25519 dance + SETUP_REQUEST + pairing QR in
+            Settings (needs CONFIG_LV_USE_QRCODE for the QR itself).
+            QR/password is the out-of-channel bootstrap; the AES sync
+            key is derived on-device (HKDF over the X25519 shared
+            secret) and never transmitted.
+
+    config CLOCK_SETUP_WAIT_SECONDS
+        int "Seconds the app waits for a C61 SETUP_ANNOUNCE at boot"
+        range 3 120
+        default 10
+        help
+            Graceful degradation on builds with no engine (S3 tester):
+            after this many seconds without a SETUP_ANNOUNCE the setup
+            watcher logs and continues with the existing key source.
+
     menu "S3 LCD (MSP3520/ILI9488)"
         config CLOCK_S3_LCD_MOSI
             int "MOSI GPIO"

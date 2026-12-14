@@ -40,6 +40,7 @@ static const char *TAG = "gt911";
 
 static i2c_master_dev_handle_t s_dev;
 static i2c_master_bus_handle_t s_bus;   /* bus behind s_dev (re-probe) */
+static uint8_t s_addr;                  /* address s_dev is bound to */
 static bool s_ready;                 /* chip found + poll task running */
 static gt911_sample_t s_sample;      /* last mapped sample */
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -116,20 +117,61 @@ static esp_err_t gt911_write(uint16_t reg, uint8_t val)
 
 /* Mid-run recovery probe: both documented addresses, 0x5D then 0x14
  * (same order as init) — a probe transaction also nudges a wedged bus.
- * On a hit we keep the existing s_dev and the LVGL indev untouched:
- * if the chip is back on s_dev's address, polling simply recovers on
- * the next ticks; the streak reset just re-arms the hang detection. */
-static bool gt911_reprobe(void)
+ * Returns the address that answered (0 if none): the chip CAN come back
+ * on the OTHER address than the one s_dev is bound to, and the caller
+ * must then rebind the i2c device (see gt911_rebind) — otherwise polls
+ * keep hitting a dead address while the log claims recovery. */
+static uint8_t gt911_reprobe(void)
 {
     static const uint8_t addrs[2] = { GT911_I2C_ADDR_PRIMARY,
                                       GT911_I2C_ADDR_BACKUP };
     for (size_t i = 0; i < sizeof(addrs); i++) {
         if (i2c_master_probe(s_bus, addrs[i], 100) == ESP_OK) {
             ESP_LOGI(TAG, "GT911 answers a re-probe at 0x%02X", addrs[i]);
-            return true;
+            return addrs[i];
         }
     }
-    return false;
+    return 0;
+}
+
+/* Re-bind the polling device when the chip answers at an address other
+ * than s_dev's: remove the stale device and add a fresh one at the new
+ * address, reusing the exact i2c_device_config_t pattern from
+ * gt911_init (IDF 6.1.1 i2c_master.h:
+ *   esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t handle);
+ *   esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t bus_handle,
+ *       const i2c_device_config_t *dev_config,
+ *       i2c_master_dev_handle_t *ret_handle);
+ * where i2c_device_config_t carries dev_addr_length / device_address /
+ * scl_speed_hz). Only the poll task touches s_dev after init, so this
+ * is single-threaded; the LVGL indev reads s_sample, not s_dev. */
+static void gt911_rebind(uint8_t addr)
+{
+    /* s_dev can be NULL here: a previously failed add_device leaves
+     * s_dev NULL with a stale s_addr, and both the early-out and the
+     * rm_device below used to assume a live binding — wedging
+     * recovery until reboot. */
+    if (s_dev && addr == s_addr) {
+        return;   /* already bound where the chip answers */
+    }
+    uint8_t old = s_addr;
+    i2c_device_config_t dc = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = SENSOR_HAL_I2C_FREQ,   /* 100 kHz shared bus */
+    };
+    if (s_dev && i2c_master_bus_rm_device(s_dev) != ESP_OK) {
+        ESP_LOGE(TAG, "rm i2c device (0x%02X) failed", old);
+        return;   /* keep the old binding; next re-probe retries */
+    }
+    s_dev = NULL;
+    esp_err_t err = i2c_master_bus_add_device(s_bus, &dc, &s_dev);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "add i2c device at 0x%02X failed (0x%x)", addr, err);
+        return;   /* reads fail harmlessly; next re-probe retries */
+    }
+    s_addr = addr;
+    ESP_LOGI(TAG, "GT911 re-bound 0x%02X -> 0x%02X", old, addr);
 }
 
 /* ---------------- 20 Hz polling task ----------------------------------- */
@@ -170,8 +212,10 @@ static void gt911_poll_task(void *arg)
                 ESP_LOGE(TAG, "%d consecutive status-read errors — "
                          "re-probing 0x%02X/0x%02X", s_err_streak,
                          GT911_I2C_ADDR_PRIMARY, GT911_I2C_ADDR_BACKUP);
-                if (gt911_reprobe()) {
-                    s_err_streak = 0;   /* answered: poll recovers alone */
+                uint8_t hit = gt911_reprobe();
+                if (hit) {
+                    gt911_rebind(hit);   /* chip may answer at 0x14 */
+                    s_err_streak = 0;    /* answered: bound + recovering */
                 }
                 /* still silent: keep polling (cheap), re-log in 10 s */
             }
@@ -293,6 +337,7 @@ esp_err_t gt911_init(void *bus)
     esp_err_t err = i2c_master_bus_add_device(
         (i2c_master_bus_handle_t)bus, &dc, &s_dev);
     ESP_RETURN_ON_ERROR(err, TAG, "add i2c device");
+    s_addr = found;   /* remembered for mid-run rebind on addr change */
 
     /* Honest identity check: product id "911" / "9147" family. */
     uint8_t id[4] = { 0 };

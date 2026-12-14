@@ -1,12 +1,16 @@
 #pragma once
 /*
- * bus_proto.h — P4 <-> C61 UART RPC framing (protocol v5.1 §18.4).
+ * bus_proto.h — P4 <-> C61 UART RPC framing (protocol v5.2 §18.4).
  *
  * v5.1 change: bus_event_t gained a trailing `flags` byte — bit0
  * carries the alarm's require_exit so an engine-relayed RING can
  * escalate on the P4 (5-min re-rings until exit proof, §11). The byte
  * is appended, so an old 81-byte EVENT frame is still parseable
  * (flags reads 0).
+ *
+ * v5.2 change: the X25519 setup channel (bootstrap). Two new frames,
+ * BUS_T_SETUP_ANNOUNCE (engine->app) and BUS_T_SETUP_REQUEST
+ * (app->engine), see bus_setup_announce_t / bus_setup_request_t.
  *
  * "RPC: versioned framed messages over UART (>= 2 Mbaud; SDIO for
  *  headroom). Sketch: engine -> app : CONFIG_VER(ep), ROWS_BATCH
@@ -47,6 +51,7 @@ extern "C" {
 #define BUS_T_SAS_SHOW     0x08             // 6 ASCII digits + NUL
 #define BUS_T_HEARTBEAT    0x09             // u8 engine state flags: bit0 provisioned,
                                              // bit1 radios_suspended (body len 1)
+#define BUS_T_SETUP_ANNOUNCE 0x0A           // bus_setup_announce_t (v5.2, engine unpaired)
 /* app -> engine */
 #define BUS_T_ROWS_ACK     0x81             // u32 max_id_stable
 #define BUS_T_TELEMETRY    0x82             // bus_telemetry_t
@@ -54,6 +59,62 @@ extern "C" {
 #define BUS_T_OTA_BEGIN    0x84             // u32 total_len, u8 slot
 #define BUS_T_OTA_COMMIT   0x85             // empty
 #define BUS_T_SAS_CONFIRM  0x86             // u8 ok
+#define BUS_T_SETUP_REQUEST 0x87            // bus_setup_request_t (v5.2)
+
+/* --- X25519 setup channel (protocol v5.2 bootstrap) ---------------------
+ *
+ * User plan: "QR code generated on the esp32 c61, sent to p4 and
+ * displayed. AES key generated on esp32 c61, saved to nvs, NO
+ * encryption." The QR itself carries plaintext (out-of-channel
+ * artifact for the phone); the AES key never crosses the wire — BOTH
+ * sides derive it locally:
+ *
+ *   shared = X25519(local_priv, remote_pub)
+ *            (PSA ECDH, PSA_ECC_FAMILY_MONTGOMERY @255 bits = X25519;
+ *             native mbedTLS, no custom math)
+ *   K_hmac = HKDF-SHA256(ikm=shared, salt=n1||n2, info="clock-v5/setup/hmac")
+ *   K_aes  = HKDF-SHA256(ikm=shared, salt=n1||n2, info="clock-v5/setup/aes")
+ *            -> AES1 (C61 WS/row channel key, stored in NVS)
+ *   K_auth = HKDF-SHA256(ikm=shared, salt=n1||n2, info="clock-v5/setup/auth")
+ *            -> AUTH_CLOCK bearer
+ *
+ * Flow: while unprovisioned the C61 broadcasts SETUP_ANNOUNCE (its
+ * static X25519 pub + a per-session nonce + the human password that
+ * rides along because the QR is generated on the C61 and rendered on
+ * the P4). The P4 answers SETUP_REQUEST with a fresh EPHEMERAL X25519
+ * pub + its own nonce2 + HMAC-SHA256(K_hmac, n1||n2) — key
+ * confirmation that both sides derived the same shared secret. The C61
+ * verifies (wrong MAC => silently DROPPED, never acknowledged) and
+ * installs K_aes/K_auth in NVS; the P4 discards its copies (§18.2: P4
+ * holds no keys). Pairing success reaches the P4 via HEARTBEAT bit0.
+ *
+ * Security properties (user): the Worker only ever sees ciphertext; a
+ * row/WS frame sealed under a different key fails its GCM tag and is
+ * dropped without acknowledgement; replays are harmless — the
+ * announce nonce is fixed per pairing session and the derived keys are
+ * bound to both nonces, so a bit-identical replayed SETUP_REQUEST
+ * re-installs the very same key, and a stale one fails the MAC.
+ */
+
+typedef struct __attribute__((packed)) {
+    uint8_t pub[32];    /* C61 static X25519 public key (Montgomery
+                         * u-coordinate, little-endian, 32B) */
+    uint8_t nonce[16];  /* n1: C61 nonce, fixed for the pairing session */
+    char    pass[33];   /* human password base32(20B rand), NUL-padded —
+                         * rides on the announce (QR payload material) */
+} bus_setup_announce_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t pub[32];    /* P4 ephemeral X25519 public key */
+    uint8_t nonce[16];  /* n2: P4 nonce, fresh per request */
+    uint8_t hmac[32];   /* HMAC-SHA256(K_hmac, n1||n2) key confirmation */
+} bus_setup_request_t;
+
+/* QR payload format (P4-renders, phone-scans, out-of-channel, NOT
+ * encrypted):  "shclock1|" <32-char base32 password> "|" <64-char hex
+ * pub>  = 106 bytes. Phone-side meaning: sign on with the QR (or the
+ * typed password) to pair + instantly sync. */
+#define BUS_SETUP_QR_PREFIX "shclock1"
 
 typedef struct __attribute__((packed)) {
     uint32_t epoch_s;     // unix seconds (NMEA-set)

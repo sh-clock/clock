@@ -616,3 +616,71 @@ PUSHES; RECOVER VIA WORKLOG + RECLONE.
   (drive/mtd mapping for the esp32s3 machine image needs the proper
   flash args) — DEFERRED to next session, not silently dropped.
 - glTF host e2e (renderer vs python reference): PASS (matches exactly).
+
+## Session 9 (2026-12-14) — X25519 setup channel audited + hardened, all green
+
+Sandbox: home wiped (toolchain + QEMU + component cache), project dir
+kept; untracked-but-essential main/include/setup_channel.h survived.
+An earlier in-turn session had implemented the X25519 setup channel
+(v5.2, 447 LOC) but died before verification. CI verified GREEN via
+API (572d5a7/5f10f74/270bd9d all success — "actions failing" stale).
+
+THE UNCOMMITTED WORK (now verified): protocol v5.2 X25519 bootstrap —
+SETUP_ANNOUNCE (engine, unpaired: static X25519 pub + n1 + base32
+password) / SETUP_REQUEST (app, ephemeral X25519 + n2 + HMAC key
+confirmation); K_aes/K_auth = HKDF-SHA256(X25519 shared, n1||n2)
+native PSA (mbedTLS 4.1.1, zero custom math); keys derived on-device,
+never transmitted; wrong-MAC requests dropped unacknowledged; QR =
+"shclock1|<pass32>|<pub64hex>" (106 B); P4/S3 tester degrades
+gracefully (no announce -> log + existing key source); HEARTBEAT bit0
+re-arms pairing. Plus: app_main display_lock wrap for face init,
+gt911 re-probe/rebind, ld6003 S3 UART fix (stubs — UART1 conflict),
+gltf near-plane Sutherland-Hodgman clip + GLB bounds check, settings
+pairing panel + QR (LV_USE_QRCODE on all app configs).
+
+3 PARALLEL AUDIT AGENTS (harsh, evidence-based) + my own verification
+of the crypto core found 10 real defects, ALL FIXED + rebuilt:
+1. CRITICAL display.c: shared s_port_lock_held flag — one task's
+   1000 ms timeout cleared another's held state -> unlock skipped ->
+   recursive port mutex stranded -> esp_lvgl_port pump froze FOREVER.
+   Fix: lvgl_port_lock(0) unbounded + always-unlock (per-caller
+   balanced give; flag deleted).
+2. HIGH app_main: ui_settings_init/ui_calendar_init built LVGL
+   screens unlocked while pump live — now under display_lock too.
+3. MEDIUM gt911_rebind assumed s_dev != NULL (failed add_device ->
+   recovery wedged till reboot). Guarded.
+4. s3hw: setup watcher ran after the no-bus early return (panel
+   silent forever). Moved to top of bus_client_start.
+5. bus_client lazy s_tx_lock race (two first-TX tasks -> two mutexes
+   -> interleaved static encode buffer). Created in bus_client_start.
+6. S3 GPIO10 collision: WS2812 DIN vs ILI9488 CS. WS2812 -> GPIO 48
+   on S3 (provisional tester wiring).
+7. setup_channel: malformed short-pass announce guard + explicit
+   s_qr NUL + ui_settings.h include (was local extern).
+8. net_client: stale SoftAP comment + nvs_close on unopened handle
+   (pre-existing) + idempotency guards net/ws start (hardening).
+9. ui_settings: QR hidden on paired state.
+10. bus_client.h used bus_setup_request_t without including
+    bus_proto.h — broke app_main/alarm_engine on p4/s3/s3hw (c61
+    passed by include-order luck). Fixed.
+
+BUILDS: p4/c61/s3/s3hw ALL rc=0 (sdkconfig.sim layers for the first
+three). Host UI harness rebuilt fresh (LVGL component re-fetched) —
+all 6 screenshots regenerated + non-blank verified (PIL).
+AUDIT EVIDENCE: psa_key_algorithm_permits raw-key-agreement rule
+quoted from local mbedTLS 4.1.1 source (PSA_ALG_ECDH policy DOES
+permit KEY_AGREEMENT(ECDH,HKDF)) — no code change needed.
+
+OPEN (top of queue): (1) WiFi credentials have no provisioning
+transport — pairing delivers sync keys but NOT wifi_ssid/pass; the
+replaced SoftAP stage must be re-designed (§10 payload growth or a
+BLE/SoftAP path) — fresh engine pairs but stays offline (honest log).
+(2) QEMU S3 full-system boot still needs the proper flash args
+(esp32s3 if=mtd mapping) — deferred, not dropped. (3) glTF renderer
+rejects non-indexed primitives (our asset is indexed; documented).
+(4) relayed events date/occ empty (§10 payload revisit).
+(5) OTA Ed25519 still deferred.
+
+Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS +
+PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA
+WORKLOG + RECLONE.

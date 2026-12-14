@@ -1,4 +1,6 @@
 #pragma once
+
+#include "bus_proto.h"   /* bus_setup_request_t (v5.2 setup channel) */
 /*
  * bus_client.h — P4-side bus endpoint: talks to the C61 engine over
  * UART (or the sim loopback when the engine is simulated).
@@ -24,6 +26,9 @@ void bus_client_suspend_engine(bool suspend);
 /* UI: relay exit proof (user dismissed a require_exit alarm by leaving
  * the room: LD2450 exit detection -> EXIT_PROOF to the engine). */
 void bus_client_send_exit_proof(const char *alm, const char *date);
+
+/* v5.2 setup channel: X25519/HKDF/HMAC pairing request to the C61. */
+void bus_client_send_setup_request(const bus_setup_request_t *r);
 
 #ifdef __cplusplus
 }

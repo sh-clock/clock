@@ -1,6 +1,8 @@
 /*
- * ld6003.c — LD6003 mmWave radar on UART3 (P4)/UART1 (S3 hw, see the
- * per-target mapping below) @115200 (IO18/19). Streams
+ * ld6003.c — LD6003 mmWave radar on UART3 (P4) @115200 (IO18/19). On
+ * the S3 real-hw tester it is NOT WIRED (no free UART — see the
+ * per-target note below); the driver compiles to honest
+ * not-connected stubs there. Streams
  * presence/heart-rate frames; we extract presence + BPM with a strict
  * key:value scanner (find the key token, then the ':' after it, then
  * the integer after the ':' — the old "atoi(p+8)" style skipped the
@@ -27,19 +29,28 @@ static const char *TAG = "ld6003";
 
 /* UART controller is per-target (bus_client.c §18.4 pattern): the P4
  * pin map gives the LD6003 its own UART3 (IO18/19). The S3 only has
- * UART0..2 and UART2 is taken (GPS NMEA on IO45/46 per sensor_hal.h;
- * the sim engine loopback also uses UART2), so the S3 hw tester runs
- * the LD6003 on UART1 — the GPIO matrix routes IO19/18 to any
- * controller, so the pins stay put. S3 hw UART allocation is
- * PROVISIONAL (LD6003=UART1, GPS stays UART2, bus stays on its own
- * pins): the tester wiring is not final, retune here once it is. */
-#if CONFIG_IDF_TARGET_ESP32P4
+ * UART0..2 and on the real-hw tester all three are spoken for (UART0 =
+ * console, UART1 = LD2450 radar, UART2 = GPS NMEA per sensor_hal.h),
+ * so the LD6003 is NOT WIRED on that profile: no UART is installed
+ * and init/poll compile to honest not-connected stubs. */
+#if CONFIG_IDF_TARGET_ESP32S3 && !CONFIG_CLOCK_SENSOR_SIM
+
+void ld6003_init(void)
+{
+    ESP_LOGI(TAG, "LD6003 not wired on this profile (no free UART)");
+}
+
+void ld6003_poll(clock_sensors_t *sn)
+{
+    /* not wired: report disconnected, never a fake presence/HR */
+    sn->ld6003_connected = false;
+    sn->presence = false;
+    sn->hr_valid = false;
+}
+
+#else /* P4: real driver on UART3 */
+
 #define LD6003_UART UART_NUM_3
-#elif CONFIG_IDF_TARGET_ESP32S3
-#define LD6003_UART UART_NUM_1
-#else
-#define LD6003_UART UART_NUM_3
-#endif
 
 /* Silent-gap timeout: if no line completed for 3 s, the radar is
  * considered disconnected (honest disconnected reporting). */
@@ -132,3 +143,5 @@ void ld6003_poll(clock_sensors_t *sn)
         sn->hr_valid = false;
     }
 }
+
+#endif /* P4: real LD6003 driver */

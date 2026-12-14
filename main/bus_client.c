@@ -3,10 +3,12 @@
  * 2 Mbaud.
  *
  * Hardware note: the user pin map assigns UART1 (IO32/33) to the
- * LD2450 radar, so the bus cannot use UART1. The P4 has UART0..UART5
- * (P4) — the bus uses UART4 on dedicated pins (IO34/35, board routing
- * to the C61's own UART). In CONFIG_CLOCK_SENSOR_SIM builds (S3
- * tester) the engine is emulated by a loopback task on the same UART.
+ * LD2450 radar, so the bus cannot use UART1. The P4 runs the bus on
+ * UART4 on dedicated pins (IO14/15, board routing to the C61's own
+ * UART). In CONFIG_CLOCK_SENSOR_SIM builds (S3 SIM tester) the engine
+ * is emulated by a loopback task on UART2 (sim-only pins 21/20). The
+ * S3 real-hw tester (CONFIG_CLOCK_SENSOR_SIM=n) has NO C61 attached:
+ * no bus UART is installed at all and c61_up honestly stays false.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -26,6 +28,7 @@
 #include "pps_time.h"
 #include "alarm_engine.h"
 #include "row_json.h"
+#include "setup_channel.h"
 
 static const char *TAG = "bus";
 
@@ -34,8 +37,10 @@ static const char *TAG = "bus";
 #define BUS_TX_PIN     14   /* P4 IO14 -> C61 RX (free on user pin map) */
 #define BUS_RX_PIN     15   /* P4 IO15 <- C61 TX (free on user pin map) */
 #elif CONFIG_IDF_TARGET_ESP32S3
+/* S3 SIM tester only — the real-hw S3 tester installs no bus UART at
+ * all (see bus_client_start): sim loopback on UART2, sim-only pins. */
 #define BUS_UART_NUM   UART_NUM_2
-#define BUS_TX_PIN     21   /* S3 tester: any free pin; sim feeds direct */
+#define BUS_TX_PIN     21   /* sim-only: no real peripheral on S3 hw */
 #define BUS_RX_PIN     20
 #else
 #define BUS_UART_NUM   UART_NUM_1
@@ -156,10 +161,26 @@ static void handle_frame(const bus_frame_t *f)
         ESP_LOGI(TAG, "SAS digits: %.6s", (const char *)f->body);
         break;
     }
+    case BUS_T_SETUP_ANNOUNCE:
+        /* v5.2 setup channel: C61 X25519 pub + nonce + password — run
+         * the ephemeral dance and refresh the pairing QR. */
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+        if (f->len >= sizeof(bus_setup_announce_t)) {
+            bus_setup_announce_t a;
+            memcpy(&a, f->body, sizeof(a));
+            setup_channel_on_announce(&a);
+        }
+#endif
+        break;
     case BUS_T_HEARTBEAT:
         /* RX activity alone marks the engine alive — s_last_engine_rx_us
          * is stamped at the top of handle_frame for every frame. bit0
-         * (provisioned) is not displayed yet; reserved for the statusbar. */
+         * (provisioned) is the v5.2 pairing-complete signal. */
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+        if (f->len >= 1) {
+            setup_channel_on_heartbeat(!!(f->body[0] & 1));
+        }
+#endif
         break;
     default:
         break;
@@ -252,8 +273,15 @@ static void bus_rx_task(void *arg)
 static SemaphoreHandle_t s_tx_lock;   /* alarm/sensor/audio callers */
 static void send_frame(uint8_t type, const void *body, uint16_t len)
 {
-    if (!s_tx_lock) { s_tx_lock = xSemaphoreCreateMutex(); }
-    if (s_tx_lock) { xSemaphoreTake(s_tx_lock, portMAX_DELAY); }
+#if CONFIG_IDF_TARGET_ESP32S3 && !CONFIG_CLOCK_SENSOR_SIM
+    /* S3 hw tester: no C61 attached — nothing listens on any wire. */
+    (void)type; (void)body; (void)len;
+    return;
+#endif
+    if (!s_tx_lock) {
+        return;   /* bus not started: no listener on any wire */
+    }
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
     /* One static encode buffer, many callers (alarm/sensor/audio/night
      * suspend): the lock must actually be RELEASED or the second TX from
      * any task (including this one, non-recursive mutex) deadlocks. */
@@ -289,10 +317,30 @@ void bus_client_send_exit_proof(const char *alm, const char *date)
     send_frame(BUS_T_EXIT_PROOF, &p, sizeof(p));
 }
 
+void bus_client_send_setup_request(const bus_setup_request_t *r)
+{
+    send_frame(BUS_T_SETUP_REQUEST, (const uint8_t *)r, sizeof(*r));
+}
+
 /* ---- init -------------------------------------------------------------- */
 
 esp_err_t bus_client_start(void)
 {
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+    /* v5.2 setup watcher runs FIRST so it also fires on the S3 hw
+     * tester (which has no bus and returns right below): the panel
+     * degrades with a log instead of waiting silently. The announce
+     * handler itself is armed by the bus rx task on builds with one. */
+    ESP_RETURN_ON_ERROR(setup_channel_p4_start(), TAG, "setup watcher");
+#endif
+#if CONFIG_IDF_TARGET_ESP32S3 && !CONFIG_CLOCK_SENSOR_SIM
+    /* S3 hw tester: standalone screen tester, NO C61 attached — do NOT
+     * install any bus UART (GPS owns UART2, LD2450 owns UART1).
+     * bus_client_engine_alive() then honestly reports the coprocessor
+     * down: c61_up stays false. */
+    ESP_LOGI(TAG, "S3 hw tester: no C61 bus, c61_up stays false");
+    return ESP_OK;
+#endif
     const uart_config_t cfg = {
         .baud_rate = BUS_UART_BAUD,
         .data_bits = UART_DATA_8_BITS,
@@ -303,6 +351,13 @@ esp_err_t bus_client_start(void)
     };
     ESP_RETURN_ON_ERROR(uart_driver_install(BUS_UART_NUM, BUS_BUF, 0, 0, NULL, 0),
                         TAG, "install");
+    /* TX mutex created before ANY TX-capable task exists — the old lazy
+     * init in send_frame let two first-TX tasks race into two separate
+     * mutexes and interleave the shared static encode buffer. */
+    s_tx_lock = xSemaphoreCreateMutex();
+    if (!s_tx_lock) {
+        return ESP_ERR_NO_MEM;
+    }
     ESP_RETURN_ON_ERROR(uart_param_config(BUS_UART_NUM, &cfg), TAG, "param");
     ESP_RETURN_ON_ERROR(uart_set_pin(BUS_UART_NUM, BUS_TX_PIN, BUS_RX_PIN,
                                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE),
@@ -312,6 +367,7 @@ esp_err_t bus_client_start(void)
     if (xTaskCreate(bus_rx_task, "busrx", 4096, NULL, 8, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
+
 
 #if defined(CONFIG_CLOCK_SENSOR_SIM) && CONFIG_CLOCK_SENSOR_SIM
     /* Engine simulation: a local task that emits heartbeats so the
@@ -336,6 +392,25 @@ void bus_engine_sim_task(void *arg)
     static uint8_t out[64];
     time_t base = 1796976000;   // 2026-12-11 00:00:00 UTC
     int64_t t0 = esp_timer_get_time() / 1000000;
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+    /* One fabricated SETUP_ANNOUNCE so the v5.2 pairing path (QR +
+     * ephemeral X25519 + HMAC) is exercised on the tester/QEMU — there
+     * is no real C61 to answer, so the request goes nowhere and the
+     * P4 degrades gracefully. Any 32 bytes are a valid Montgomery pub. */
+    {
+        static bus_setup_announce_t a;
+        uint8_t sbuf[BUS_FRAME_OVERHEAD + sizeof(bus_setup_announce_t)];
+        memset(&a, 0, sizeof(a));
+        memset(a.pub, 0xA5, sizeof(a.pub));
+        memset(a.nonce, 0x5A, sizeof(a.nonce));
+        memcpy(a.pass, "S3SIMTESTPAIRINGPASSWORDXXXXXXXX", 32);
+        a.pass[32] = 0;
+        size_t n = bus_frame_encode(BUS_T_SETUP_ANNOUNCE,
+                                    (const uint8_t *)&a, sizeof(a), sbuf);
+        uart_write_bytes(BUS_UART_NUM, sbuf, n);
+        ESP_LOGI(TAG, "sim: SETUP_ANNOUNCE sent (no real C61)");
+    }
+#endif
     while (1) {
         bus_time_t tm = {
             .epoch_s = (uint32_t)(base + t0 + esp_timer_get_time() / 1000000 - t0),
