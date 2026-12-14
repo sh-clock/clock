@@ -230,6 +230,12 @@ void bus_server_event(uint8_t kind, const char *alm, const char *date,
     memset(&e, 0, sizeof(e));
     e.kind = kind;
     e.ts = ts;
+    /* flags.require_exit is NOT set here: the §10 WS event payload
+     * relays only the alarm id, and the C61 keeps no parsed alarm rows
+     * (rows are forwarded to the P4 as opaque plaintext, §18.3). The
+     * P4 back-fills require_exit for escalation from its own row
+     * cache (bus_client.c BUS_T_EVENT). */
+    e.flags = 0;
     size_t al = strlen(alm);
     if (al >= sizeof(e.alm)) al = sizeof(e.alm) - 1;
     memcpy(e.alm, alm, al);

@@ -528,3 +528,76 @@ only — alarm mode always wins while ringing); engine-echo RING
 require_exit flag over the bus; MSP3520/ILI9488 SPI @40 MHz S3 display
 path + glTF wallpaper renderer (agents being dispatched now); QEMU
 re-run + screenshots for this batch.
+
+## Session 8 (2026-12-14) — S3 SPI display + glTF wallpaper + last open defects
+
+Sandbox wiped again overnight (expected): repos re-cloned at 270bd9d, CI
+verified GREEN via API (270bd9d/895ecf9/2ac04e8 all success — the "all
+actions failing" note was stale). IDF v6.1.1 + toolchains + QEMU
+(esp-develop-9.2.2) re-installed. The uncommitted session-7-end work
+(S3 display + glTF) was lost with the wipe and was REDONE by a fresh
+4-agent wave, plus the remaining tracked defects. All findings verified
+against source first; agent host-harness A/B where applicable.
+
+1. S3 MSP3520/ILI9488 SPI @40 MHz (main/private/display_s3.inc, new):
+   generic esp_lcd_panel_io command API (espressif/esp_lcd_ili9488 does
+   NOT exist — registry 404, verified); SPI2_HOST, 40 MHz from Kconfig
+   CLOCK_S3_LCD_SPI_HZ (user-pinned); SLPOUT/COLMOD 0x55 RGB565/MADCTL
+   0x48/INVON/DISPON + CASET/RASET/RAMWR windowing; native 320x480
+   panel + LVGL ROTATION_90 (480x320 logical landscape, matches P4
+   decision); manual pump (NOT esp_lvgl_port) with software rotate in
+   flush (LVGL partial mode does not rotate buffers — verified against
+   LVGL 9.2 source); on_color_trans_done -> flush_ready; LEDC
+   backlight. display.c gating: P4&&!SIM -> p4.inc; S3&&!SIM -> s3.inc;
+   else sim. Pins Kconfig: MOSI 11/SCLK 12/CS 10/DC 13/RST 14/BL 15.
+   sdkconfig.s3hw = sdkconfig.s3 with SENSOR_SIM=n, SCREEN_SMALL=n.
+   CI matrix gained cfg s3hw (esp32s3, defaults sdkconfig.s3hw only).
+   ld6003.c UART_NUM_3 target-gated (S3 has no UART3; S3 hw UART
+   allocation provisional: LD6003=UART1, GPS=UART2, bus unchanged).
+2. glTF wallpaper renderer (STARTED per user):
+   main/third_party/cgltf/cgltf.h v1.15 (MIT, verbatim) +
+   scripts/make_room_gltf.py (pure-python GLB 2.0 generator,
+   228/228 self-checks) -> main/assets/room.glb (8.3 KB: floor, 2
+   walls, rug, table, chair, lamp + emissive shade; 72 v / 108 tri).
+   main/gltf_wallpaper.c: cgltf parse -> PSRAM arrays, per-face
+   normals + flat lambert resolved at parse time, integer fixed-point
+   rasterizer (edge stepping; painter's sort; backface cull; 512-tri
+   cap), 200x120 RGB565 lv_image scaled to fill (scale_x/y from
+   display res), 2 fps task, renders ONLY in ACTIVE
+   (gltf_wallpaper_attach(NULL) otherwise — pure black per spec).
+   Host-compiled + RUN: frame output matches an independent python
+   port of the same math exactly (0/180 deg, 64.9% coverage, 157
+   emissive pixels). One real bug found+fixed on host: edge-step
+   delta was not <<16 (frame all black).
+3. GPS + GT911 connected-timeouts (LD2450 done in session 7):
+   gps_nmea.c 60 s no-NMEA watchdog -> gps_connected=false (sats/unc
+   pass through stale; epoch untouched — PPS still valid); gt911 10
+   consecutive i2c errors -> release sample (LVGL sees RELEASED);
+   >=200 errors -> rate-limited re-probe 0x5D/0x14 every 10 s (never
+   re-creates indev). Also fixed dead-code branch: failed reads used
+   to release the sample every tick (the "keep last state" debounce
+   never existed). P4 build verified rc=0 by the agent.
+4. alarm_override_schedule LIVE + require_exit over the bus:
+   audio_alarm RING enters ALARM mode only if settings.alarm_override
+   || !in_night_window (new public power_modes_in_night_window(),
+   ONE definition); night ring without override still rings
+   (audio/LED/banner are not power-gated) but the automaton keeps its
+   NIGHT state; release helper only releases if we set it AND mode
+   is still ALARM. bus_proto v5.1: bus_event_t.flags bit0
+   BUS_EVENT_F_REQUIRE_EXIT (trailing field = old frames still
+   parse); WS payload carries only alm id so the P4 falls back to its
+   row-cache lookup by id (same authority the engine uses for
+   escalation); v5.1 flag takes precedence when the server grows it.
+   Known wart (deferred): relayed events have empty date/occ
+   (escalation dedup keys on it) — §10 payload revisit.
+
+Builds: p4/c61/s3 (sim) rc=0 on the full tree. s3hw: cmake generate
+error in the bootloader subbuild (Labels.txt) — root-causing now; the
+display code itself compiled in the s3hw pass until that point (will
+confirm; if it is an sdkconfig-defaults artifact the fix is one line).
+QEMU re-run + screenshots pending; will attach before push if budget
+allows — otherwise next session.
+
+Commandments reminder (user standing orders): ACCURACY ABOVE ALL;
+TEST ALL WORK; FULL AUDITS + PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT
+PUSHES; RECOVER VIA WORKLOG + RECLONE.

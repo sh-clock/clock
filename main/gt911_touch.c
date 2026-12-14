@@ -23,6 +23,7 @@
 #include <string.h>
 #include <esp_log.h>
 #include <esp_check.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <driver/i2c_master.h>
@@ -38,9 +39,15 @@ static const char *TAG = "gt911";
 /* ---------------- state ------------------------------------------------ */
 
 static i2c_master_dev_handle_t s_dev;
+static i2c_master_bus_handle_t s_bus;   /* bus behind s_dev (re-probe) */
 static bool s_ready;                 /* chip found + poll task running */
 static gt911_sample_t s_sample;      /* last mapped sample */
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* Hang detection (gt911_poll_task): consecutive failed status reads
+ * and the stamp of the last error log (rate limit for re-logs). */
+static int s_err_streak;
+static int64_t s_err_log_us;
 
 /* ---------------- raw <-> logical transform --------------------------- */
 
@@ -107,7 +114,32 @@ static esp_err_t gt911_write(uint16_t reg, uint8_t val)
     return i2c_master_transmit(s_dev, buf, 3, 100);
 }
 
+/* Mid-run recovery probe: both documented addresses, 0x5D then 0x14
+ * (same order as init) — a probe transaction also nudges a wedged bus.
+ * On a hit we keep the existing s_dev and the LVGL indev untouched:
+ * if the chip is back on s_dev's address, polling simply recovers on
+ * the next ticks; the streak reset just re-arms the hang detection. */
+static bool gt911_reprobe(void)
+{
+    static const uint8_t addrs[2] = { GT911_I2C_ADDR_PRIMARY,
+                                      GT911_I2C_ADDR_BACKUP };
+    for (size_t i = 0; i < sizeof(addrs); i++) {
+        if (i2c_master_probe(s_bus, addrs[i], 100) == ESP_OK) {
+            ESP_LOGI(TAG, "GT911 answers a re-probe at 0x%02X", addrs[i]);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* ---------------- 20 Hz polling task ----------------------------------- */
+
+/* Hang/disconnect thresholds (honest reporting): 10 consecutive failed
+ * status reads (~0.5 s at 20 Hz) release the sample; 200 (~10 s) log
+ * an error and re-probe both addresses, re-logging at most every 10 s. */
+#define GT911_ERR_RELEASE  10
+#define GT911_ERR_REPROBE  200
+#define GT911_RELOG_US     (10LL * 1000000LL)
 
 static void gt911_poll_task(void *arg)
 {
@@ -116,8 +148,35 @@ static void gt911_poll_task(void *arg)
     TickType_t wake = xTaskGetTickCount();
     while (1) {
         uint8_t status = 0;
-        if (gt911_read(GT911_REG_STATUS, &status, 1) == ESP_OK &&
-            (status & 0x80)) {
+        esp_err_t err = gt911_read(GT911_REG_STATUS, &status, 1);
+        if (err != ESP_OK) {
+            /* Chip not answering. Keep the last sample for the first
+             * blips (transient contention on the shared I2C0 bus);
+             * after 10 consecutive errors release it — LVGL must
+             * never see a stuck press — and after 200 (~10 s) log +
+             * re-probe, re-logging at most every 10 s. */
+            if (s_err_streak < 100000) {   /* saturate: only 10/200 matter */
+                s_err_streak++;
+            }
+            if (s_err_streak == GT911_ERR_RELEASE) {
+                portENTER_CRITICAL(&s_lock);
+                s_sample.pressed = false;
+                s_sample.points = 0;
+                portEXIT_CRITICAL(&s_lock);
+            }
+            if (s_err_streak >= GT911_ERR_REPROBE &&
+                esp_timer_get_time() - s_err_log_us >= GT911_RELOG_US) {
+                s_err_log_us = esp_timer_get_time();
+                ESP_LOGE(TAG, "%d consecutive status-read errors — "
+                         "re-probing 0x%02X/0x%02X", s_err_streak,
+                         GT911_I2C_ADDR_PRIMARY, GT911_I2C_ADDR_BACKUP);
+                if (gt911_reprobe()) {
+                    s_err_streak = 0;   /* answered: poll recovers alone */
+                }
+                /* still silent: keep polling (cheap), re-log in 10 s */
+            }
+        } else if (status & 0x80) {
+            s_err_streak = 0;
             uint8_t n = status & 0x07;   /* bit3 is key-event, not points */
             if (n > GT911_MAX_POINTS) {
                 n = GT911_MAX_POINTS;    /* clamp garbage counts */
@@ -146,9 +205,9 @@ static void gt911_poll_task(void *arg)
             }
             /* Ack the frame: clear the status register (datasheet). */
             gt911_write(GT911_REG_STATUS, 0);
-        } else if (status & 0x80) {
-            /* read error path: keep last state, retry next tick */
         } else {
+            /* chip answered, no touch pending: plain release */
+            s_err_streak = 0;
             portENTER_CRITICAL(&s_lock);
             s_sample.pressed = false;
             s_sample.points = 0;
@@ -205,6 +264,7 @@ esp_err_t gt911_init(void *bus)
     if (!bus) {
         return ESP_ERR_INVALID_ARG;
     }
+    s_bus = (i2c_master_bus_handle_t)bus;   /* for mid-run re-probe */
     if (!gt911_self_check()) {
         return ESP_FAIL;
     }

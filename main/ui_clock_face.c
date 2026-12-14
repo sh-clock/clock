@@ -22,6 +22,9 @@
 #include "ui_theme.h"
 #include "pps_time.h"
 #include "display.h"
+#if CONFIG_CLOCK_GLT_WALLPAPER
+#include "gltf_wallpaper.h"
+#endif
 
 static lv_obj_t *scr;
 static lv_obj_t *time_label;
@@ -181,6 +184,13 @@ void ui_view_attach_gesture(lv_obj_t *screen)
 
 static void build_face(void)
 {
+#if CONFIG_CLOCK_GLT_WALLPAPER
+    /* Detach the renderer BEFORE lv_obj_del() frees the screen its
+     * lv_image lives in — build_face runs under display_lock() (UI tick
+     * task / pump), and the render task re-reads the target under the
+     * same lock, so this closes the dangling-pointer window. */
+    gltf_wallpaper_attach(NULL);
+#endif
     if (scr) {
         lv_obj_del(scr);
     }
@@ -194,6 +204,31 @@ static void build_face(void)
     lv_obj_set_style_bg_color(wallpaper, lv_color_hex(0x000000), 0);
     lv_obj_set_style_border_width(wallpaper, 0, 0);
     lv_obj_center(wallpaper);
+
+#if CONFIG_CLOCK_GLT_WALLPAPER
+    /* glTF wallpaper: parse the embedded room.glb once (idempotent) and
+     * spawn the 2 fps render task. In ACTIVE a 200x120 lv_image child is
+     * scaled to exactly fill the wallpaper obj — the scale is derived
+     * from the actual display resolution, so it fills the 800x480 panel
+     * as well as any smaller sim canvas (240x160 small-screen sim). */
+    gltf_wallpaper_init();
+    if (power_modes_get() == CLOCK_MODE_ACTIVE) {
+        lv_obj_t *wp = lv_image_create(wallpaper);
+        lv_image_set_src(wp, &gltf_wallpaper_image_dsc);
+        lv_image_set_antialias(wp, false);
+        lv_obj_center(wp);
+        lv_display_t *disp = lv_display_get_default();
+        int32_t dw = lv_display_get_horizontal_resolution(disp);
+        int32_t dh = lv_display_get_vertical_resolution(disp);
+        /* 256 = LV_ZOOM_IMAGE_NONE: scale up 200->disp_w / 120->disp_h
+         * around the image center pivot (lv_image default). */
+        lv_image_set_scale_x(wp, (uint32_t)dw * 256u / 200u);
+        lv_image_set_scale_y(wp, (uint32_t)dh * 256u / 120u);
+        gltf_wallpaper_attach(wp);
+    } else {
+        gltf_wallpaper_attach(NULL);
+    }
+#endif
 
     /* Time: HH:MM:SS, display-large. */
     time_label = lv_label_create(scr);

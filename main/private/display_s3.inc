@@ -1,0 +1,355 @@
+/*
+ * display_s3.inc — MSP3520 3.5" SPI TFT bring-up (ILI9488, 320x480
+ * portrait-native scan, RGB565) for the ESP32-S3 tester. Included from
+ * display.c only on the S3 real-hw build (S3 + !CONFIG_CLOCK_SENSOR_SIM).
+ *
+ * There is NO managed ILI9488 component in the ESP registry (404), so
+ * the panel is driven directly through the generic esp_lcd panel-io
+ * SPI command API. The ILI9488 is a plain command-oriented controller
+ * and maps 1:1 onto esp_lcd_panel_io_tx_param / tx_color.
+ *
+ * D/C polarity: IDF v6.1.1 esp_lcd_panel_io_spi_config_t has NO
+ * dc_as_data_phase field; with all flags clear the panel-io drives
+ * D/C LOW during the command phase and HIGH during the data phase —
+ * exactly the ILI9488 convention (command byte first, then params).
+ *
+ * LVGL runs on the repo's manual pump (same architecture as the sim
+ * path in display.c; NOT esp_lvgl_port). The panel is created at its
+ * native 320x480 resolution and rotated with LV_DISPLAY_ROTATION_90,
+ * giving a 480x320 logical landscape canvas — mirroring the P4
+ * landscape decision in display_p4.inc. LVGL's partial-mode renderer
+ * does NOT rotate buffers itself (verified against LVGL 9.2/9.3
+ * lv_refr.c: flush_cb is handed the logical strip and the unrotated
+ * buffer), so this driver software-rotates each strip into a native
+ * staging buffer — the same thing esp_lvgl_port's SPI flush does.
+ *
+ * On-hw calibration knobs: MADCTL (0x48), INVON (0x21) and the LVGL
+ * rotation direction (90 vs 270) define the final orientation — see
+ * the init sequence below. The 40 MHz SPI clock is user-pinned
+ * (CLOCK_S3_LCD_SPI_HZ).
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include <driver/spi_master.h>   /* pulls in driver/spi_common.h: spi_bus_initialize + spi_bus_config_t */
+#include <esp_lcd_panel_io.h>   /* tx_param/tx_color + all esp_lcd_io_*.h (incl. SPI io config) */
+#include <esp_lcd_types.h>
+#include <driver/ledc.h>
+#include <driver/gpio.h>
+
+#define S3_LCD_NATIVE_W   320   /* MSP3520 native portrait scan width */
+#define S3_LCD_NATIVE_H   480   /* native portrait scan height */
+#define S3_LCD_STRIP_H    20    /* LVGL draw-buffer strip height (native px) */
+#define S3_LCD_STRIP_PX   (S3_LCD_NATIVE_W * S3_LCD_STRIP_H)
+#define S3_LCD_SPI_HOST   SPI2_HOST  /* SPI0/1 are the flash ports; only free host */
+
+/* ILI9488 commands (datasheet). */
+#define ILI9488_SLPOUT   0x11
+#define ILI9488_COLMOD   0x3A
+#define ILI9488_MADCTL   0x36
+#define ILI9488_INVON    0x21
+#define ILI9488_DISPOFF  0x28
+#define ILI9488_DISPON   0x29
+#define ILI9488_CASET    0x2A
+#define ILI9488_RASET    0x2B
+#define ILI9488_RAMWR    0x2C
+
+static esp_lcd_panel_io_handle_t s_s3_io;
+static lv_display_t *s_s3_disp;
+static bool s_s3_inited;
+
+/* Two 320x20-px RGB565 draw buffers (LVGL renders logical strips into
+ * them alternately) plus one native-orientation staging buffer the
+ * flush path rotates into. All internal DRAM. */
+static uint8_t s_s3_draw[2][S3_LCD_STRIP_PX * 2];
+static uint16_t s_s3_stage[S3_LCD_STRIP_PX] __attribute__((aligned(4)));
+
+static esp_err_t s3_lcd_cmd(uint8_t cmd, const uint8_t *param, size_t len)
+{
+    return esp_lcd_panel_io_tx_param(s_s3_io, cmd, param, len);
+}
+
+/* ILI9488 address window. The "panel handle" of this driver is the
+ * panel-io handle (no esp_lcd panel device layer exists for it).
+ * CASET/RASET take x1/x2 and y1/y2 big-endian; RAMWR (no params) arms
+ * the write. The five window values go out as polling transactions via
+ * esp_lcd_panel_io_tx_param; the caller then streams the pixel payload
+ * with esp_lcd_panel_io_tx_color. */
+static esp_err_t s3_lcd_window(int x1, int y1, int x2, int y2)
+{
+    uint8_t caset[4] = {
+        (uint8_t)(x1 >> 8), (uint8_t)(x1 & 0xFF),
+        (uint8_t)(x2 >> 8), (uint8_t)(x2 & 0xFF),
+    };
+    uint8_t raset[4] = {
+        (uint8_t)(y1 >> 8), (uint8_t)(y1 & 0xFF),
+        (uint8_t)(y2 >> 8), (uint8_t)(y2 & 0xFF),
+    };
+    esp_err_t err = esp_lcd_panel_io_tx_param(s_s3_io, ILI9488_CASET, caset, 4);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = esp_lcd_panel_io_tx_param(s_s3_io, ILI9488_RASET, raset, 4);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return esp_lcd_panel_io_tx_param(s_s3_io, ILI9488_RAMWR, NULL, 0);
+}
+
+/* Draw one RGB565 window: window commands, then the payload as one
+ * queued DMA chain (lcd_cmd -1: RAMWR was already sent above; the
+ * panel-io splits payloads larger than the bus max_transfer_sz). */
+static esp_err_t s3_lcd_draw_bitmap(int x1, int y1, int x2, int y2,
+                                     const void *rgb565)
+{
+    esp_err_t err = s3_lcd_window(x1, y1, x2, y2);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return esp_lcd_panel_io_tx_color(s_s3_io, -1, rgb565,
+                                     (size_t)(x2 - x1 + 1) * (y2 - y1 + 1) * 2);
+}
+
+/* esp_lcd panel-io callback: runs in SPI ISR context when the LAST
+ * chunk of a tx_color chain lands. lv_display_flush_ready only clears
+ * the display's flushing flag — the same call esp_lvgl_port makes
+ * from this same callback. Must NOT take the LVGL mutex here. */
+static bool s3_on_color_trans_done(esp_lcd_panel_io_handle_t io,
+                                   esp_lcd_panel_io_event_data_t *edata,
+                                   void *ctx)
+{
+    (void)io;
+    (void)edata;
+    (void)ctx;
+    if (s_s3_disp) {
+        lv_display_flush_ready(s_s3_disp);
+    }
+    return false;
+}
+
+/* LVGL flush: hands over a strip of the LOGICAL 480x320 canvas
+ * (partial mode; w up to 480, h as many rows as fit the draw buffer),
+ * rows in logical order. Rotate 90 deg into the native 320x480 scan
+ * while swapping the RGB565 bytes: LVGL stores each pixel
+ * little-endian (byte 0 = low half G/B, byte 1 = high half R/G) but
+ * the ILI9488 SPI stream is MSB-first, so the HIGH byte must go out
+ * first — both bytes of every 16-bit pixel get swapped (the reason
+ * LVGL still carries the legacy LV_COLOR_16_SWAP option).
+ * 90 deg mapping (lv_display_rotate_area, ROTATION_90):
+ * logical (x, y) -> native (y, 479 - x), so the logical strip
+ * (x1..x2, y1..y2) becomes native window x [y1..y2],
+ * y [479-x2 .. 479-x1]. */
+static void s3_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
+{
+    const int w = area->x2 - area->x1 + 1;
+    const int h = area->y2 - area->y1 + 1;
+    if (w <= 0 || h <= 0) {
+        lv_display_flush_ready(disp);
+        return;
+    }
+    if ((size_t)w * h > S3_LCD_STRIP_PX) {
+        /* Impossible with the strip-sized draw buffers above; hard
+         * guard so a future buffer shrink fails visibly. */
+        ESP_LOGE(TAG, "flush %dx%d exceeds stage buffer", w, h);
+        lv_display_flush_ready(disp);
+        return;
+    }
+    const uint16_t *src = (const uint16_t *)px;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            uint16_t c = src[y * w + x];
+            c = (uint16_t)((c >> 8) | (c << 8));  /* RGB565 byte swap */
+            s_s3_stage[(w - 1 - x) * h + y] = c;
+        }
+    }
+    esp_err_t err = s3_lcd_draw_bitmap(area->y1, S3_LCD_NATIVE_H - 1 - area->x2,
+                                       area->y2, S3_LCD_NATIVE_H - 1 - area->x1,
+                                       s_s3_stage);
+    if (err != ESP_OK) {
+        /* Unstick LVGL on error: the ISR callback only fires for a
+         * successfully queued transfer. */
+        ESP_LOGE(TAG, "ili9488 tx_color: %s", esp_err_to_name(err));
+        lv_display_flush_ready(disp);
+    }
+    /* Success: flush_ready comes from s3_on_color_trans_done when the
+     * DMA chain completes. */
+}
+
+static void s3_lv_pump_task(void *arg)
+{
+    (void)arg;
+    /* Same inline-tick pump as the sim path: a lv_tick_set_cb that
+     * returns a constant freezes lv_tick_elaps at 0 => no LVGL timer
+     * ever fires. */
+    while (1) {
+        display_lock();
+        lv_tick_inc(10);
+        uint32_t next = lv_timer_handler();
+        display_unlock();
+        vTaskDelay(pdMS_TO_TICKS(next > 10 ? 10 : (next ? next : 5)));
+    }
+}
+
+esp_err_t display_s3_init(void)
+{
+    /* SPI bus: max_transfer_sz covers one full staging-buffer flush
+     * (320*20 RGB565 bytes); the panel-io chunks anything larger. */
+    const spi_bus_config_t buscfg = {
+        .mosi_io_num = CONFIG_CLOCK_S3_LCD_MOSI,
+        .miso_io_num = -1,   /* write-only panel */
+        .sclk_io_num = CONFIG_CLOCK_S3_LCD_SCLK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = S3_LCD_STRIP_PX * 2,
+    };
+    esp_err_t err = spi_bus_initialize(S3_LCD_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /* Panel IO on the SPI bus. All flags stay zero: with none of
+     * dc_high_on_cmd / dc_low_on_data / dc_low_on_param set, the
+     * driver drives D/C LOW for the command phase and HIGH for the
+     * data phase — exactly what the ILI9488 wants (verified against
+     * IDF v6.1.1 esp_lcd_io_spi.h; dc_as_data_phase does not exist). */
+    const esp_lcd_panel_io_spi_config_t iocfg = {
+        .cs_gpio_num = (gpio_num_t)CONFIG_CLOCK_S3_LCD_CS,
+        .dc_gpio_num = (gpio_num_t)CONFIG_CLOCK_S3_LCD_DC,
+        .spi_mode = 0,
+        .pclk_hz = CONFIG_CLOCK_S3_LCD_SPI_HZ,  /* 40 MHz, user-pinned */
+        .trans_queue_depth = 10,
+        .on_color_trans_done = s3_on_color_trans_done,
+        .lcd_cmd_bits = 8,
+        .lcd_param_bits = 8,
+    };
+    err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)S3_LCD_SPI_HOST,
+                                  &iocfg, &s_s3_io);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /* Manual reset (there is no esp_lcd panel device layer to do it):
+     * RST low >= 10 us (10 ms here is generous), then wait out the
+     * rail before waking the controller. */
+    const gpio_config_t rstcfg = {
+        .pin_bit_mask = 1ULL << CONFIG_CLOCK_S3_LCD_RST,
+        .mode = GPIO_MODE_OUTPUT,
+    };
+    gpio_config(&rstcfg);
+    gpio_set_level((gpio_num_t)CONFIG_CLOCK_S3_LCD_RST, 0);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level((gpio_num_t)CONFIG_CLOCK_S3_LCD_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(120));
+
+    /* ILI9488 init over panel-io commands:
+     *   SLPOUT 0x11  wake; 120 ms for the oscillator to stabilise
+     *   COLMOD 0x3A  0x55 = 16 bpp RGB565 (matches the LVGL buffers)
+     *   MADCTL 0x36  0x48 = MX mirror + BGR order
+     *   INVON  0x21  invert (typical for IPS cells)
+     *   DISPON 0x29  display on
+     * MADCTL 0x48 together with INVON is the ON-HW ORIENTATION
+     * CALIBRATION KNOB: 0x48 assumes the module's row/col drive and
+     * colour order. If the image lands mirrored/rotated on the real
+     * panel, tune the MY/MX/MV/ML/BGR bits of 0x48 here (and/or
+     * ROTATION_90 vs 270 below) — same for INVON if colours are
+     * inverted. */
+    err = s3_lcd_cmd(ILI9488_SLPOUT, NULL, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
+    vTaskDelay(pdMS_TO_TICKS(120));
+    const uint8_t colmod = 0x55;
+    err = s3_lcd_cmd(ILI9488_COLMOD, &colmod, 1);
+    if (err != ESP_OK) {
+        return err;
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));   /* interface format settle time */
+    const uint8_t madctl = 0x48;
+    err = s3_lcd_cmd(ILI9488_MADCTL, &madctl, 1);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = s3_lcd_cmd(ILI9488_INVON, NULL, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = s3_lcd_cmd(ILI9488_DISPON, NULL, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /* Backlight PWM (display_p4.inc pattern: LEDC 5 kHz, 12-bit). */
+    const ledc_timer_config_t tim = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_12_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = 5000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ledc_timer_config(&tim);
+    const ledc_channel_config_t bl = {
+        .gpio_num = CONFIG_CLOCK_S3_LCD_BL,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 4095,
+        .hpoint = 0,
+        .flags = { .output_invert = 0 },
+    };
+    ledc_channel_config(&bl);
+
+    /* LVGL on the manual pump: same architecture as the sim path
+     * (mutex + pump task + partial buffers), NOT esp_lvgl_port. */
+    s_lv_mutex = xSemaphoreCreateMutex();
+    if (!s_lv_mutex) {
+        return ESP_ERR_NO_MEM;
+    }
+    lv_init();
+    s_s3_disp = lv_display_create(S3_LCD_NATIVE_W, S3_LCD_NATIVE_H);
+    if (!s_s3_disp) {
+        return ESP_FAIL;
+    }
+    lv_display_set_color_format(s_s3_disp, LV_COLOR_FORMAT_RGB565);
+    lv_display_set_flush_cb(s_s3_disp, s3_flush);
+    lv_display_set_buffers(s_s3_disp, s_s3_draw[0], s_s3_draw[1],
+                            sizeof(s_s3_draw[0]),
+                            LV_DISPLAY_RENDER_MODE_PARTIAL);
+    /* Landscape: ROTATION_90 makes the logical canvas 480x320
+     * (lv_display_get_horizontal_resolution swaps h/v at 90/270),
+     * mirroring the P4 landscape decision. Keep in sync with the
+     * rotation comment in s3_flush(). */
+    display_lock();
+    lv_display_set_rotation(s_s3_disp, LV_DISPLAY_ROTATION_90);
+    display_unlock();
+    if (xTaskCreate(s3_lv_pump_task, "lvgl", 8192, NULL, 6, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    s_s3_inited = true;
+    ESP_LOGI(TAG, "s3 MSP3520/ILI9488 up: %d MHz, mosi %d sclk %d cs %d dc %d rst %d bl %d",
+             (int)(CONFIG_CLOCK_S3_LCD_SPI_HZ / 1000000),
+             CONFIG_CLOCK_S3_LCD_MOSI, CONFIG_CLOCK_S3_LCD_SCLK,
+             CONFIG_CLOCK_S3_LCD_CS, CONFIG_CLOCK_S3_LCD_DC,
+             CONFIG_CLOCK_S3_LCD_RST, CONFIG_CLOCK_S3_LCD_BL);
+    return ESP_OK;
+}
+
+void display_s3_backlight(uint8_t pct)
+{
+    if (pct > 100) {
+        pct = 100;
+    }
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, (uint32_t)pct * 4095 / 100);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
+void display_s3_power(bool on)
+{
+    /* Kept simple: backlight only (NIGHT_SLEEP just needs the pixels
+     * dark). A full power-down would send DISPOFF (0x28) / DISPON
+     * (0x29) — or SLPIN 0x10 + re-SLPOUT for the lowest draw — over
+     * the panel-io; revisit if the sleep-mode budget needs it. */
+    if (!s_s3_inited) {
+        return;
+    }
+    display_s3_backlight(on ? 100 : 0);
+}

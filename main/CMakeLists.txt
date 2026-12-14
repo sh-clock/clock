@@ -21,6 +21,7 @@ if(NOT CONFIG_CLOCK_ENGINE_BUILD)
         bus_client.c
         bus_proto.c
         alarm_state.c
+        gltf_wallpaper.c
         )
     if(CONFIG_CLOCK_SENSOR_SIM)
         list(APPEND app_sources sensors_sim.c sim_hw.c)
@@ -65,13 +66,17 @@ if("$ENV{IDF_TARGET}" STREQUAL "esp32c61")
     )
 else()
     # ---- P4 app / S3 tester personality ----
+    # glTF wallpaper: cgltf is header-only (INCLUDE_DIRS) and room.glb is
+    # embedded as _binary_room_glb_start/_end. App-only — never the C61
+    # engine branch above (no LVGL there).
     idf_component_register(
         SRCS ${app_sources}
-        INCLUDE_DIRS "include" "private"
+        INCLUDE_DIRS "include" "private" "third_party/cgltf"
         REQUIRES nvs_flash esp_timer
         PRIV_REQUIRES nvs_flash esp_netif esp_event driver esp_driver_mcpwm
             esp_driver_uart esp_driver_i2c esp_driver_i2s esp_driver_gpio
             esp_driver_ledc esp_driver_rmt esp_lcd esp_rom esp_wifi mbedtls lwip
             esp_lvgl_port esp_lcd_st7701 esp_lcd_touch_gt911 led_strip
+        EMBED_FILES "assets/room.glb"
     )
 endif()

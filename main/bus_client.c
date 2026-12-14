@@ -112,11 +112,14 @@ static void handle_frame(const bus_frame_t *f)
         }
         break;
     case BUS_T_EVENT: {
-        if (f->len < sizeof(bus_event_t)) {
+        /* Accept pre-v5.1 frames too: the flags byte is trailing, so a
+         * short body simply leaves it 0 after the memset. */
+        if (f->len < sizeof(bus_event_t) - 1) {
             break;
         }
         bus_event_t e;
-        memcpy(&e, f->body, sizeof(e));
+        memset(&e, 0, sizeof(e));
+        memcpy(&e, f->body, f->len < sizeof(e) ? f->len : sizeof(e));
         /* Engine relayed a WS event (ring/silenced/snoozed echoed from
          * the server side): feed the alarm escalation bookkeeping. */
         clock_alarm_event_t ev = {};
@@ -128,6 +131,23 @@ static void handle_frame(const bus_frame_t *f)
         memcpy(ev.occ, e.occ, sizeof(ev.occ) - 1);
         ev.occ[sizeof(ev.occ) - 1] = 0;
         ev.ts = e.ts;
+        /* require_exit must survive the relay or a server-rung
+         * require_exit alarm never escalates (5-min re-rings until
+         * exit proof, §11). Prefer the v5.1 wire flag; the C61 cannot
+         * source it yet (the §10 payload carries only the alarm id),
+         * so fall back to the row cache — the same authority the alarm
+         * engine itself reads for silence/snooze/escalation. */
+        ev.alarm.require_exit = !!(e.flags & BUS_EVENT_F_REQUIRE_EXIT);
+        if (!ev.alarm.require_exit) {
+            clock_alarm_t alarms[CLOCK_ALARM_MAX];
+            size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+            for (size_t i = 0; i < n; i++) {
+                if (strcmp(alarms[i].id, ev.alarm.id) == 0) {
+                    ev.alarm.require_exit = alarms[i].require_exit;
+                    break;
+                }
+            }
+        }
         alarm_engine_ring_seen(&ev);
         break;
     }

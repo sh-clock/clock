@@ -8,6 +8,14 @@
  * Volume is capped in software: the MAX98357A drives a 3W/4ohm speaker
  * at smartphone-loudness parity.
  *
+ * The settings store also drives the POWER side of a ring:
+ * alarm_override_schedule (default on) lets a firing alarm cross the
+ * automatic night/day boundary (ALARM mode: screen on, full power).
+ * With it off and the ring starting inside the night window, the
+ * alarm still rings — audio ramp, LED flash and the UI banner do not
+ * depend on the power mode — but the power automaton is left in its
+ * NIGHT state (dark room stays dark; only sound+LED announce).
+ *
  * SPDX-License-Identifier: GPL-3.0
  */
 
@@ -30,6 +38,27 @@ typedef struct {
     bool sound_on;
 } alarm_opts_t;
 
+/* Did THIS task enter ALARM power mode for the current ring? A ring
+ * that respects a disabled alarm_override_schedule inside the night
+ * window never sets it — the end path must not release a mode the
+ * automaton owns. Sticky across escalation re-rings of the same
+ * alarm; cleared on every end path. */
+static bool s_set_mode;
+
+/* End-of-ring mode release: only hand the mode back if we took it AND
+ * the automaton is still in ALARM. If we never entered ALARM (night
+ * window + override off) the automaton kept ticking on its own and may
+ * since have left the night state by itself (day began mid-ring) —
+ * releasing then would force a spurious ACTIVE transition on a mode we
+ * never owned. */
+static void alarm_release_mode(void)
+{
+    if (s_set_mode && power_modes_get() == CLOCK_MODE_ALARM) {
+        power_modes_alarm_set(false);
+    }
+    s_set_mode = false;
+}
+
 static void alarm_task(void *arg)
 {
     QueueHandle_t q = alarm_engine_event_queue();
@@ -40,8 +69,7 @@ static void alarm_task(void *arg)
         }
         alarm_engine_ring_seen(&ev);
         switch (ev.kind) {
-        case CLOCK_ALARM_RING:
-            power_modes_alarm_set(true);
+        case CLOCK_ALARM_RING: {
             /* LIGHT ON: flash WS2812 white full brightness. */
             sensor_hal_ws2812_flash(true);
             /* SOUND ON: the user settings drive the executor — load the
@@ -50,21 +78,34 @@ static void alarm_task(void *arg)
             clock_settings_load(&s);
             sensor_hal_alarm_ramp_start(s.alarm_volume_max,
                                         s.alarm_ramp_seconds);
-            ESP_LOGI(TAG, "RING %s (light+sound ramp %d%%/%ds)",
-                     ev.alarm.id, s.alarm_volume_max, s.alarm_ramp_seconds);
+            /* Power side: alarm_override_schedule (default on) lets the
+             * ring cross the automatic night/day boundary. With it off
+             * and the ring starting inside the night window, do NOT
+             * enter ALARM mode — the ring proceeds with sound+LED+banner
+             * and the power automaton stays in its NIGHT state. */
+            if (s.alarm_override_schedule ||
+                !power_modes_in_night_window()) {
+                power_modes_alarm_set(true);
+                s_set_mode = true;
+            }
+            ESP_LOGI(TAG, "RING %s (light+sound ramp %d%%/%ds, %s)",
+                     ev.alarm.id, s.alarm_volume_max, s.alarm_ramp_seconds,
+                     s_set_mode ? "ALARM mode" : "night mode kept");
             break;
+        }
         case CLOCK_ALARM_SILENCED:
         case CLOCK_ALARM_MISSED:
             sensor_hal_ws2812_flash(false);
             sensor_hal_alarm_ramp_stop();
-            power_modes_alarm_set(false);
+            alarm_release_mode();
             ESP_LOGI(TAG, "alarm ended (%d) for %s", ev.kind, ev.alarm.id);
             break;
         case CLOCK_ALARM_SNOOZED:
             sensor_hal_ws2812_flash(false);
             sensor_hal_alarm_ramp_stop();
-            /* keep mode ACTIVE: snooze re-rings at the shifted time. */
-            power_modes_alarm_set(false);
+            /* Release ALARM only if we took it: the snooze re-ring
+             * re-evaluates the mode at the shifted time. */
+            alarm_release_mode();
             break;
         }
     }

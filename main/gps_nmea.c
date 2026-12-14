@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <driver/uart.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -24,6 +25,8 @@ static const char *TAG = "gps";
 
 #define GPS_UART UART_NUM_2
 #define GPS_BUF 512
+
+static int64_t s_last_line_us;   /* esp_timer time of last $G line */
 
 /* field index -> string (in-place NUL splitting). */
 static int field_split(char *line, char **fields, int max)
@@ -97,6 +100,24 @@ void sensor_hal_gps_task(void *arg)
     while (1) {
         int n = uart_read_bytes(GPS_UART, &ch, 1, pdMS_TO_TICKS(200));
         if (n <= 0) {
+            /* Dead-GNSS watchdog (honest reporting): the module talks
+             * ~1/s, so 60 s of silence (generous vs cold-start gaps)
+             * means it is gone/unplugged. Drop fix/signal/connected,
+             * keep the stale sats/uncertainty — status_display dashes
+             * them out via gps_connected. The epoch is NOT touched:
+             * pps_time owns the phase and a stale epoch with PPS
+             * ticking stays valid. */
+            if (s_last_line_us != 0 &&
+                esp_timer_get_time() - s_last_line_us > 60000000LL) {
+                clock_sensors_t sn;
+                clock_sensors_load(&sn);
+                if (sn.gps_connected) {
+                    /* stale sats/uncertainty pass through unchanged */
+                    update_snapshot_gnss(false, sn.gps_sats,
+                                         sn.gps_uncertainty, false);
+                    ESP_LOGW(TAG, "no NMEA for 60 s — GPS disconnected");
+                }
+            }
             continue;
         }
         if (ch == '\r') {
@@ -106,6 +127,9 @@ void sensor_hal_gps_task(void *arg)
             line[ln] = 0;
             ln = 0;
             if (strncmp(line, "$G", 2) == 0) {
+                /* Alive-stamp for the watchdog above: any $G line,
+                 * valid fields or not — if the module talks, it lives. */
+                s_last_line_us = esp_timer_get_time();
                 char *fields[20];
                 int nf = field_split(line, fields, 20);
                 /* RMC: time(1) status(2) date(9). GGA: time(1) fix(6)

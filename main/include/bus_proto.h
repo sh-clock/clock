@@ -1,6 +1,12 @@
 #pragma once
 /*
- * bus_proto.h — P4 <-> C61 UART RPC framing (protocol v5.0 §18.4).
+ * bus_proto.h — P4 <-> C61 UART RPC framing (protocol v5.1 §18.4).
+ *
+ * v5.1 change: bus_event_t gained a trailing `flags` byte — bit0
+ * carries the alarm's require_exit so an engine-relayed RING can
+ * escalate on the P4 (5-min re-rings until exit proof, §11). The byte
+ * is appended, so an old 81-byte EVENT frame is still parseable
+ * (flags reads 0).
  *
  * "RPC: versioned framed messages over UART (>= 2 Mbaud; SDIO for
  *  headroom). Sketch: engine -> app : CONFIG_VER(ep), ROWS_BATCH
@@ -72,7 +78,11 @@ typedef struct __attribute__((packed)) {
     char     date[11];    // "YYYY-MM-DD"
     char     occ[17];     // hex16
     uint32_t ts;
+    uint8_t  flags;       // v5.1, trailing: see BUS_EVENT_F_* below
 } bus_event_t;
+
+/* bus_event_t.flags bits */
+#define BUS_EVENT_F_REQUIRE_EXIT 0x01   // alarm.require_exit (§11 escalation)
 
 typedef struct __attribute__((packed)) {
     char     alm[48];

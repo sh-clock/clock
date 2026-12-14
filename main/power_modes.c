@@ -27,10 +27,13 @@
  *    (honest reporting; the schedule is a hint, not enforcement).
  *  - Radios suspend is actually signalled over the bus (TELEMETRY).
  *  - alarm_override_schedule (settings): while an alarm is actively
- *    ringing in the night window, the mode automaton defers to ALARM
- *    (the alarm task already owns the mode); the setting additionally
- *    allows a firing alarm to leave NIGHT_SLEEP — handled by the alarm
- *    task calling power_modes_alarm_set(true) which force-wakes.
+ *    ringing in ALARM mode the automaton defers to it (the alarm task
+ *    owns the mode). The setting decides whether a ring may CROSS the
+ *    night boundary at all: the alarm task enters ALARM mode only when
+ *    the setting is on or the ring starts outside the night window
+ *    (power_modes_in_night_window); otherwise the ring proceeds (audio
+ *    + LED + banner do not depend on the power mode) and the automaton
+ *    stays in its NIGHT state.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -79,6 +82,16 @@ static bool in_night_window(const clock_settings_t *s)
     }
     /* window wraps midnight */
     return mins >= night || mins < day;
+}
+
+/* Public accessor: the alarm executor (audio_alarm.c RING path) must
+ * apply the SAME night-window test as the tick when deciding whether a
+ * ring may cross the schedule boundary (alarm_override_schedule). */
+bool power_modes_in_night_window(void)
+{
+    clock_settings_t s;
+    clock_settings_load(&s);
+    return in_night_window(&s);
 }
 
 /* If the LD6003 cannot detect heart rate we shut it down via the EN
@@ -312,9 +325,10 @@ bool power_modes_radios_off(void)
 
 /* The alarm_override_schedule setting: while set, a firing alarm is
  * allowed to leave NIGHT_SLEEP/NIGHT_STANDBY outside the normal rules
- * (alarm wins over the sleep schedule boundaries). The alarm task
- * calls power_modes_alarm_set(true) unconditionally; this query tells
- * the tick to NOT fight it back to sleep while an alarm is ringing. */
+ * (alarm wins over the sleep schedule boundaries). The alarm task now
+ * enters ALARM mode conditionally — override on OR ring starting
+ * outside the night window (audio_alarm.c) — so this query reports
+ * whether an override-enabled alarm currently holds the mode. */
 bool power_modes_alarm_override_active(void)
 {
     clock_settings_t s;

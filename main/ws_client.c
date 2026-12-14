@@ -74,7 +74,11 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id,
                                (size_t)e->data_len, &f) == 0) {
                 ESP_LOGI(TAG, "WS event kind=%u ts=%u pt_len=%u",
                          f.kind, (unsigned)f.ts, (unsigned)f.pt_len);
-                /* Ring/event relays to the P4 over the bus. */
+                /* Ring/event relays to the P4 over the bus. The §10
+                 * event payload carries only the alarm id — no
+                 * require_exit bit — so the relayed bus_event_t flags
+                 * byte stays 0 and the P4 back-fills require_exit for
+                 * escalation from its own row cache (bus_client.c). */
                 extern void bus_server_event(uint8_t kind, const char *alm,
                                              const char *date, const char *occ,
                                              uint32_t ts);
