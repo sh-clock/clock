@@ -739,3 +739,16 @@ Untracked files (ota_update.c/h, third_party/ed25519) recreated.
 Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS +
 PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA
 WORKLOG + RECLONE.
+
+### Session 10 addendum — QEMU S3 boot (item 2 of open queue)
+Root-caused ALL prior empty-serial failures: (a) -nographic overrides
+-serial file:; (b) sandbox lacks libslirp (deb extracted to ~/qemu/libs);
+(c) merge-bin output must be padded to exactly 16MB (QEMU rejects
+1.2MB drive); (d) session-8 image lacked the bootloader at 0x0. With all
+fixed, the S3 2nd-stage bootloader EXECUTES in QEMU (ESP-IDF v6.1.1,
+compile time matches today's build) but then loops on "Failed to
+verify partition table" — while the image layout is byte-verified
+correct (AA 50 @0x8000, E9 @0x10000, 16MB pad). Suspect a
+QEMU-9.2.2/esp32s3 flash-config or MMU quirk; next session: bisect with
+a stock hello_world image on the same QEMU. Repro + artifacts:
+download/qemu_s3/ (README, flash.bin, serial log).
