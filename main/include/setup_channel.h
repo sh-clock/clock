@@ -1,8 +1,8 @@
 #pragma once
 /*
  * setup_channel.h — X25519 setup channel over the P4<->C61 bus
- * (protocol v5.2 bootstrap; see bus_proto.h for the wire format and
- * the derived-key formulas).
+ * (protocol v5.2 bootstrap + v5.3 wifi provisioning; see bus_proto.h
+ * for the wire format and the derived-key formulas).
  *
  * The engine personality (CONFIG_CLOCK_ENGINE_BUILD) owns the static
  * X25519 identity + NVS keys and answers SETUP_REQUEST; the app
@@ -28,9 +28,11 @@ extern "C" {
  * still unprovisioned, announce it on the bus until pairing lands. */
 void setup_channel_start(void);
 
-/* bus_server RX: SETUP_REQUEST body (bus_setup_request_t) — verify the
- * HMAC key confirmation, derive and install AES1 + AUTH_CLOCK. Runs in
- * the bus rx task context. */
+/* bus_server RX: SETUP_REQUEST body (bus_setup_request_t + optional
+ * v5.3 wifi TLVs) — verify the HMAC key confirmation, derive and
+ * install AES1 + AUTH_CLOCK, then persist any sealed wifi_ssid/pass
+ * to the SAME NVS keys net_client.c reads (clock/wifi_ssid,
+ * clock/wifi_pass). Runs in the bus rx task context. */
 void setup_channel_on_request(const uint8_t *body, uint16_t len);
 
 /* --- P4 / S3 tester personality ----------------------------------------- */

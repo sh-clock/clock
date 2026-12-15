@@ -15,3 +15,11 @@
 #define LV_USE_STDLIB_STRING 1
 #define LV_USE_STDLIB_MALLOC 1
 #define LV_USE_STDLIB_SPRINTF 1
+/* QR code widget stays OFF in the harness: the widget source
+ * (src/widgets/qrcode/lv_qrcode.c) IS built, but it hard-depends on
+ * qrcodegen.c which lives under LVGL src/libs/ — and
+ * build_host_harness.sh excludes src/libs from the compile, so
+ * LV_USE_QRCODE 1 fails to link (undefined qrcodegen_* refs).
+ * The settings panel renders the unpaired state without a QR
+ * (status + password text) — that path is what the harness audits. */
+#define LV_USE_QRCODE 0

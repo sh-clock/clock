@@ -96,6 +96,60 @@ menu "Clock configuration"
             after this many seconds without a SETUP_ANNOUNCE the setup
             watcher logs and continues with the existing key source.
 
+    config CLOCK_WIFI_SSID
+        string "Home WiFi SSID shipped to the engine at pairing (v5.3)"
+        default ""
+        depends on !CLOCK_ENGINE_BUILD
+        help
+            Fallback source (app NVS "clock"/wifi_ssid is checked
+            first) for the credentials the P4 seals into the v5.3
+            SETUP_REQUEST wifi TLVs: after pairing the engine reads
+            them from its own NVS and joins the network on the same
+            boot. Max 32 bytes; over-long values are ignored with a
+            boot log. Leave empty for the v5.2 behavior (pairing
+            without credentials — the engine stays offline until
+            provisioned another way).
+
+    config CLOCK_WIFI_PASS
+        string "Home WiFi password shipped to the engine at pairing (v5.3)"
+        default ""
+        depends on !CLOCK_ENGINE_BUILD
+        help
+            WPA2/3 passphrase, max 64 bytes; empty = open network (only
+            meaningful with a non-empty SSID). Sealed AES-256-GCM under
+            the setup K_aes before it crosses the bus — it never rides
+            the UART or the QR path plaintext.
+
+    config CLOCK_OTA_PUBKEY_HEX
+        string "Ed25519 OTA verify key (64 hex chars; empty = OTA disabled)"
+        default ""
+        depends on !CLOCK_ENGINE_BUILD
+        help
+            One-time dev/public key seed for OTA signature verification
+            (protocol v5.4). Written to NVS "otakey"/"pub" on first boot
+            and never overwritten by the build-time value again —
+            later changes must come as a validly HMAC-proofed BUS_T_OTA_KEY
+            frame. 64 hex chars; anything else is ignored with a boot
+            log (OTA stays disabled until runtime provisioning).
+
+    config CLOCK_OTA_URL_BASE
+        string "OTA manifest URL base"
+        default "https://clock.example.workers.dev/ota"
+        depends on !CLOCK_ENGINE_BUILD
+        help
+            Default manifest location: <base>/manifest.json, a small
+            JSON {"ver","size","url","sig"} where sig is the 64-byte
+            Ed25519 detached signature (hex) over the raw image .bin.
+
+    config CLOCK_OTA_AUTO_CHECK
+        bool "Relay Worker update offers to the app (engine /config pass)"
+        default n
+        depends on CLOCK_ENGINE_BUILD
+        help
+            When set, the engine relays a "/config ota_ver" > 0 as a
+            BUS_T_OTA_AVAIL frame; the P4 then fetches + verifies the
+            update. Disabled by default (console-less periodic check).
+
     menu "S3 LCD (MSP3520/ILI9488)"
         config CLOCK_S3_LCD_MOSI
             int "MOSI GPIO"

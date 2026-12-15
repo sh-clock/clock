@@ -13,7 +13,9 @@
  * SPDX-License-Identifier: GPL-3.0
  */
 
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <driver/uart.h>
 #include <esp_log.h>
 #include <esp_check.h>
@@ -29,6 +31,7 @@
 #include "alarm_engine.h"
 #include "row_json.h"
 #include "setup_channel.h"
+#include "ota_update.h"
 
 static const char *TAG = "bus";
 
@@ -136,22 +139,60 @@ static void handle_frame(const bus_frame_t *f)
         memcpy(ev.occ, e.occ, sizeof(ev.occ) - 1);
         ev.occ[sizeof(ev.occ) - 1] = 0;
         ev.ts = e.ts;
-        /* require_exit must survive the relay or a server-rung
-         * require_exit alarm never escalates (5-min re-rings until
-         * exit proof, §11). Prefer the v5.1 wire flag; the C61 cannot
-         * source it yet (the §10 payload carries only the alarm id),
-         * so fall back to the row cache — the same authority the alarm
-         * engine itself reads for silence/snooze/escalation. */
+        /* The §10 WS payload carries only the alarm id and the C61
+         * keeps no parsed rows (§18.3 — rows are forwarded as opaque
+         * plaintext), so a relayed ring arrives with flags=0 AND an
+         * empty date. Both must survive the relay: without
+         * require_exit a server-rung require_exit alarm never
+         * escalates (5-min re-rings until exit proof, §11), and both
+         * the escalation dedup and the exit-proof match key on
+         * (alm, date) (alarm_engine.c ring_seen_locked /
+         * notify_exit_proof) — an empty date
+         * strands the slot: the proof never matches it, and it
+         * re-rings to the 360-min cap -> false MISSED. Back-fill
+         * both from the P4 row cache — the same authority the alarm
+         * engine reads for silence/snooze/escalation. Wire fields
+         * keep precedence (v5.1 philosophy): the cache only fills
+         * what the relay left empty. */
         ev.alarm.require_exit = !!(e.flags & BUS_EVENT_F_REQUIRE_EXIT);
-        if (!ev.alarm.require_exit) {
-            clock_alarm_t alarms[CLOCK_ALARM_MAX];
-            size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
-            for (size_t i = 0; i < n; i++) {
-                if (strcmp(alarms[i].id, ev.alarm.id) == 0) {
-                    ev.alarm.require_exit = alarms[i].require_exit;
-                    break;
+        clock_alarm_t alarms[CLOCK_ALARM_MAX];
+        size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+        for (size_t i = 0; i < n; i++) {
+            if (strcmp(alarms[i].id, ev.alarm.id) != 0) {
+                continue;
+            }
+            bool wire_req_exit = ev.alarm.require_exit;
+            ev.alarm = alarms[i];   /* full row: kind, date_packed, hh/mm */
+            if (wire_req_exit) {
+                ev.alarm.require_exit = true;   /* v5.1 wire flag wins */
+            }
+            if (!ev.date[0]) {
+                /* once: the row IS the occurrence date (§11 — a once
+                 * alarm only fires on it; the row JSON carries
+                 * "date", row_json.c). weekly: the occurrence date is
+                 * the home-local date at the ring ts — the same
+                 * "today at fire time" the local scheduler uses
+                 * (schedule_tick). */
+                if (ev.alarm.kind == CLOCK_ALARM_ONCE) {
+                    int y = 2000 + ((ev.alarm.date_packed >> 9) & 0x7F);
+                    int m = (ev.alarm.date_packed >> 5) & 0x0F;
+                    int d = ev.alarm.date_packed & 0x1F;
+                    snprintf(ev.date, sizeof(ev.date), "%04d-%02d-%02d",
+                             y, m, d);
+                } else {
+                    time_t local = (time_t)ev.ts + clock_time_tz_offset();
+                    struct tm tmv;
+                    localtime_r(&local, &tmv);
+                    strftime(ev.date, sizeof(ev.date), "%Y-%m-%d", &tmv);
                 }
             }
+            /* occ is deliberately NOT back-filled: it is
+             * HMAC(K_c2u, "occ:"+alm+":"+date) hex16 and the P4 holds
+             * no keys (§18.2); no P4 consumer reads it (the dedup and
+             * the exit-proof match key on alm+date only) and the C61
+             * recomputes the real occ for the WS exit proof
+             * (bus_server.c). */
+            break;
         }
         alarm_engine_ring_seen(&ev);
         break;
@@ -181,6 +222,25 @@ static void handle_frame(const bus_frame_t *f)
             setup_channel_on_heartbeat(!!(f->body[0] & 1));
         }
 #endif
+        break;
+    case BUS_T_OTA_KEY:
+        /* v5.4: HMAC-authenticated Ed25519 verify-key provisioning
+         * (engine relays what the paired phone published; the P4
+         * enforces the sticky rule inside ota_update.c). */
+        if (f->len >= sizeof(bus_ota_key_t)) {
+            bus_ota_key_t k;
+            memcpy(&k, f->body, sizeof(k));
+            ota_update_on_key_frame(&k);
+        }
+        break;
+    case BUS_T_OTA_AVAIL:
+        /* v5.4: the Worker offers an update (u32 ver LE > 0). */
+        if (f->len >= 4) {
+            uint32_t ver = f->body[0] | ((uint32_t)f->body[1] << 8) |
+                           ((uint32_t)f->body[2] << 16) |
+                           ((uint32_t)f->body[3] << 24);
+            ota_update_on_avail(ver);
+        }
         break;
     default:
         break;
@@ -317,9 +377,27 @@ void bus_client_send_exit_proof(const char *alm, const char *date)
     send_frame(BUS_T_EXIT_PROOF, &p, sizeof(p));
 }
 
-void bus_client_send_setup_request(const bus_setup_request_t *r)
+void bus_client_send_setup_request(const bus_setup_request_t *r,
+                                   const uint8_t *tlvs, uint16_t tlvs_len)
 {
-    send_frame(BUS_T_SETUP_REQUEST, (const uint8_t *)r, sizeof(*r));
+    /* v5.3: the wifi TLVs trail the fixed 80-byte v5.2 body — a v5.2
+     * engine's length check (>= 80) and struct copy simply ignore them. */
+    if (tlvs_len == 0) {
+        send_frame(BUS_T_SETUP_REQUEST, (const uint8_t *)r, sizeof(*r));
+        return;
+    }
+    if (tlvs_len > BUS_SETUP_TLV_AREA_MAX) {
+        /* cannot happen (callers cap by construction); refuse rather
+         * than truncate a sealed blob mid-TLV (engine would drop it). */
+        ESP_LOGW(TAG, "setup TLV area overflow (%u) — sending v5.2 only",
+                 tlvs_len);
+        send_frame(BUS_T_SETUP_REQUEST, (const uint8_t *)r, sizeof(*r));
+        return;
+    }
+    uint8_t body[sizeof(bus_setup_request_t) + BUS_SETUP_TLV_AREA_MAX];
+    memcpy(body, r, sizeof(*r));
+    memcpy(body + sizeof(*r), tlvs, tlvs_len);
+    send_frame(BUS_T_SETUP_REQUEST, body, sizeof(*r) + tlvs_len);
 }
 
 /* ---- init -------------------------------------------------------------- */

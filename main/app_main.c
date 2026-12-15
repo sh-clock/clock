@@ -36,6 +36,7 @@
 #include "ui_calendar.h"
 #include "status_display.h"
 #include "bus_client.h"
+#include "ota_update.h"
 #include "audio_alarm.h"
 #include "display.h"
 #include "app_main.h"
@@ -127,8 +128,16 @@ void app_main(void)
         }
     }
 #if CONFIG_CLOCK_SENSOR_SIM
+    /* Sim: always valid — no real-flash rollback risk on a tester. */
+    ota_update_boot_ok();
     ESP_LOGI(TAG, "SH-clock up (sim=1)");
 #else
+    /* HW: valid once display + bus are up (successful boot). A degraded
+     * boot stays ESP_OTA_IMG_PENDING_VERIFY and rolls back on the next
+     * reboot (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE). */
+    if (err == ESP_OK) {
+        ota_update_boot_ok();
+    }
     ESP_LOGI(TAG, "SH-clock up (sim=0)");
 #endif
 }

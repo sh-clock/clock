@@ -88,9 +88,16 @@ static void switch_cb(lv_event_t *e)
 static lv_obj_t *row_slider(lv_obj_t *parent, const char *label,
                             int min, int max, int val, intptr_t tag)
 {
+    /* Same borderless transparent-row idiom as ui_calendar's add_day():
+     * keeps the default theme's white card bg + 2px gray border off the
+     * dark surface; text color set so labels don't inherit the theme's
+     * dark card text. */
     lv_obj_t *row = lv_obj_create(parent);
     lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
     lv_obj_set_style_pad_all(row, 8, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_text_color(row, ui_theme_palette()->on_surface, 0);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
 
     lv_obj_t *l = lv_label_create(row);
@@ -119,16 +126,31 @@ void ui_settings_init(void)
 
     /* Own screen: hidden until ui_settings_show(). */
     scr = lv_obj_create(NULL);
+    /* Themed screen bg: without this the LVGL default theme paints its
+     * light #F5F5F5 screen color around the dark panel. */
+    ui_theme_apply(scr);
     panel = lv_obj_create(scr);
     lv_obj_set_size(panel, 460, 400);
     lv_obj_align(panel, LV_ALIGN_BOTTOM_LEFT, 10, -10);
     lv_obj_set_style_bg_color(panel, ui_theme_palette()->surface, 0);
     lv_obj_set_style_radius(panel, 24, 0);
     lv_obj_set_style_border_width(panel, 0, 0);
+    /* Column layout (same pattern as ui_calendar's panel): without it
+     * every row defaults to the top-left corner and they stack, leaving
+     * the lower ~80% of the panel blank. M3 list: top-aligned, rows
+     * separated by a small gap. */
+    lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(panel, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_all(panel, 8, 0);
+    lv_obj_set_style_pad_row(panel, 4, 0);
 
     lv_obj_t *title = lv_label_create(panel);
     lv_label_set_text(title, "Settings");
     lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    /* Primary header color, matching the calendar title (the default
+     * theme's card text color would be illegible on the dark surface). */
+    lv_obj_set_style_text_color(title, ui_theme_palette()->primary, 0);
 
     row_slider(panel, "Night lux threshold (lx)", 0, 100,
                s.night_lux_threshold, 0);
@@ -138,6 +160,9 @@ void ui_settings_init(void)
     lv_obj_t *row = lv_obj_create(panel);
     lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
     lv_obj_set_style_pad_all(row, 8, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_text_color(row, ui_theme_palette()->on_surface, 0);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_t *l = lv_label_create(row);
     lv_label_set_text(l, "Alarm may cross night/day boundary");
@@ -157,6 +182,9 @@ void ui_settings_init(void)
         lv_obj_t *row2 = lv_obj_create(panel);
         lv_obj_set_size(row2, lv_pct(100), LV_SIZE_CONTENT);
         lv_obj_set_style_pad_all(row2, 8, 0);
+        lv_obj_set_style_border_width(row2, 0, 0);
+        lv_obj_set_style_bg_opa(row2, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(row2, ui_theme_palette()->on_surface, 0);
         lv_obj_set_flex_flow(row2, LV_FLEX_FLOW_ROW);
 
         lv_obj_t *col = lv_obj_create(row2);
@@ -164,6 +192,8 @@ void ui_settings_init(void)
         lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_all(col, 0, 0);
         lv_obj_set_style_border_width(col, 0, 0);
+        lv_obj_set_style_bg_opa(col, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(col, ui_theme_palette()->on_surface, 0);
         lv_obj_t *t2 = lv_label_create(col);
         lv_label_set_text(t2, "Device pairing");
         lv_obj_set_style_text_font(t2, &lv_font_montserrat_20, 0);

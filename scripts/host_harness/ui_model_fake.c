@@ -32,6 +32,28 @@ esp_err_t clock_app_init(void)
     return ESP_OK;
 }
 
+/* ---- fake calendar rows (what ui_calendar_refresh reads via
+ * clock_row_cache_cal) ---- */
+
+/* date_packed = (year-2000)<<9 | month<<5 | day. Seeds span the seeded
+ * wall date (2026-12-12) + the following days; priorities 0..2 (a
+ * priority of 0 renders the "!" marker in ui_calendar_refresh). */
+static const clock_cal_bucket_t g_fake_cal[] = {
+    { .events = {
+        { .id = "d:11111111-1111-4111-8111-111111111111",
+          .date_packed = (26u << 9) | (12u << 5) | 12u, .hh = 9, .mm = 30,
+          .title = "Standup", .priority = 1 },
+        { .id = "d:22222222-2222-4222-8222-222222222222",
+          .date_packed = (26u << 9) | (12u << 5) | 12u, .hh = 18, .mm = 0,
+          .title = "Dentist", .priority = 0 },
+      }, .count = 2 },
+    { .events = {
+        { .id = "d:33333333-3333-4333-8333-333333333333",
+          .date_packed = (26u << 9) | (12u << 5) | 14u, .hh = 7, .mm = 15,
+          .title = "Flight to Tokyo", .priority = 2 },
+      }, .count = 1 },
+};
+
 void clock_sensors_store(const clock_sensors_t *in)
 {
     g_app.sensors.data = *in;
@@ -160,6 +182,15 @@ void sensor_hal_ssd1306_statusbar(const clock_status_t *st, const clock_sensors_
 void harness_set_fake_sensors(void)
 {
     clock_sensors_store(&g_fake_sensors);
+}
+
+/* harness helper: install the fake calendar buckets (row cache the
+ * calendar view renders; same struct clock_row_cache_cal serves) */
+void harness_set_fake_cal(void)
+{
+    size_t n = sizeof(g_fake_cal) / sizeof(g_fake_cal[0]);
+    memcpy(g_app.row_cache.cal_buckets, g_fake_cal, n * sizeof(clock_cal_bucket_t));
+    g_app.row_cache.cal_bucket_count = n;
 }
 
 /* ---- alarm engine stubs for the harness (ui banner binds these) ---- */

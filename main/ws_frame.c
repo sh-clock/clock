@@ -22,6 +22,9 @@ size_t ws_frame_build(uint8_t kind, uint32_t ts, const uint8_t *pt, size_t pt_le
                                  &sealed_len) != ESP_OK) {
         return 0;
     }
+    if (5 + sealed_len > cap) {
+        return 0;               /* caller buffer too small */
+    }
     size_t n = 0;
     out[n++] = kind;
     out[n++] = ts >> 24; out[n++] = ts >> 16; out[n++] = ts >> 8; out[n++] = ts;

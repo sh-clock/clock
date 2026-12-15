@@ -33,6 +33,7 @@
 
 /* fake-app API (ui_model_fake.c) */
 extern void harness_set_fake_sensors(void);
+extern void harness_set_fake_cal(void);
 extern void harness_alarm_set(bool on);
 extern bool alarm_is_active(void);
 
@@ -114,6 +115,7 @@ int main(int argc, char **argv)
                             LV_DISPLAY_RENDER_MODE_PARTIAL);
 
     harness_set_fake_sensors();
+    harness_set_fake_cal();
 
     /* ---- 1) ACTIVE mode face ---- */
     seed_time(7, 30, 0);
@@ -145,6 +147,14 @@ int main(int argc, char **argv)
     /* ---- 4) settings view (own screen: show) ---- */
     ui_settings_init();
     ui_settings_show();
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+    /* Unpaired setup-channel state (state 1): exercises the QR-less
+     * path — LV_USE_QRCODE is off in this harness (qrcodegen.c lives
+     * under LVGL src/libs, which build_host_harness.sh excludes), so
+     * the panel must render the unpaired status + password as text,
+     * with no QR object, without crashing. */
+    ui_settings_setup_update(1, NULL, "PAIR-7K3M-9QX2");
+#endif
     pump(500);
     snprintf(path, sizeof(path), "%s_settings.ppm", prefix);
     write_ppm(path);
@@ -165,7 +175,9 @@ int main(int argc, char **argv)
             .net = CLOCK_NET_UP,
             .wifi_rssi = -58,
             .c61_up = true,
-            .next_alarm_ts = 0,
+            /* ~7h in the future so the ALARM:HH:MM countdown branch
+             * renders (0 would show "ALARM:none"). */
+            .next_alarm_ts = (uint32_t)(clock_time_epoch() + 7 * 3600),
         };
         clock_sensors_t sn;
         clock_sensors_load(&sn);
@@ -187,7 +199,12 @@ int main(int argc, char **argv)
                 for (int x = 0; x < 128; x++) {
                     uint8_t page_byte = gddram[(y / 8) * 128 + x];
                     int on = (page_byte >> (y % 8)) & 1;
-                    unsigned char px[3] = { (unsigned char)(on ? 0 : 235) };
+                    /* Initialize ALL THREE channels ({v,v,v}): the old
+                     * single-element initializer left px[1]/px[2] at 0
+                     * and rendered the statusbar background RED
+                     * (235,0,0). */
+                    unsigned char v = (unsigned char)(on ? 0 : 235);
+                    unsigned char px[3] = { v, v, v };
                     for (int r = 0; r < 4; r++) {
                         fwrite(px, 1, 3, f);
                     }

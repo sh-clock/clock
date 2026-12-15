@@ -27,8 +27,12 @@ void bus_client_suspend_engine(bool suspend);
  * the room: LD2450 exit detection -> EXIT_PROOF to the engine). */
 void bus_client_send_exit_proof(const char *alm, const char *date);
 
-/* v5.2 setup channel: X25519/HKDF/HMAC pairing request to the C61. */
-void bus_client_send_setup_request(const bus_setup_request_t *r);
+/* v5.2 setup channel: X25519/HKDF/HMAC pairing request to the C61.
+ * v5.3: tlvs/tlvs_len append OPTIONAL trailing TLVs after the fixed
+ * 80-byte body (sealed wifi credentials, <= BUS_SETUP_TLV_AREA_MAX);
+ * tlvs_len 0 sends the plain v5.2 frame that old engines expect. */
+void bus_client_send_setup_request(const bus_setup_request_t *r,
+                                   const uint8_t *tlvs, uint16_t tlvs_len);
 
 #ifdef __cplusplus
 }

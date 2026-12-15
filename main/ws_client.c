@@ -76,9 +76,14 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id,
                          f.kind, (unsigned)f.ts, (unsigned)f.pt_len);
                 /* Ring/event relays to the P4 over the bus. The §10
                  * event payload carries only the alarm id — no
-                 * require_exit bit — so the relayed bus_event_t flags
-                 * byte stays 0 and the P4 back-fills require_exit for
-                 * escalation from its own row cache (bus_client.c). */
+                 * require_exit bit, no date/occ — so the relayed
+                 * bus_event_t flags byte stays 0 and date/occ arrive
+                 * empty. The P4 back-fills require_exit AND the
+                 * occurrence date from its own row cache (bus_client.c;
+                 * the C61 keeps no parsed rows, §18.3). occ is not
+                 * back-fillable on the P4: it is an HMAC under K_c2u
+                 * (§18.2) and the C61 recomputes it for the WS exit
+                 * proof. */
                 extern void bus_server_event(uint8_t kind, const char *alm,
                                              const char *date, const char *occ,
                                              uint32_t ts);
@@ -109,7 +114,8 @@ static void ws_task(void *arg)
         /* Flush queued exit proofs while connected. */
         if (esp_websocket_client_is_connected(s_ws) && s_proof_count > 0) {
             for (size_t i = 0; i < s_proof_count; i++) {
-                uint8_t out[6 + 8 + 11 + 17];
+                /* 5 hdr + 12 nonce + payload + 16 GCM tag */
+                uint8_t out[5 + 12 + 16 + sizeof(exit_proof_t)];
                 /* kind 2 = exit_proof (per §10 kinds; see protocol) */
                 uint32_t ts = (uint32_t)(esp_timer_get_time() / 1000000);
                 size_t n = ws_frame_build(2, ts,

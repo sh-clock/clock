@@ -34,6 +34,10 @@ static void add_day(lv_obj_t *parent, const char *date, const char *text)
     lv_obj_t *t = lv_label_create(row);
     lv_label_set_text(t, text);
     lv_obj_set_style_text_font(t, &lv_font_montserrat_14, 0);
+    /* Explicit on-surface color: the transparent row would otherwise
+     * pass the default theme's dark card text color through to this
+     * label (illegible on the dark panel, same class as the title). */
+    lv_obj_set_style_text_color(t, ui_theme_palette()->on_surface, 0);
     lv_obj_align(t, LV_ALIGN_TOP_RIGHT, 0, 0);
 }
 
@@ -43,8 +47,15 @@ void ui_calendar_init(void)
      * is deleted+rebuilt on mode changes — panels parented to it would be
      * deleted too, leaving this pointer dangling). */
     scr = lv_obj_create(NULL);
+    /* Themed screen bg: without this the LVGL default theme paints its
+     * light #F5F5F5 screen color around the dark panel. */
+    ui_theme_apply(scr);
     panel = lv_obj_create(scr);
-    lv_obj_align(panel, LV_ALIGN_BOTTOM_MID, 0, 0);
+    /* Real card size: an unsized panel falls back to LVGL's 130x130
+     * default box (2.3% of the 800x480 canvas). M3 card pinned to the
+     * bottom with the same 16px margin the ALARM banner uses. */
+    lv_obj_set_size(panel, 720, 420);
+    lv_obj_align(panel, LV_ALIGN_BOTTOM_MID, 0, -16);
     lv_obj_set_style_bg_color(panel, ui_theme_palette()->surface, 0);
     lv_obj_set_style_radius(panel, 24, 0);
     lv_obj_set_style_border_width(panel, 0, 0);
@@ -54,6 +65,10 @@ void ui_calendar_init(void)
     lv_obj_t *title = lv_label_create(panel);
     lv_label_set_text(title, "Calendar");
     lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    /* Same primary color the date labels get — without it the title
+     * inherits the default theme's card text color (#212121-ish) and
+     * is illegible on the dark surface. */
+    lv_obj_set_style_text_color(title, ui_theme_palette()->primary, 0);
 
     /* Swipe anywhere on the view cycles to the next one. */
     ui_view_attach_gesture(scr);

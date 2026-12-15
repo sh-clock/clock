@@ -238,6 +238,20 @@ void bus_server_setup_announce(const bus_setup_announce_t *a)
     send_frame(BUS_T_SETUP_ANNOUNCE, (const uint8_t *)a, sizeof(*a));
 }
 
+void bus_server_ota_key(const bus_ota_key_t *k)
+{
+    send_frame(BUS_T_OTA_KEY, (const uint8_t *)k, sizeof(*k));
+}
+
+void bus_server_ota_avail(uint32_t ver)
+{
+    uint8_t body[4] = {
+        (uint8_t)(ver), (uint8_t)(ver >> 8),
+        (uint8_t)(ver >> 16), (uint8_t)(ver >> 24)
+    };
+    send_frame(BUS_T_OTA_AVAIL, body, 4);
+}
+
 void bus_server_event(uint8_t kind, const char *alm, const char *date,
                       const char *occ, uint32_t ts)
 {

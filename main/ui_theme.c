@@ -73,4 +73,9 @@ void ui_style_chip(lv_obj_t *obj)
     lv_obj_set_style_text_color(obj, p->on_surface, 0);
     lv_obj_set_style_radius(obj, 16, 0);           // M3 rounded shape
     lv_obj_set_style_pad_all(obj, 8, 0);
+    /* No default-theme card border: lv_obj keeps LVGL's 2px #E0E0E0
+     * border otherwise, which reads as a gray frame around every chip
+     * and the ALARM banner — on the night surface (pure black) that
+     * violates the orange-on-black spec. */
+    lv_obj_set_style_border_width(obj, 0, 0);
 }

@@ -23,6 +23,17 @@ if(NOT CONFIG_CLOCK_ENGINE_BUILD)
         setup_channel.c
         alarm_state.c
         gltf_wallpaper.c
+        ota_update.c
+        )
+    # v5.4 OTA Ed25519: vendored ref10 verify-only subset (zlib license,
+    # third_party/ed25519/license.txt) — app builds only, the C61 engine
+    # never verifies OTA signatures (§18.4: the app owns the key).
+    list(APPEND app_sources
+        third_party/ed25519/src/fe.c
+        third_party/ed25519/src/ge.c
+        third_party/ed25519/src/sc.c
+        third_party/ed25519/src/sha512.c
+        third_party/ed25519/src/verify.c
         )
     if(CONFIG_CLOCK_SENSOR_SIM)
         list(APPEND app_sources sensors_sim.c sim_hw.c)
@@ -73,11 +84,13 @@ else()
     idf_component_register(
         SRCS ${app_sources}
         INCLUDE_DIRS "include" "private" "third_party/cgltf"
+                    "third_party/ed25519/src"
         REQUIRES nvs_flash esp_timer
         PRIV_REQUIRES nvs_flash esp_netif esp_event driver esp_driver_mcpwm
             esp_driver_uart esp_driver_i2c esp_driver_i2s esp_driver_gpio
             esp_driver_ledc esp_driver_rmt esp_lcd esp_rom esp_wifi mbedtls lwip
             esp_lvgl_port esp_lcd_st7701 esp_lcd_touch_gt911 led_strip
+            esp_https_ota app_update
         EMBED_FILES "assets/room.glb"
     )
 endif()

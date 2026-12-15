@@ -12,6 +12,25 @@
  * BUS_T_SETUP_ANNOUNCE (engine->app) and BUS_T_SETUP_REQUEST
  * (app->engine), see bus_setup_announce_t / bus_setup_request_t.
  *
+ * v5.3 change: SETUP_REQUEST may carry optional TRAILING TLVs after the
+ * fixed 80-byte v5.2 body — sealed WiFi credentials for the engine
+ * (wifi_ssid/wifi_pass, AES-256-GCM under the setup K_aes), see the
+ * "v5.3 setup TLVs" block below. Trailing + optional keeps both old
+ * directions parseable: a v5.2 engine ignores the bytes after 80, and
+ * a v5.3 engine pairs an old app that sends none (stays offline —
+ * honest degradation, unchanged from v5.2).
+ *
+ * v5.3 relay note (no wire change): the §10 WS event payload carries
+ * only the alarm id, so the C61 relays EVENT frames with flags=0 and
+ * empty date/occ. The P4 back-fills require_exit AND the occurrence
+ * date from its row cache (bus_client.c BUS_T_EVENT) — the same
+ * authority the alarm engine reads (§18.3) — so a relayed ring keys
+ * into the escalation dedup exactly like a locally-originated one;
+ * wire fields keep precedence when the server grows them. occ stays
+ * empty on the P4: it is an HMAC under K_c2u (C61-only, §18.2), no
+ * P4 consumer reads it, and the dedup/exit-proof match key on
+ * (alm, date).
+ *
  * "RPC: versioned framed messages over UART (>= 2 Mbaud; SDIO for
  *  headroom). Sketch: engine -> app : CONFIG_VER(ep), ROWS_BATCH
  *  (plaintext rows), EVENT(ring/silenced/snoozed), PRESENCE, TIME,
@@ -59,7 +78,10 @@ extern "C" {
 #define BUS_T_OTA_BEGIN    0x84             // u32 total_len, u8 slot
 #define BUS_T_OTA_COMMIT   0x85             // empty
 #define BUS_T_SAS_CONFIRM  0x86             // u8 ok
-#define BUS_T_SETUP_REQUEST 0x87            // bus_setup_request_t (v5.2)
+#define BUS_T_SETUP_REQUEST 0x87            // bus_setup_request_t (v5.2) + optional wifi TLVs (v5.3)
+/* engine -> app, protocol v5.4 (OTA updates; see the v5.4 block below) */
+#define BUS_T_OTA_KEY   0x0B             // bus_ota_key_t (Ed25519 verify key provisioning)
+#define BUS_T_OTA_AVAIL 0x0C             // u32 ver LE (Worker offers an update)
 
 /* --- X25519 setup channel (protocol v5.2 bootstrap) ---------------------
  *
@@ -96,6 +118,44 @@ extern "C" {
  * re-installs the very same key, and a stale one fails the MAC.
  */
 
+/* --- OTA updates (protocol v5.4) ----------------------------------------
+ *
+ * Spec: "Clock can be updated via OTA, keys are retained across
+ * firmware versions." Two new engine->app frames (the app->engine
+ * OTA_BEGIN/OTA_COMMIT ids stay reserved for the future bus-streaming
+ * download path, §18.4):
+ *
+ *   BUS_T_OTA_KEY   0x0B  bus_ota_key_t — Ed25519 verify-key provisioning
+ *   BUS_T_OTA_AVAIL 0x0C  u32 ver LE    — Worker offers update (ver > 0)
+ *
+ * Key provisioning MAC (mirrors the v5.2/v5.3 setup derivation):
+ *   K_ota_bus = HKDF-SHA256(ikm=X25519 shared, salt=n1||n2,
+ *                           info="clock-v5/ota/bus")
+ * derived at pairing on BOTH sides alongside K_aes/K_auth — engine:
+ * setup_channel_on_request stores it in NVS "clock"/"ota_bus"; P4:
+ * setup_channel_on_announce passes it to ota_update_enroll_bus_mac()
+ * (NVS "otakey"/"busmac"). The P4 keeps exactly ONE secret from the
+ * pairing — the OTA bus MAC guarding only these control frames
+ * (§18.2 "P4 holds no [sync] keys" is untouched).
+ *
+ * The engine cannot know whether the P4 already has a key installed,
+ * so the frame carries BOTH domain proofs and the P4 checks the one
+ * matching its state (it alone enforces the sticky rule):
+ *   first install: hmac_set = HMAC-SHA256(K_ota_bus, "otakey"||pub)
+ *   rotation:      hmac_rot = HMAC-SHA256(K_ota_bus, "otakey-rot"||pub)
+ * A later frame can only replace an installed key with a VALID
+ * hmac_rot; a replayed first-install frame can never rotate. The
+ * rotation MAC cannot bind the current key bytes because the relaying
+ * engine never learns the installed key — domain separation is the
+ * strongest proof that crosses the bus. A failed MAC is dropped
+ * without acknowledgement (T2 posture, like a failed SETUP_REQUEST).
+ */
+typedef struct __attribute__((packed)) {
+    uint8_t pub[32];       /* new Ed25519 verify key (raw 32B) */
+    uint8_t hmac_set[32];  /* HMAC-SHA256(K_ota_bus, "otakey"||pub) */
+    uint8_t hmac_rot[32];  /* HMAC-SHA256(K_ota_bus, "otakey-rot"||pub) */
+} bus_ota_key_t;
+
 typedef struct __attribute__((packed)) {
     uint8_t pub[32];    /* C61 static X25519 public key (Montgomery
                          * u-coordinate, little-endian, 32B) */
@@ -108,7 +168,57 @@ typedef struct __attribute__((packed)) {
     uint8_t pub[32];    /* P4 ephemeral X25519 public key */
     uint8_t nonce[16];  /* n2: P4 nonce, fresh per request */
     uint8_t hmac[32];   /* HMAC-SHA256(K_hmac, n1||n2) key confirmation */
-} bus_setup_request_t;
+} bus_setup_request_t;   /* exactly 80 bytes — v5.3 TLVs may follow */
+
+/* --- v5.3 setup TLVs: WiFi provisioning over SETUP_REQUEST ---------------
+ *
+ * Problem (WORKLOG top open item): v5.2 pairing delivers the sync keys
+ * but NOT the WiFi credentials, so a fresh engine pairs and then stays
+ * offline — net_client.c reads NVS "clock"/wifi_ssid+wifi_pass and
+ * nothing ever wrote them. v5.3 appends OPTIONAL TLVs after the 80-byte
+ * v5.2 body:
+ *
+ *   TLV: type u8 | len u8 | value[len]
+ *   0x01 WIFI_SSID: value = nonce(12) || AES-256-GCM_{K_aes}(ssid)[ct||tag(16)]
+ *   0x02 WIFI_PASS: value = nonce(12) || AES-256-GCM_{K_aes}(pass)[ct||tag(16)]
+ *
+ * ssid <= 32 bytes, pass <= 64 bytes (length-prefixed by the TLV len:
+ * len = 12 + pt_len + 16, so 28..60 / 28..92). K_aes is the SAME HKDF
+ * output the engine installs as AES1 — only the engine that completed
+ * the X25519+HMAC handshake can unseal. GCM AAD = n1||n2 (binds the
+ * sealed creds to this pairing session, mirroring the HKDF salt; the
+ * 12-byte nonce is fresh per seal). The SSID/pass are user PII: they
+ * MUST NOT cross the UART/QR paths plaintext — hence AES-GCM, while
+ * the v5.2 announce/request bodies stay exactly as they were (the QR
+ * password remains out-of-channel by design).
+ *
+ * Parser rules (engine, setup_channel.c): the fixed body always comes
+ * first; TLVs are walked with bus_setup_tlv_next(); unknown types are
+ * SKIPPED (self-describing length, forward tolerant); a malformed
+ * stream stops the walk; a failed GCM tag drops the credentials but
+ * NOT the pairing (the HMAC proof already validated the requester). */
+#define BUS_SETUP_TLV_WIFI_SSID 0x01
+#define BUS_SETUP_TLV_WIFI_PASS 0x02
+#define BUS_SETUP_WIFI_SSID_MAX 32
+#define BUS_SETUP_WIFI_PASS_MAX 64
+/* worst-case TLV area on a v5.3 request:
+ * 2+(12+32+16) + 2+(12+64+16) = 156 bytes after the 80-byte body */
+#define BUS_SETUP_TLV_AREA_MAX \
+    (2 + 12 + BUS_SETUP_WIFI_SSID_MAX + 16 + 2 + 12 + BUS_SETUP_WIFI_PASS_MAX + 16)
+
+/* Append one TLV (type | len | value) to out. Returns bytes written
+ * (2 + value_len), 0 if it does not fit in cap. Pure framing — no
+ * crypto here; callers seal the value first. */
+size_t bus_setup_tlv_encode(uint8_t type, const uint8_t *value,
+                            uint8_t value_len, uint8_t *out, size_t cap);
+
+/* Walk a TLV stream: reads the TLV at buf[*off], sets *value to point
+ * INTO buf (value_len bytes), advances *off past the whole TLV.
+ * Returns 0 on success, -1 on a malformed/truncated stream (*off left
+ * untouched). A zero value_len is legal (empty plaintext). */
+int bus_setup_tlv_next(const uint8_t *buf, size_t len, size_t *off,
+                       uint8_t *type, const uint8_t **value,
+                       uint8_t *value_len);
 
 /* QR payload format (P4-renders, phone-scans, out-of-channel, NOT
  * encrypted):  "shclock1|" <32-char base32 password> "|" <64-char hex

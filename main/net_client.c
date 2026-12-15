@@ -71,17 +71,20 @@ static esp_err_t wifi_start(void)
 
     /* Credentials: NVS "clock/wifi_ssid" + "clock/wifi_pass". The
      * v5.2 X25519 pairing delivers the sync keys, NOT the WiFi
-     * credentials — those arrive post-pairing over the secure WS
-     * channel (§10 payload growth: top open item, see WORKLOG). */
+     * credentials — those arrive at pairing via the v5.3 SETUP_REQUEST
+     * TLVs (see setup_channel.c). */
     nvs_handle_t h;
     if (nvs_open("clock", NVS_READONLY, &h) != ESP_OK) {
         ESP_LOGW(TAG, "no wifi creds in NVS — engine offline until provisioned");
         return ESP_OK;   /* nothing was opened: nothing to close */
     }
     char ssid[33] = { 0 }, pass[65] = { 0 };
-    size_t l = sizeof(ssid) - 1;
+    /* nvs_get_str needs the FULL buffer size (incl. NUL): an
+     * exactly-32-char SSID / 64-char pass otherwise fails with
+     * INVALID_LENGTH and the engine stays silently offline. */
+    size_t l = sizeof(ssid);
     nvs_get_str(h, "wifi_ssid", ssid, &l);
-    l = sizeof(pass) - 1;
+    l = sizeof(pass);
     nvs_get_str(h, "wifi_pass", pass, &l);
     nvs_close(h);
     if (!ssid[0]) {
@@ -250,6 +253,11 @@ static void net_task(void *arg)
         if (net_get("/config", cfg, sizeof(cfg) - 1, &clen) == ESP_OK) {
             extern void net_config_ingest(const char *cfg, size_t len);
             net_config_ingest(cfg, clen);
+            /* v5.4: the same /config body may carry OTA material
+             * ("otapub" hex key from the phone app, "ota_ver" offer);
+             * ota_engine.c relays it to the P4 over the bus. */
+            extern void ota_engine_config_relay(const char *cfg, size_t len);
+            ota_engine_config_relay(cfg, clen);
         } else {
             /* backoff with jitter (30 -> 600s) */
             int jitter = esp_random() % 30;

@@ -86,6 +86,11 @@ static void build_alarm_banner(void)
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_all(row, 4, 0);
     lv_obj_set_style_border_width(row, 0, 0);
+    /* Transparent row container: the default theme would otherwise
+     * paint its white card bg here — a light 648x56 frame plus an
+     * 11px seam between the two buttons inside the dark banner. The
+     * banner's own surface shows through instead. */
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
 
     lv_obj_t *btn_silence = lv_button_create(row);
     lv_obj_set_flex_grow(btn_silence, 1);
@@ -186,6 +191,20 @@ void ui_view_attach_gesture(lv_obj_t *screen)
     lv_obj_add_event_cb(screen, view_gesture_cb, LV_EVENT_GESTURE, NULL);
 }
 
+/* Set label to the current wall time (HH:MM:SS). Used by the 1 Hz tick
+ * AND by build_face() so a face rebuilt on a mode change never flashes
+ * the "00:00:00" placeholder for up to 1 s (same ordering-fix pattern
+ * as the ALARM banner visibility block at the bottom of the tick). */
+static void time_label_set_now(lv_obj_t *label)
+{
+    time_t local = clock_time_epoch() + clock_time_tz_offset();
+    struct tm tmv;
+    localtime_r(&local, &tmv);
+    char buf[16];
+    strftime(buf, sizeof(buf), "%H:%M:%S", &tmv);
+    lv_label_set_text(label, buf);
+}
+
 static void build_face(void)
 {
 #if CONFIG_CLOCK_GLT_WALLPAPER
@@ -234,11 +253,13 @@ static void build_face(void)
     }
 #endif
 
-    /* Time: HH:MM:SS, display-large. */
+    /* Time: HH:MM:SS, display-large. Seeded from the CURRENT time (not
+     * a placeholder) — build_face() runs mid-tick on mode changes and
+     * the next 1 Hz update may be up to 1 s away. */
     time_label = lv_label_create(scr);
     ui_style_time_label(time_label);
     lv_obj_align(time_label, LV_ALIGN_CENTER, 0, -40);
-    lv_label_set_text(time_label, "00:00:00");
+    time_label_set_now(time_label);
 
     /* Sensor chips, right-hand corner column: CO2, HR, temp, humidity. */
     for (int i = 0; i < 4; i++) {
@@ -270,12 +291,7 @@ void ui_clock_face_tick(void)
     if (!time_label) {
         return;
     }
-    time_t local = clock_time_epoch() + clock_time_tz_offset();
-    struct tm tmv;
-    localtime_r(&local, &tmv);
-    char buf[16];
-    strftime(buf, sizeof(buf), "%H:%M:%S", &tmv);
-    lv_label_set_text(time_label, buf);
+    time_label_set_now(time_label);
 
     clock_sensors_t sn;
     clock_sensors_load(&sn);

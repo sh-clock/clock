@@ -684,3 +684,58 @@ rejects non-indexed primitives (our asset is indexed; documented).
 Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS +
 PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA
 WORKLOG + RECLONE.
+
+## Session 10 (2026-12-15) — full recovery + OTA module + 8 UI defects fixed + VLM-audited
+
+Sandbox recycled AGAIN mid-work: repos/clock restored to a stale
+mid-session-8 snapshot (HEAD 572d5a7) while origin had 2c91298 — the
+entire last session's 4-agent work (OTA module + WiFi TLVs + date
+back-fill) was uncommitted and LOST. Partial rescue: the OTA agent had
+saved download/ota_session/ota_changes.diff (all TRACKED-file changes
+of all 3 code agents) — re-applied cleanly (excluded 2 binary hunks).
+Untracked files (ota_update.c/h, third_party/ed25519) recreated.
+
+1. RE-APPLIED v5.3+v5.4+date/occ diff (20 files, markers verified:
+   BUS_T_OTA_KEY x2, tlv_encode, date_packed x4).
+2. OTA Ed25519 module RECREATED by agent (contract taken from the
+   applied wiring): orlp/ed25519 verify-only subset vendored verbatim
+   (zlib; 5 .c + headers; CMakeLists manifest matches), ota_update.c
+   ~590 LOC (Kconfig NVS seed "otakey"/"pub", sticky HMAC install/
+   rotate rule under K_ota_bus, downgrade guard, begin->perform->mmap
+   verify->finish, abort on any failure, own task so bus rx never
+   blocks), enrollment wired BOTH sides (setup_channel_on_announce ->
+   ota_update_enroll_bus_mac; engine stores NVS clock/ota_bus;
+   INFO_OTA "clock-v5/ota/bus"). Host selftest PASS x2 (RFC 8032
+   §7.1 vectors 1-3 + tampered + python-cryptography 256KiB image).
+   Fixed ota_engine.c:107 sscanf scanset escape lost in the diff
+   (engine-only syntax error, p4 build never saw it).
+3. Audit agent (read-only, harsh) verified the re-assembled tree:
+   TLV math, frame ids, crypto nonces/AAD, NVS keys, cross-file
+   symbols, partitions arithmetic, CMake branch split — all OK;
+   round-trip host test PASS. Found: D1 K_ota_bus never derived (fixed
+   by the OTA agent per contract), D2 net_client.c sizeof-1 NVS
+   capacity (32-char SSID / 64-char pass silently offline), D4
+   ws_frame_build ignored cap -> 67-byte stack overflow in the C61
+   exit-proof flush (out[42] receives 109). D2+D4 FIXED (scripts/
+   fix_d2d4.py) + stale net_client comment refreshed. D3 resolved by
+   design (idempotent lazy init on every ota_update entry point).
+4. All 8 VLM-audit UI defects FIXED by agent + PIL-verified:
+   settings flex layout (8 rows now visible), calendar 720x420 +
+   legible title + 3 seeded events, chip/banner borders 0 (2160 ->
+   0 gray px), stale 00:00:00 on rebuild (time_label_set_now helper),
+   ui_theme_apply on calendar+settings screens, alarm banner seam
+   (5682 white px -> 0), statusbar red bg -> gray, harness gaps G1-G3
+   closed (calendar rows seeded, unpaired pairing panel renders,
+   ALARM:07:00). LVGL 9.6.0 re-vendored to managed_components
+   (sandbox had wiped it). QR in harness: NOT possible (lv_qrcode
+   depends on libs/qrcodegen which the harness excludes — documented
+   graceful no-QR path verified).
+5. VLM RE-AUDIT (independent agent, z-ai vision + PIL adjudication):
+   ALL 6 screenshots PASS, all 8 defects pixel-verified GONE, no new
+   defects; 12 VLM false positives discarded with evidence.
+6. BUILDS: p4/c61/s3/s3hw ALL rc=0 on the final tree (incl. D2/D4
+   fixes). Host selftests: bus round-trip PASS, ota ed25519 PASS.
+
+Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS +
+PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA
+WORKLOG + RECLONE.
