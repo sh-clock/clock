@@ -1018,6 +1018,20 @@ CONFIG_CLOCK_S3_LCD_RST=14
 CONFIG_CLOCK_S3_LCD_BL=15
 # default:
 CONFIG_CLOCK_S3_LCD_SPI_HZ=40000000
+# default:
+CONFIG_CLOCK_ILI_MADCTL=0x48
+# default:
+CONFIG_CLOCK_ILI_BGR=y
+# default:
+CONFIG_CLOCK_ILI_INVON=y
+# default:
+CONFIG_CLOCK_ILI_XOFF=0
+# default:
+CONFIG_CLOCK_ILI_YOFF=0
+# default:
+# CONFIG_CLOCK_ILI_SWAP_XY is not set
+# default:
+# CONFIG_CLOCK_ILI_BOOT_TESTPATTERN is not set
 # end of S3 LCD (MSP3520/ILI9488)
 # end of Clock configuration
 

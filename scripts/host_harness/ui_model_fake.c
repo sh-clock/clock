@@ -198,3 +198,44 @@ void harness_set_fake_cal(void)
 bool alarm_is_active(void) { return s_alarm_active; }
 void alarm_user_silence(void) { s_alarm_active = false; }
 void alarm_user_snooze(uint16_t minutes) { (void)minutes; s_alarm_active = false; }
+
+/* ---- setup-channel announce fake (pairing QR material) ----
+ *
+ * Mirrors what setup_channel.c does when the C61's SETUP_ANNOUNCE
+ * lands (setup_channel_on_announce): it fills s_qr with
+ * "shclock1|<pass32>|<pub64hex>" and s_pass_ui with the 32-char
+ * base32 password, then ui_notify(1) feeds both to
+ * ui_settings_setup_update(1, s_qr, s_pass_ui) — the QR encodes
+ * password AND pubkey (one 106-char payload), the pass is also shown
+ * as text. The construction below is byte-identical to
+ * setup_channel.c (snprintf + lowercase-hex loop at offset 42), run
+ * on a real bus_setup_announce_t shape (pub[32] + pass[33]; the real
+ * code drops an announce whose strnlen(pass) != 32). Fixed values so
+ * the harness snap is reproducible: a base32(20B)-shaped 32-char
+ * password and a static X25519-looking pubkey. */
+#include "bus_proto.h"
+
+void harness_setup_fake_announce(char qr[128], char pass[33])
+{
+    static const char fake_pass[33] = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    static const uint8_t fake_pub[32] = {
+        0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18,
+        0x29, 0x3a, 0x4b, 0x5c, 0x6d, 0x7e, 0x8f, 0x90,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+    };
+    bus_setup_announce_t a;
+    memset(&a, 0, sizeof(a));
+    memcpy(a.pub, fake_pub, 32);
+    memcpy(a.pass, fake_pass, sizeof(a.pass));   /* 32 chars + NUL */
+
+    /* same construction as setup_channel.c's on_announce */
+    snprintf(qr, 128, "%s|%.32s|", BUS_SETUP_QR_PREFIX, a.pass);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        qr[42 + i * 2]     = hex[a.pub[i] >> 4];
+        qr[42 + i * 2 + 1] = hex[a.pub[i] & 0xF];
+    }
+    qr[42 + 64] = '\0';   /* explicit: do not rely on BSS zero-init */
+    snprintf(pass, 33, "%.32s", a.pass);
+}

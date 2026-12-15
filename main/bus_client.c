@@ -224,9 +224,13 @@ static void handle_frame(const bus_frame_t *f)
 #endif
         break;
     case BUS_T_OTA_KEY:
-        /* v5.4: HMAC-authenticated Ed25519 verify-key provisioning
+        /* v5.4/v5.5: HMAC-authenticated Ed25519 verify-key provisioning
          * (engine relays what the paired phone published; the P4
-         * enforces the sticky rule inside ota_update.c). */
+         * enforces the sticky rule + monotonic epoch inside
+         * ota_update.c). Size check follows the v5.5 struct (100 bytes,
+         * epoch appended): a stale v5.4 engine's 96-byte frame fails
+         * here and is dropped — its MACs do not cover an epoch, so it
+         * could never verify anyway. */
         if (f->len >= sizeof(bus_ota_key_t)) {
             bus_ota_key_t k;
             memcpy(&k, f->body, sizeof(k));
@@ -234,12 +238,13 @@ static void handle_frame(const bus_frame_t *f)
         }
         break;
     case BUS_T_OTA_AVAIL:
-        /* v5.4: the Worker offers an update (u32 ver LE > 0). */
-        if (f->len >= 4) {
-            uint32_t ver = f->body[0] | ((uint32_t)f->body[1] << 8) |
-                           ((uint32_t)f->body[2] << 16) |
-                           ((uint32_t)f->body[3] << 24);
-            ota_update_on_avail(ver);
+        /* v5.5: MACed update offer (bus_ota_avail_t = ver + HMAC under
+         * K_ota_bus; a v5.4 4-byte body fails the size check and is
+         * dropped). ota_update.c verifies the MAC before acting. */
+        if (f->len >= sizeof(bus_ota_avail_t)) {
+            bus_ota_avail_t a;
+            memcpy(&a, f->body, sizeof(a));
+            ota_update_on_avail(&a);
         }
         break;
     default:

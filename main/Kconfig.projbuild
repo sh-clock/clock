@@ -192,6 +192,103 @@ menu "Clock configuration"
             default 40000000
             help
                 SPI clock is 40mhz (s3 only)
+
+        config CLOCK_ILI_MADCTL
+            hex "ILI9488 MADCTL base value (rotation/mirror/scan bits)"
+            range 0x00 0xFF
+            default 0x48
+            help
+                Base value (hex, 0x00-0xFF) written to the ILI9488 memory
+                access control register (0x36) at init. Bits: MY 0x80
+                (flip Y), MX 0x40 (flip X), MV 0x20 (swap X/Y), ML 0x10
+                (bottom-up line order), BGR 0x08 (colour order), MH 0x04
+                (right-to-left refresh). Default 0x48 = MX + BGR, the
+                value the bring-up driver was written against.
+
+                Precedence: the BGR (0x08) and MV (0x20) bits of the
+                final register value always come from CLOCK_ILI_BGR and
+                CLOCK_ILI_SWAP_XY - those two bools override the
+                corresponding bits of this base value. All other bits
+                are used exactly as written here.
+
+                On-panel symptoms of a wrong value: image mirrored
+                left/right -> wrong MX; upside down -> wrong MY; scan
+                direction odd -> MH/ML. Enable
+                CLOCK_ILI_BOOT_TESTPATTERN to see each change instantly.
+
+        config CLOCK_ILI_BGR
+            bool "ILI9488 BGR colour order bit (owns MADCTL bit 0x08)"
+            default y
+            help
+                Set = BGR panel colour order (typical MSP3520/ILI9488
+                module), clear = RGB. The 0x08 bit of the final MADCTL
+                always comes from this option; it overrides that bit of
+                CLOCK_ILI_MADCTL. Wrong value on-panel: red and blue
+                swap - red text looks blue, and the boot test pattern's
+                red and blue corners trade places.
+
+        config CLOCK_ILI_INVON
+            bool "ILI9488 INVON (invert display) in the init sequence"
+            default y
+            help
+                Sends INVON (0x21) during panel init, inverting the
+                panel's black/white polarity (typical for IPS cells).
+                Wrong value on-panel: photo-negative look - the black
+                background renders white and colours become their
+                complements (red looks cyan).
+
+        config CLOCK_ILI_XOFF
+            int "ILI9488 column address offset (px)"
+            range -100 100
+            default 0
+            help
+                Shift applied to both CASET (column window) values of
+                every draw. Some MSP3520 assemblies clip the 0-319 column
+                range differently; 0 (default) = no shift. The shifted
+                window is clamped into the native 0-319 range. Wrong
+                value on-panel: image shifted with a black stripe on one
+                side and the opposite edge cut off (the boot test
+                pattern's white border shows it directly).
+
+        config CLOCK_ILI_YOFF
+            int "ILI9488 row address offset (px)"
+            range -100 100
+            default 0
+            help
+                Shift applied to both RASET (row window) values of every
+                draw; 0 (default) = no shift, clamped into the native
+                0-479 range. Same symptom as CLOCK_ILI_XOFF, but
+                vertical.
+
+        config CLOCK_ILI_SWAP_XY
+            bool "ILI9488 MV bit, X/Y address exchange (owns MADCTL bit 0x20)"
+            default n
+            help
+                Sets the MV bit of the final MADCTL: the panel exchanges
+                row/column addressing. This option owns that bit; it
+                overrides the 0x20 bit of CLOCK_ILI_MADCTL. Default n -
+                the driver's software pipeline fills the panel through
+                portrait 320x480 windows. Enabling it is a diagnostic
+                probe for panels whose scan is wired landscape: expect a
+                rotated/garbled image, which identifies how the module's
+                scan is actually driven.
+
+        config CLOCK_ILI_BOOT_TESTPATTERN
+            bool "Draw a boot test pattern before LVGL starts"
+            default n
+            help
+                After panel init (MADCTL/INVON applied), clear the
+                native panel to black, draw a 1px white border and 16px
+                corner markers - red top-left, green top-right, blue
+                bottom-left, white bottom-right - in the panel's own
+                (native 320x480, no LVGL rotation) frame, hold ~2 s,
+                then let LVGL overwrite it. Read it like this: red
+                corner not at physical top-left -> mirror/rotation
+                (CLOCK_ILI_MADCTL MX/MY); red and blue corners swapped
+                -> CLOCK_ILI_BGR; background renders white ->
+                CLOCK_ILI_INVON wrong; border clipped on one edge /
+                black stripe -> CLOCK_ILI_XOFF / CLOCK_ILI_YOFF wrong.
+                Compiled out entirely when off (zero cost).
     endmenu
 
 endmenu

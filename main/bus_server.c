@@ -243,13 +243,12 @@ void bus_server_ota_key(const bus_ota_key_t *k)
     send_frame(BUS_T_OTA_KEY, (const uint8_t *)k, sizeof(*k));
 }
 
-void bus_server_ota_avail(uint32_t ver)
+/* v5.5: the offer body is ver + HMAC under K_ota_bus (bus_ota_avail_t,
+ * sealed by ota_engine.c) — the sender stays crypto-free, mirroring
+ * bus_server_ota_key. */
+void bus_server_ota_avail(const bus_ota_avail_t *a)
 {
-    uint8_t body[4] = {
-        (uint8_t)(ver), (uint8_t)(ver >> 8),
-        (uint8_t)(ver >> 16), (uint8_t)(ver >> 24)
-    };
-    send_frame(BUS_T_OTA_AVAIL, body, 4);
+    send_frame(BUS_T_OTA_AVAIL, (const uint8_t *)a, sizeof(*a));
 }
 
 void bus_server_event(uint8_t kind, const char *alm, const char *date,

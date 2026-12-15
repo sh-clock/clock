@@ -24,9 +24,11 @@ bool bus_server_radios_suspended(void);
 /* v5.2 setup channel: announce the C61 X25519 identity while
  * unprovisioned (setup_channel.c owns the cadence). */
 void bus_server_setup_announce(const bus_setup_announce_t *a);
-/* v5.4 OTA: key provisioning + update offer to the P4. */
+/* v5.4/v5.5 OTA: key provisioning + update offer to the P4. Both
+ * bodies are pre-sealed by ota_engine.c under K_ota_bus; the sender
+ * just frames them (the v5.5 offer body is bus_ota_avail_t: ver + MAC). */
 void bus_server_ota_key(const bus_ota_key_t *k);
-void bus_server_ota_avail(uint32_t ver);
+void bus_server_ota_avail(const bus_ota_avail_t *a);
 
 #ifdef __cplusplus
 }

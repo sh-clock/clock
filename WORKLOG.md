@@ -752,3 +752,50 @@ correct (AA 50 @0x8000, E9 @0x10000, 16MB pad). Suspect a
 QEMU-9.2.2/esp32s3 flash-config or MMU quirk; next session: bisect with
 a stock hello_world image on the same QEMU. Repro + artifacts:
 download/qemu_s3/ (README, flash.bin, serial log).
+
+## Session 11 (2026-12-15) — QEMU S3 BOOTS, s3hw cal knobs, QR in harness + clipped-on-device fix, OTA v5.5 security hardening
+
+1. QEMU S3 FULL-SYSTEM BOOT: ROOT CAUSE of the "Failed to verify
+   partition table" loop was OUR merge command, not QEMU: the project
+   uses CONFIG_PARTITION_TABLE_OFFSET=0x10000 (partitions.csv: nvs
+   @0x11000, otadata @0x1a000, factory @0x20000) but the merge used
+   IDF defaults (PT @0x8000, app @0x10000) — the bootloader found the
+   APP header where it expected the PT ("magic 0x6e9" = LE of E9 06).
+   Stock hello_world control on the same QEMU booted fine, proving the
+   emulator. Correct merge (offsets from build-s3/flasher_args.json +
+   ota_data_initial + truncate to 16MB) => BOOT PROOF: "Loaded app from
+   partition at offset 0x20000", "main_task: Calling app_main()",
+   "display: sim display up", "alarm engine started". Remaining (not a
+   blocker): boot stalls in bus_client_start() UART2 init under QEMU
+   (esp32s3 UART2 register model incomplete for the v6.1 driver) +
+   gltf "no mem" (no PSRAM in QEMU, degrades gracefully). Artifacts:
+   download/qemu_s3/ (flash.bin, qemu_serial.log, run_qemu.sh, README).
+2. s3hw bring-up calibration knobs (private/display_s3.inc + Kconfig):
+   CLOCK_ILI_MADCTL (hex, def 0x48), _BGR (y), _INVON (y), _XOFF/_YOFF
+   (0), _SWAP_XY (n), _BOOT_TESTPATTERN (n, corner-marker pattern).
+   Defaults reproduce prior behavior; effective values logged at init.
+3. QR IN HOST HARNESS: qrcodegen un-excluded from the harness build;
+   LV_USE_QRCODE=1; fake announce seeds the REAL 106-char payload; cv2
+   decodes the rendered QR back to the exact string. DEFECT FOUND+FIXED:
+   the 446px 32-char pass label pushed the QR past the 460px panel edge
+   (LVGL-clipped = QR invisible ON DEVICE). Fix: pass label WRAP @300px
+   — QR now at x337 inside the panel. snap_settings_qr.png captured.
+4. OTA harsh audit: D2 key-rollback replay, D3 non-hex otapub installs
+   all-zero key, D4 OTA_AVAIL unauthenticated, D5 announce stranding.
+   ALL FIXED (bus v5.5): epoch u32 appended to bus_ota_key_t (96->100B,
+   monotonic NVS counter MAC-bound into both domains, P4 refuses epoch
+   <= installed); strict isxdigit gate; bus_ota_avail_t = ver+hmac[32];
+   announce-nonce latch. Host test ota_epoch_host_test.c 22/22 PASS.
+   D1 DOCUMENTED as known gap: app-side OTA download has no network
+   (C61 owns radio; §18.4 BUS_T_OTA_BLOCK bus-streaming not built) —
+   on real P4/S3hw HW offers fail closed at manifest fetch until then.
+5. Vendored ed25519 re-verified BYTE-IDENTICAL to orlp/ed25519 master.
+   LVGL 9.6.0 tarball in managed_components breaks IDF's integrity
+   check (.component_hash) — harness uses the component-manager cache;
+   IDF builds must delete managed_components/lvgl__lvgl + dependencies.lock.
+6. BUILDS: all 4 targets rc=0 on the final tree; harness PNG set
+   refreshed in download/.
+
+Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS +
+PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA
+WORKLOG + RECLONE.

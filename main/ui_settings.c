@@ -201,7 +201,13 @@ void ui_settings_init(void)
         lv_label_set_text(s_setup_status, "Waiting for engine...");
         s_setup_pass = lv_label_create(col);
         lv_label_set_text(s_setup_pass, "");
-        lv_obj_set_style_text_font(s_setup_pass, &lv_font_montserrat_20, 0);
+        /* Real announce pass is a 32-char base32 string: at montserrat_20
+         * it measures ~446 px, which overflows the 428 px inner panel and
+         * pushes the QR past the panel edge where LVGL clips it (the QR
+         * must be visible unscrolled — it is the out-of-channel pairing
+         * artifact). Wrap at 300 px so it stays beside the 100 px QR. */
+        lv_label_set_long_mode(s_setup_pass, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(s_setup_pass, 300);
 #if LV_USE_QRCODE
         s_setup_qr = lv_qrcode_create(row2);
         lv_qrcode_set_size(s_setup_qr, 100);

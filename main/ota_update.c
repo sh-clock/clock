@@ -1,9 +1,18 @@
 /*
- * ota_update.c — P4-side v5.4 OTA update: HMAC-authenticated Ed25519
- * verify-key provisioning + Ed25519-verified A/B slot update
- * (bus_proto.h "OTA updates (protocol v5.4)"; §18.4: the APP owns the
- * key, verifies the signature and writes the image — the engine only
- * relays).
+ * ota_update.c — P4-side v5.4/v5.5 OTA update: HMAC-authenticated
+ * Ed25519 verify-key provisioning + Ed25519-verified A/B slot update
+ * (bus_proto.h "OTA updates (protocol v5.4, extended in v5.5)";
+ * §18.4: the APP owns the key, verifies the signature and writes the
+ * image — the engine only relays).
+ *
+ * v5.5 (D2/D4 audit fixes): key frames are epoch-monotonic — the P4
+ * keeps NVS "otakey"/"epoch" and refuses any frame whose epoch is not
+ * STRICTLY greater (fresh device: installed 0, so the first install
+ * needs epoch >= 1), both for install and rotation, BEFORE any MAC
+ * check; the epoch is MAC-bound in both domain proofs, so a replayed
+ * frame can never roll the key back. Update offers (BUS_T_OTA_AVAIL)
+ * arrive as bus_ota_avail_t and the offer version is verified under
+ * K_ota_bus ("otaavail"||ver_le(4)) before it is acted on.
  *
  * Crypto policy (no custom math):
  *   - HMAC-SHA256 under K_ota_bus via PSA (psa_import_key +
@@ -58,6 +67,7 @@ static volatile bool s_ota_busy;
 #define NVS_PUB    "pub"      /* 32B blob: installed Ed25519 verify key */
 #define NVS_BUSMAC "busmac"   /* 32B blob: K_ota_bus (v5.4 pairing) */
 #define NVS_VER    "ver"      /* u32: installed image version */
+#define NVS_EPOCH  "epoch"    /* u32: installed key epoch (v5.5, D2) */
 
 #ifndef CONFIG_CLOCK_OTA_URL_BASE
 #define CONFIG_CLOCK_OTA_URL_BASE "https://clock.example.workers.dev/ota"
@@ -211,7 +221,7 @@ void ota_update_boot_ok(void)
     }
 }
 
-/* ---- v5.4 verify-key provisioning (BUS_T_OTA_KEY) ---------------------- */
+/* ---- v5.4/v5.5 verify-key provisioning (BUS_T_OTA_KEY) ----------------- */
 
 void ota_update_on_key_frame(const bus_ota_key_t *f)
 {
@@ -224,33 +234,55 @@ void ota_update_on_key_frame(const bus_ota_key_t *f)
         return;
     }
 
+    /* v5.5 (D2): monotonic epoch gate FIRST, before any crypto — a
+     * frame that is not strictly newer than the installed epoch is a
+     * replay/reorder and is refused no matter which valid MAC it
+     * carries (the pre-v5.5 engine sealed BOTH domains on every
+     * frame, so a replayed first-install frame used to pass the
+     * rotation check and roll the key back). Fresh device: installed
+     * epoch reads 0, so the first install needs epoch >= 1. */
+    uint32_t installed_epoch = 0;
+    (void)nvs_read_u32(NVS_EPOCH, &installed_epoch);
+    if (!bus_ota_epoch_ok(installed_epoch, f->epoch)) {
+        ESP_LOGW(TAG, "OTA_KEY epoch %u <= installed %u — replay/stale, "
+                 "dropped, no ack", (unsigned)f->epoch,
+                 (unsigned)installed_epoch);
+        return;
+    }
+
     /* The P4 alone enforces the sticky rule: it checks the domain
-     * proof matching ITS install state (bus_proto.h v5.4). */
+     * proof matching ITS install state (bus_proto.h v5.5); both
+     * proofs MAC-bind the epoch. */
     uint8_t cur[32];
     bool have = nvs_read_blob32(NVS_PUB, cur);
-    uint8_t msg[10 + 32];
+    uint8_t msg[10 + 4 + 32];
     if (!have) {
-        memcpy(msg, "otakey", 6);
-        memcpy(msg + 6, f->pub, 32);
-        if (hmac_verify(k_bus, msg, 6 + 32, f->hmac_set) != PSA_SUCCESS) {
+        size_t mlen = bus_ota_key_mac_msg(msg, "otakey", 6, f->epoch, f->pub);
+        if (hmac_verify(k_bus, msg, mlen, f->hmac_set) != PSA_SUCCESS) {
             ESP_LOGW(TAG, "OTA_KEY MAC mismatch (install) — dropped, no ack");
             return;
         }
     } else {
-        memcpy(msg, "otakey-rot", 10);
-        memcpy(msg + 10, f->pub, 32);
-        if (hmac_verify(k_bus, msg, 10 + 32, f->hmac_rot) != PSA_SUCCESS) {
+        size_t mlen = bus_ota_key_mac_msg(msg, "otakey-rot", 10,
+                                          f->epoch, f->pub);
+        if (hmac_verify(k_bus, msg, mlen, f->hmac_rot) != PSA_SUCCESS) {
             ESP_LOGW(TAG, "OTA_KEY MAC mismatch (rotation) — dropped, no ack");
             return;
         }
     }
 
+    /* Install the key AND its epoch under ONE commit (NVS buffers the
+     * sets; a crash before commit persists neither), so the gate and
+     * the key it guards can never disagree. */
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
         ESP_LOGE(TAG, "otakey NVS open failed — key not stored");
         return;
     }
     esp_err_t e = nvs_set_blob(h, NVS_PUB, f->pub, 32);
+    if (e == ESP_OK) {
+        e = nvs_set_u32(h, NVS_EPOCH, f->epoch);
+    }
     if (e == ESP_OK) {
         e = nvs_commit(h);
     }
@@ -259,8 +291,9 @@ void ota_update_on_key_frame(const bus_ota_key_t *f)
         ESP_LOGE(TAG, "OTA key NVS write failed: %d", e);
         return;
     }
-    ESP_LOGI(TAG, "OTA verify key %s (v5.4, HMAC proof valid)",
-             have ? "rotated" : "installed");
+    ESP_LOGI(TAG, "OTA verify key %s (v5.5, epoch %u > %u, HMAC proof "
+             "valid)", have ? "rotated" : "installed", (unsigned)f->epoch,
+             (unsigned)installed_epoch);
 }
 
 void ota_update_enroll_bus_mac(const uint8_t k_ota_bus[32])
@@ -561,9 +594,29 @@ done:
     vTaskDelete(NULL);
 }
 
-void ota_update_on_avail(uint32_t ver)
+void ota_update_on_avail(const bus_ota_avail_t *a)
 {
     ota_ensure_init();
+
+    /* v5.5 (D4): the offer version is now MAC-covered — verify under
+     * K_ota_bus ("otaavail"||ver_le(4), bus_proto.h) BEFORE acting on
+     * it. Until v5.5 the ver u32 crossed the bus unauthenticated while
+     * the docs claimed MAC coverage; any unauthenticated offer (and
+     * any v5.4-era 4-byte body, which fails the bus_client size check)
+     * is dropped without acknowledgement. */
+    uint8_t k_bus[32];
+    if (!nvs_read_blob32(NVS_BUSMAC, k_bus)) {
+        ESP_LOGW(TAG, "OTA_AVAIL dropped: K_ota_bus not enrolled "
+                 "(pairing not complete)");
+        return;
+    }
+    uint8_t msg[12];
+    size_t mlen = bus_ota_avail_mac_msg(msg, a->ver);
+    if (hmac_verify(k_bus, msg, mlen, a->hmac) != PSA_SUCCESS) {
+        ESP_LOGW(TAG, "OTA_AVAIL MAC mismatch — dropped, no ack");
+        return;
+    }
+    uint32_t ver = a->ver;
 
     uint32_t installed = 0;
     (void)nvs_read_u32(NVS_VER, &installed);

@@ -23,9 +23,13 @@
  * buffer), so this driver software-rotates each strip into a native
  * staging buffer — the same thing esp_lvgl_port's SPI flush does.
  *
- * On-hw calibration knobs: MADCTL (0x48), INVON (0x21) and the LVGL
- * rotation direction (90 vs 270) define the final orientation — see
- * the init sequence below. The 40 MHz SPI clock is user-pinned
+ * On-hw calibration knobs: the panel bring-up values - MADCTL (the
+ * BGR and MV bits included), INVON and the CASET/RASET offsets - are
+ * Kconfig options (CLOCK_ILI_*) applied at init. Defaults reproduce
+ * the original hand-written MADCTL 0x48 + INVON sequence exactly, so
+ * nothing changes unless they are tuned. The LVGL rotation direction
+ * (90 vs 270) remains the one code-level orientation knob (s3_flush /
+ * lv_display_set_rotation below). The 40 MHz SPI clock is user-pinned
  * (CLOCK_S3_LCD_SPI_HZ).
  *
  * SPDX-License-Identifier: GPL-3.0
@@ -54,6 +58,37 @@
 #define ILI9488_RASET    0x2B
 #define ILI9488_RAMWR    0x2C
 
+/* ---- On-hw calibration knobs (Kconfig CLOCK_ILI_*, all defaults =
+ * the original hand-written sequence) ----
+ * Effective MADCTL = CLOCK_ILI_MADCTL with the BGR (0x08) and MV
+ * (0x20) bits REPLACED by CLOCK_ILI_BGR / CLOCK_ILI_SWAP_XY: the two
+ * bools own their bits outright, so no base value can fight them
+ * (precedence is unambiguous). Default 0x48 + BGR on + swap off
+ * evaluates to the original 0x48. */
+#if CONFIG_CLOCK_ILI_BGR
+#define S3_LCD_BGR_BIT   0x08
+#else
+#define S3_LCD_BGR_BIT   0x00
+#endif
+#if CONFIG_CLOCK_ILI_SWAP_XY
+#define S3_LCD_MV_BIT    0x20
+#else
+#define S3_LCD_MV_BIT    0x00
+#endif
+#if CONFIG_CLOCK_ILI_INVON
+#define S3_LCD_INVON_ON  1
+#else
+#define S3_LCD_INVON_ON  0
+#endif
+#if CONFIG_CLOCK_ILI_BOOT_TESTPATTERN
+#define S3_LCD_TPAT_ON   1
+#else
+#define S3_LCD_TPAT_ON   0
+#endif
+#define S3_LCD_MADCTL_EFF                                                  \
+    ((uint8_t)(((CONFIG_CLOCK_ILI_MADCTL) & 0xFF & ~0x08 & ~0x20) |       \
+               S3_LCD_BGR_BIT | S3_LCD_MV_BIT))
+
 static esp_lcd_panel_io_handle_t s_s3_io;
 static lv_display_t *s_s3_disp;
 static bool s_s3_inited;
@@ -73,6 +108,13 @@ static esp_err_t s3_lcd_cmd(uint8_t cmd, const uint8_t *param, size_t len)
     return esp_lcd_panel_io_tx_param(s_s3_io, cmd, param, len);
 }
 
+/* Clamp v into [lo, hi] - keeps the offset-shifted window inside the
+ * controller RAM (see s3_lcd_window). */
+static int s3_lcd_clamp(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
 /* ILI9488 address window. The "panel handle" of this driver is the
  * panel-io handle (no esp_lcd panel device layer exists for it).
  * CASET/RASET take x1/x2 and y1/y2 big-endian; RAMWR (no params) arms
@@ -81,6 +123,17 @@ static esp_err_t s3_lcd_cmd(uint8_t cmd, const uint8_t *param, size_t len)
  * with esp_lcd_panel_io_tx_color. */
 static esp_err_t s3_lcd_window(int x1, int y1, int x2, int y2)
 {
+    /* Bring-up offsets (CLOCK_ILI_XOFF/YOFF): shift the whole address
+     * window in controller RAM for assemblies that clip 0-319/0-479
+     * differently. Defaults (0) are the identity; applied to every
+     * draw - LVGL flushes and the boot test pattern alike. Clamped
+     * into the native RAM range afterwards so a large offset can
+     * never wrap the big-endian CASET/RASET bytes (a window pushed
+     * past the edge simply clips, like the panel itself would). */
+    x1 = s3_lcd_clamp(x1 + CONFIG_CLOCK_ILI_XOFF, 0, S3_LCD_NATIVE_W - 1);
+    x2 = s3_lcd_clamp(x2 + CONFIG_CLOCK_ILI_XOFF, 0, S3_LCD_NATIVE_W - 1);
+    y1 = s3_lcd_clamp(y1 + CONFIG_CLOCK_ILI_YOFF, 0, S3_LCD_NATIVE_H - 1);
+    y2 = s3_lcd_clamp(y2 + CONFIG_CLOCK_ILI_YOFF, 0, S3_LCD_NATIVE_H - 1);
     uint8_t caset[4] = {
         (uint8_t)(x1 >> 8), (uint8_t)(x1 & 0xFF),
         (uint8_t)(x2 >> 8), (uint8_t)(x2 & 0xFF),
@@ -194,6 +247,61 @@ static void s3_lv_pump_task(void *arg)
     }
 }
 
+#if CONFIG_CLOCK_ILI_BOOT_TESTPATTERN
+/* Bring-up test pattern (CLOCK_ILI_BOOT_TESTPATTERN): clear the
+ * native panel to black, then draw a 1px white border and 16x16
+ * corner markers (red top-left, green top-right, blue bottom-left,
+ * white bottom-right) - all in the NATIVE 320x480 frame, before LVGL
+ * ever flushes, so wiring faults are readable at a glance:
+ *   red corner not at physical top-left   -> mirror (MADCTL MX/MY)
+ *   red and blue corners swapped           -> colour order (BGR)
+ *   background renders white, border black -> inversion (INVON)
+ *   border clipped / black stripe on an edge -> XOFF/YOFF offset
+ * Reuses s_s3_stage (LVGL flushes have not started, no contention)
+ * and byte-swaps every pixel exactly like s3_flush does - the ILI9488
+ * SPI stream is MSB-first. */
+#define S3_TEST_MARK 16   /* corner marker edge, native px */
+
+static void s3_lcd_test_pattern(void)
+{
+    const int xm = S3_LCD_NATIVE_W - 1 - S3_TEST_MARK;  /* 303 */
+    const int ym = S3_LCD_NATIVE_H - 1 - S3_TEST_MARK;  /* 463 */
+    for (int y0 = 0; y0 < S3_LCD_NATIVE_H; y0 += S3_LCD_STRIP_H) {
+        for (int y = 0; y < S3_LCD_STRIP_H; y++) {
+            const int py = y0 + y;   /* native row */
+            for (int x = 0; x < S3_LCD_NATIVE_W; x++) {
+                uint16_t c = 0x0000;   /* clear to black */
+                if (x >= 1 && x <= S3_TEST_MARK &&
+                    py >= 1 && py <= S3_TEST_MARK) {
+                    c = 0xF800;   /* red: top-left */
+                } else if (x >= xm && x <= S3_LCD_NATIVE_W - 2 &&
+                           py >= 1 && py <= S3_TEST_MARK) {
+                    c = 0x07E0;   /* green: top-right */
+                } else if (x >= 1 && x <= S3_TEST_MARK &&
+                           py >= ym && py <= S3_LCD_NATIVE_H - 2) {
+                    c = 0x001F;   /* blue: bottom-left */
+                } else if (x >= xm && x <= S3_LCD_NATIVE_W - 2 &&
+                           py >= ym && py <= S3_LCD_NATIVE_H - 2) {
+                    c = 0xFFFF;   /* white: bottom-right */
+                } else if (x == 0 || x == S3_LCD_NATIVE_W - 1 ||
+                           py == 0 || py == S3_LCD_NATIVE_H - 1) {
+                    c = 0xFFFF;   /* 1px white border */
+                }
+                s_s3_stage[y * S3_LCD_NATIVE_W + x] =
+                    (uint16_t)((c >> 8) | (c << 8));   /* byte swap */
+            }
+        }
+        esp_err_t err = s3_lcd_draw_bitmap(0, y0, S3_LCD_NATIVE_W - 1,
+                                           y0 + S3_LCD_STRIP_H - 1,
+                                           s_s3_stage);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "test pattern tx: %s", esp_err_to_name(err));
+            return;
+        }
+    }
+}
+#endif /* CLOCK_ILI_BOOT_TESTPATTERN */
+
 esp_err_t display_s3_init(void)
 {
     /* SPI bus: max_transfer_sz covers one full staging-buffer flush
@@ -256,15 +364,23 @@ esp_err_t display_s3_init(void)
     /* ILI9488 init over panel-io commands:
      *   SLPOUT 0x11  wake; 120 ms for the oscillator to stabilise
      *   COLMOD 0x3A  0x55 = 16 bpp RGB565 (matches the LVGL buffers)
-     *   MADCTL 0x36  0x48 = MX mirror + BGR order
-     *   INVON  0x21  invert (typical for IPS cells)
+     *   MADCTL 0x36  CLOCK_ILI_* effective value (default 0x48 =
+     *                MX mirror + BGR order)
+     *   INVON  0x21  invert (typical for IPS cells; CLOCK_ILI_INVON)
      *   DISPON 0x29  display on
-     * MADCTL 0x48 together with INVON is the ON-HW ORIENTATION
-     * CALIBRATION KNOB: 0x48 assumes the module's row/col drive and
-     * colour order. If the image lands mirrored/rotated on the real
-     * panel, tune the MY/MX/MV/ML/BGR bits of 0x48 here (and/or
-     * ROTATION_90 vs 270 below) — same for INVON if colours are
-     * inverted. */
+     * The orientation/polarity values are ON-HW CALIBRATION KNOBS
+     * (Kconfig CLOCK_ILI_*): the defaults assume the module's row/col
+     * drive and colour order. If the image lands mirrored/rotated or
+     * the colours are wrong/inverted on the real panel, tune
+     * CLOCK_ILI_MADCTL / CLOCK_ILI_BGR / CLOCK_ILI_SWAP_XY /
+     * CLOCK_ILI_INVON (and the CLOCK_ILI_XOFF/YOFF address offsets)
+     * - no driver code edits needed. The LVGL rotation direction
+     * (ROTATION_90 vs 270 below) remains the one code-level knob. */
+    ESP_LOGI(TAG,
+             "ili9488 cal: madctl 0x%02X (bgr %d mv %d) invon %d xoff %d yoff %d testpattern %d",
+             S3_LCD_MADCTL_EFF, S3_LCD_BGR_BIT != 0, S3_LCD_MV_BIT != 0,
+             S3_LCD_INVON_ON, CONFIG_CLOCK_ILI_XOFF, CONFIG_CLOCK_ILI_YOFF,
+             S3_LCD_TPAT_ON);
     err = s3_lcd_cmd(ILI9488_SLPOUT, NULL, 0);
     if (err != ESP_OK) {
         return err;
@@ -276,15 +392,17 @@ esp_err_t display_s3_init(void)
         return err;
     }
     vTaskDelay(pdMS_TO_TICKS(10));   /* interface format settle time */
-    const uint8_t madctl = 0x48;
+    const uint8_t madctl = S3_LCD_MADCTL_EFF;
     err = s3_lcd_cmd(ILI9488_MADCTL, &madctl, 1);
     if (err != ESP_OK) {
         return err;
     }
+#if CONFIG_CLOCK_ILI_INVON
     err = s3_lcd_cmd(ILI9488_INVON, NULL, 0);
     if (err != ESP_OK) {
         return err;
     }
+#endif
     err = s3_lcd_cmd(ILI9488_DISPON, NULL, 0);
     if (err != ESP_OK) {
         return err;
@@ -317,6 +435,15 @@ esp_err_t display_s3_init(void)
         /* Non-fatal: no PWM dimming until then, clock still boots. */
         ESP_LOGE(TAG, "ledc_channel_config: %s", esp_err_to_name(err));
     }
+
+#if CONFIG_CLOCK_ILI_BOOT_TESTPATTERN
+    /* Visual bring-up check while nothing else owns the panel (see
+     * s3_lcd_test_pattern): shows rotation / colour-order / inversion /
+     * offset faults in the panel's own frame before LVGL's first flush
+     * overwrites it. Hold it briefly so it can actually be seen. */
+    s3_lcd_test_pattern();
+    vTaskDelay(pdMS_TO_TICKS(2000));
+#endif
 
     /* LVGL on the manual pump: same architecture as the sim path
      * (mutex + pump task + partial buffers), NOT esp_lvgl_port. */

@@ -1,6 +1,20 @@
 #pragma once
 /*
- * bus_proto.h — P4 <-> C61 UART RPC framing (protocol v5.2 §18.4).
+ * bus_proto.h — P4 <-> C61 UART RPC framing (protocol v5.5 §18.4).
+ *
+ * v5.5 change: OTA key-rollback replay fix (D2 audit) + MACed update
+ * offers (D4 audit). bus_ota_key_t grew a trailing `uint32_t epoch`
+ * (96 -> 100 bytes) — a monotonic counter MAC-bound into BOTH domain
+ * proofs, so a replayed/reordered frame can no longer roll an
+ * installed key back (the P4 refuses epoch <= installed before it
+ * even looks at the MACs). BUS_T_OTA_AVAIL grew from a bare u32 to
+ * bus_ota_avail_t (ver u32 + hmac[32] under K_ota_bus, domain
+ * "otaavail"||ver_le(4)) — the offer version is now actually covered
+ * by the MAC the docs promised. Both bodies are appended-to with the
+ * receiver size checks grown to match (bus_client.c), so the wire
+ * frame version (BUS_VERSION 1) is unchanged; a stale v5.4 peer's
+ * short frame simply fails the size check / MAC and is dropped
+ * without acknowledgement.
  *
  * v5.1 change: bus_event_t gained a trailing `flags` byte — bit0
  * carries the alarm's require_exit so an engine-relayed RING can
@@ -47,6 +61,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -55,6 +70,12 @@ extern "C" {
 #define BUS_MAGIC0 0xBE
 #define BUS_MAGIC1 0xEF
 #define BUS_VERSION 1
+/* Protocol revision v5.x as major<<8|minor — bumped to 0x0505 by the
+ * OTA epoch/MAC change above (see the change log). This is the LOGICAL
+ * protocol revision carried in the docs, NOT the wire frame version:
+ * v5.x bodies are appended-to and stay parseable, so BUS_VERSION above
+ * stays 1 and no frame field carries this number. */
+#define BUS_PROTO_VER 0x0505
 #define BUS_FRAME_OVERHEAD 10              // magic(2)+ver+type+len(2)=6 header + crc(4) after body
 #define BUS_BODY_MAX 65535                 // len is u16
 #define BUS_UART_BAUD 2000000              // ">= 2 Mbaud" per §18.4
@@ -79,9 +100,9 @@ extern "C" {
 #define BUS_T_OTA_COMMIT   0x85             // empty
 #define BUS_T_SAS_CONFIRM  0x86             // u8 ok
 #define BUS_T_SETUP_REQUEST 0x87            // bus_setup_request_t (v5.2) + optional wifi TLVs (v5.3)
-/* engine -> app, protocol v5.4 (OTA updates; see the v5.4 block below) */
-#define BUS_T_OTA_KEY   0x0B             // bus_ota_key_t (Ed25519 verify key provisioning)
-#define BUS_T_OTA_AVAIL 0x0C             // u32 ver LE (Worker offers an update)
+/* engine -> app, protocol v5.4/v5.5 (OTA updates; see the v5.4 block below) */
+#define BUS_T_OTA_KEY   0x0B             // bus_ota_key_t (Ed25519 verify key provisioning, epoch-MACed v5.5)
+#define BUS_T_OTA_AVAIL 0x0C             // bus_ota_avail_t (v5.5: ver + HMAC, Worker offers an update)
 
 /* --- X25519 setup channel (protocol v5.2 bootstrap) ---------------------
  *
@@ -118,15 +139,15 @@ extern "C" {
  * re-installs the very same key, and a stale one fails the MAC.
  */
 
-/* --- OTA updates (protocol v5.4) ----------------------------------------
+/* --- OTA updates (protocol v5.4, extended in v5.5) ----------------------
  *
  * Spec: "Clock can be updated via OTA, keys are retained across
  * firmware versions." Two new engine->app frames (the app->engine
  * OTA_BEGIN/OTA_COMMIT ids stay reserved for the future bus-streaming
  * download path, §18.4):
  *
- *   BUS_T_OTA_KEY   0x0B  bus_ota_key_t — Ed25519 verify-key provisioning
- *   BUS_T_OTA_AVAIL 0x0C  u32 ver LE    — Worker offers update (ver > 0)
+ *   BUS_T_OTA_KEY   0x0B  bus_ota_key_t   — Ed25519 verify-key provisioning
+ *   BUS_T_OTA_AVAIL 0x0C  bus_ota_avail_t — Worker offers update (v5.5: MACed)
  *
  * Key provisioning MAC (mirrors the v5.2/v5.3 setup derivation):
  *   K_ota_bus = HKDF-SHA256(ikm=X25519 shared, salt=n1||n2,
@@ -141,20 +162,87 @@ extern "C" {
  * The engine cannot know whether the P4 already has a key installed,
  * so the frame carries BOTH domain proofs and the P4 checks the one
  * matching its state (it alone enforces the sticky rule):
- *   first install: hmac_set = HMAC-SHA256(K_ota_bus, "otakey"||pub)
- *   rotation:      hmac_rot = HMAC-SHA256(K_ota_bus, "otakey-rot"||pub)
- * A later frame can only replace an installed key with a VALID
- * hmac_rot; a replayed first-install frame can never rotate. The
- * rotation MAC cannot bind the current key bytes because the relaying
- * engine never learns the installed key — domain separation is the
- * strongest proof that crosses the bus. A failed MAC is dropped
- * without acknowledgement (T2 posture, like a failed SETUP_REQUEST).
+ *   first install: hmac_set = HMAC-SHA256(K_ota_bus, "otakey"||epoch_le(4)||pub)
+ *   rotation:      hmac_rot = HMAC-SHA256(K_ota_bus, "otakey-rot"||epoch_le(4)||pub)
+ *
+ * v5.5 anti-rollback epoch (D2): `epoch` is a MONOTONIC counter the
+ * engine draws from NVS "otakey"/"epoch" (incremented on every relay)
+ * and the P4 mirrors in the same namespace. The P4 refuses any frame
+ * whose epoch is NOT strictly greater than its installed one — a
+ * fresh device has no epoch installed (reads 0), so its first
+ * install needs epoch >= 1 — and BOTH domains require it. Combined
+ * with the epoch being MAC-bound into both proofs, a replayed or
+ * reordered frame — first-install OR rotation, whatever MAC it
+ * carries — can never install or roll the key: a replay of the frame
+ * that installed key N cannot bring back key N-1, and cannot
+ * re-install N either (same epoch = refused). The rotation MAC
+ * cannot bind the current key bytes because the relaying engine
+ * never learns the installed key — domain separation plus the
+ * monotonic epoch are the strongest proofs that cross the bus. A
+ * failed MAC or a stale (<= installed) epoch is dropped without
+ * acknowledgement (T2 posture, like a failed SETUP_REQUEST).
+ *
+ * Update offers (D4, v5.5): BUS_T_OTA_AVAIL used to carry a bare,
+ * unauthenticated ver u32 while the docs claimed "these control
+ * frames" were MAC-covered. Now the body is bus_ota_avail_t: ver
+ * plus HMAC-SHA256(K_ota_bus, "otaavail"||ver_le(4)). The P4
+ * verifies the HMAC BEFORE acting on the offer; unauthenticated
+ * offers are dropped without acknowledgement. A v5.4-era 4-byte
+ * offer body fails the receiver's size check (>= 36) and is dropped.
  */
 typedef struct __attribute__((packed)) {
     uint8_t pub[32];       /* new Ed25519 verify key (raw 32B) */
-    uint8_t hmac_set[32];  /* HMAC-SHA256(K_ota_bus, "otakey"||pub) */
-    uint8_t hmac_rot[32];  /* HMAC-SHA256(K_ota_bus, "otakey-rot"||pub) */
-} bus_ota_key_t;
+    uint8_t hmac_set[32];  /* HMAC over "otakey"||epoch_le(4)||pub */
+    uint8_t hmac_rot[32];  /* HMAC over "otakey-rot"||epoch_le(4)||pub */
+    uint32_t epoch;        /* v5.5: monotonic key epoch, LE. Appended so a
+                            * v5.4 parser (96-byte size check) still copies
+                            * its 96 bytes safely — it then fails the MAC
+                            * (the new proofs cover the epoch) and drops. */
+} bus_ota_key_t;           /* 100 bytes since v5.5 (was 96) */
+
+typedef struct __attribute__((packed)) {
+    uint32_t ver;          /* offered image version (LE, > 0) */
+    uint8_t  hmac[32];     /* HMAC-SHA256(K_ota_bus, "otaavail"||ver_le(4)) */
+} bus_ota_avail_t;         /* 36 bytes (v5.5; was a bare u32 in v5.4) */
+
+/* Build the exact HMAC message for a BUS_T_OTA_KEY domain proof:
+ * msg = domain || epoch_le(4) || pub. Shared by BOTH personalities
+ * (engine seals, P4 verifies) so the two sides cannot diverge on the
+ * byte layout. out must hold strlen(domain) + 36 bytes; returns the
+ * message length. */
+static inline size_t bus_ota_key_mac_msg(uint8_t *out, const char *domain,
+                                         size_t domain_len, uint32_t epoch,
+                                         const uint8_t pub[32])
+{
+    memcpy(out, domain, domain_len);
+    out[domain_len]      = (uint8_t)(epoch);
+    out[domain_len + 1]  = (uint8_t)(epoch >> 8);
+    out[domain_len + 2]  = (uint8_t)(epoch >> 16);
+    out[domain_len + 3]  = (uint8_t)(epoch >> 24);
+    memcpy(out + domain_len + 4, pub, 32);
+    return domain_len + 4 + 32;
+}
+
+/* Build the exact HMAC message for a BUS_T_OTA_AVAIL offer:
+ * msg = "otaavail" || ver_le(4). out must hold 12 bytes. */
+static inline size_t bus_ota_avail_mac_msg(uint8_t out[12], uint32_t ver)
+{
+    memcpy(out, "otaavail", 8);
+    out[8]  = (uint8_t)(ver);
+    out[9]  = (uint8_t)(ver >> 8);
+    out[10] = (uint8_t)(ver >> 16);
+    out[11] = (uint8_t)(ver >> 24);
+    return 12;
+}
+
+/* v5.5 monotonic key-epoch gate: a frame's epoch must be STRICTLY
+ * greater than the installed one. A fresh device reads installed=0,
+ * so its first install requires epoch >= 1. Host-testable (pure). */
+static inline bool bus_ota_epoch_ok(uint32_t installed_epoch,
+                                    uint32_t frame_epoch)
+{
+    return frame_epoch > installed_epoch;
+}
 
 typedef struct __attribute__((packed)) {
     uint8_t pub[32];    /* C61 static X25519 public key (Montgomery

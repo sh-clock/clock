@@ -504,6 +504,31 @@ static bool s_announce_seen;
 static char s_qr[128];     /* "shclock1|<pass32>|<pub64hex>" + NUL */
 static char s_pass_ui[33];
 
+/* D5 (v5.5): answer at most ONE SETUP_REQUEST per announce session.
+ * The engine accepts only the FIRST valid request (its s_announce_on
+ * latch, engine personality above) but every announce used to trigger
+ * a fresh ephemeral dance + K_ota_bus re-enrollment HERE. Announces
+ * repeat every 2 s and the HEARTBEAT bit0 "paired" flip lags up to a
+ * heartbeat period, so the P4 routinely answered twice: the engine
+ * kept the FIRST answer's K_ota_bus while the P4's LAST enrollment
+ * overwrote NVS "otakey"/"busmac" — permanently stranded
+ * (busmac != ota_bus; every OTA control frame then fails its MAC).
+ * The engine draws n1 once per pairing session (setup_channel_start),
+ * so latching the answered n1 covers the whole session: later
+ * announces with the same n1 are ignored, a NEW session (fresh n1
+ * after an engine reboot / NVS wipe) is answered as usual.
+ *
+ * Residual window, honestly: if our one answered request is lost on
+ * the wire or the engine drops it (its NVS write fails, power cut),
+ * the P4 will not answer again for that n1 and pairing stalls until
+ * the engine reboots — a reboot draws a fresh session nonce and the
+ * dance runs again. The P4 cannot tell "request lost, retry needed"
+ * apart from "engine paired from my first answer" (the lagging
+ * heartbeat is its only feedback), and re-answering is exactly what
+ * stranded the key store before, so the latch stays. */
+static uint8_t s_answered_n1[16];
+static bool s_n1_answered;
+
 /* v5.3: home wifi credentials for the engine. Source of truth on the
  * P4 is its OWN NVS "clock"/wifi_ssid+wifi_pass (same names as the
  * engine side — a future settings panel can write them there without
@@ -654,6 +679,12 @@ void setup_channel_on_announce(const bus_setup_announce_t *a)
                  (int)strnlen(a->pass, sizeof(a->pass)));
         return;
     }
+    /* D5: never answer the same announce session (n1) twice — see the
+     * s_answered_n1 block above for why and for the residual window. */
+    if (s_n1_answered &&
+        memcmp(s_answered_n1, a->nonce, sizeof(s_answered_n1)) == 0) {
+        return;   /* already answered this session */
+    }
     psa_crypto_init();
     psa_key_id_t eph = 0;
     uint8_t eph_pub[32];
@@ -681,6 +712,13 @@ void setup_channel_on_announce(const bus_setup_announce_t *a)
         uint8_t tlvs[BUS_SETUP_TLV_AREA_MAX];
         size_t tlvs_len = wifi_tlvs_build(eph, a->pub, salt, tlvs);
         bus_client_send_setup_request(&r, tlvs, (uint16_t)tlvs_len);
+        /* D5: the request is on the wire — latch this announce session
+         * NOW (the enroll below cannot be usefully retried: once the
+         * engine pairs it ignores further requests). A local failure
+         * BEFORE the send (x25519/hkdf above) does not latch, so the
+         * next announce retries the dance. */
+        memcpy(s_answered_n1, a->nonce, sizeof(s_answered_n1));
+        s_n1_answered = true;
         /* v5.4: enroll K_ota_bus — derive it with info
          * "clock-v5/ota/bus" over the SAME shared secret the request
          * just proved, and hand it to ota_update (NVS "otakey"/

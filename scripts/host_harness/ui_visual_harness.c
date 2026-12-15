@@ -7,7 +7,8 @@
  *
  * Usage: ./ui_visual_harness <out_prefix>
  * Writes: <prefix>_active.ppm, <prefix>_night.ppm, <prefix>_calendar.ppm,
- *         <prefix>_settings.ppm, <prefix>_statusbar.ppm
+ *         <prefix>_settings.ppm, <prefix>_settings_qr.ppm,
+ *         <prefix>_statusbar.ppm
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -36,6 +37,7 @@ extern void harness_set_fake_sensors(void);
 extern void harness_set_fake_cal(void);
 extern void harness_alarm_set(bool on);
 extern bool alarm_is_active(void);
+extern void harness_setup_fake_announce(char qr[128], char pass[33]);
 
 static lv_display_t *s_disp;
 #define HW_W 800   /* logical landscape canvas (panel: 480x800 portrait) */
@@ -103,6 +105,44 @@ static void seed_time(int hour, int min, int sec)
     clock_time_set_epoch(epoch, 8 * 3600);
 }
 
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+/* Find the lv_qrcode widget anywhere under root (ui_settings.c keeps
+ * its pointer static; the class export in lvgl's public lv_qrcode.h
+ * lets us identify it). */
+static lv_obj_t *find_qr(lv_obj_t *root)
+{
+    for (uint32_t i = 0; i < lv_obj_get_child_count(root); i++) {
+        lv_obj_t *c = lv_obj_get_child(root, i);
+        if (lv_obj_check_type(c, &lv_qrcode_class)) {
+            return c;
+        }
+        lv_obj_t *q = find_qr(c);
+        if (q) {
+            return q;
+        }
+    }
+    return NULL;
+}
+#endif
+
+#ifdef HARNESS_DEBUG_TREE
+/* debug: dump object tree with coords + hidden flags (-DHARNESS_DEBUG_TREE) */
+#include "core/lv_obj_class_private.h"
+static void dump_tree(lv_obj_t *o, int d)
+{
+    for (int i = 0; i < d; i++) printf("  ");
+    lv_area_t c;
+    lv_obj_get_coords(o, &c);
+    printf("%s pos=(%d,%d)-(%d,%d) %dx%d%s\n", lv_obj_get_class(o)->name,
+           c.x1, c.y1, c.x2, c.y2, (int)lv_obj_get_width(o),
+           (int)lv_obj_get_height(o),
+           lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN) ? " HIDDEN" : "");
+    for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++) {
+        dump_tree(lv_obj_get_child(o, i), d + 1);
+    }
+}
+#endif
+
 int main(int argc, char **argv)
 {
     const char *prefix = argc > 1 ? argv[1] : "snap";
@@ -148,16 +188,52 @@ int main(int argc, char **argv)
     ui_settings_init();
     ui_settings_show();
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
-    /* Unpaired setup-channel state (state 1): exercises the QR-less
-     * path — LV_USE_QRCODE is off in this harness (qrcodegen.c lives
-     * under LVGL src/libs, which build_host_harness.sh excludes), so
-     * the panel must render the unpaired status + password as text,
-     * with no QR object, without crashing. */
-    ui_settings_setup_update(1, NULL, "PAIR-7K3M-9QX2");
+    /* Unpaired setup-channel state (state 1) with a REAL announce-
+     * shaped payload: harness_setup_fake_announce() builds the exact
+     * 106-char string setup_channel.c builds from the C61's announce
+     * ("shclock1|<pass32>|<pub64hex>" — QR encodes password AND
+     * pubkey) plus the 32-char pass shown as text, then feeds them
+     * to ui_settings_setup_update(1, qr, pass) — the same call the
+     * bus rx task makes via ui_notify(). */
+    {
+        char qr[128], pass[33];
+        harness_setup_fake_announce(qr, pass);
+        printf("setup QR payload (%d chars): %s\n", (int)strlen(qr), qr);
+        ui_settings_setup_update(1, qr, pass);
+    }
 #endif
     pump(500);
     snprintf(path, sizeof(path), "%s_settings.ppm", prefix);
     write_ppm(path);
+
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+    /* ---- 4b) pairing-QR audit snap ----
+     * The REAL layout (ui_settings.c) puts the 100x100 QR to the
+     * right of the pairing text column. The REAL 32-char base32 pass
+     * label (446px in montserrat_20) plus the QR exceeds the 460px
+     * panel's inner width, so the flex row pushes the QR past the
+     * panel's right edge where the panel clips it — with a real
+     * announce the QR is invisible in the unscrolled view (same on
+     * the device's 800x480 logical canvas; see snap 4). Scroll the
+     * QR into view — a gesture a real user can do on the panel —
+     * and snap it so the QR itself is auditable. */
+    {
+        lv_obj_t *qr = find_qr(lv_screen_active());
+        if (!qr) {
+            printf("QR widget NOT found on settings screen!\n");
+        } else {
+            lv_area_t c;
+            lv_obj_get_coords(qr, &c);
+            printf("QR widget at (%d,%d)-(%d,%d), render_valid=%d%s\n",
+                   c.x1, c.y1, c.x2, c.y2, lv_qrcode_is_render_valid(qr),
+                   lv_obj_has_flag(qr, LV_OBJ_FLAG_HIDDEN) ? " HIDDEN" : "");
+            lv_obj_scroll_to_view(qr, LV_ANIM_OFF);
+            pump(200);
+            snprintf(path, sizeof(path), "%s_settings_qr.ppm", prefix);
+            write_ppm(path);
+        }
+    }
+#endif
 
     /* ---- 5) ACTIVE face + ALARM banner (silence/snooze buttons) ---- */
     power_modes_set(CLOCK_MODE_ACTIVE);
