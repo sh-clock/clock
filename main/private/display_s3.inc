@@ -109,7 +109,7 @@ static esp_err_t s3_lcd_cmd(uint8_t cmd, const uint8_t *param, size_t len)
 }
 
 /* Clamp v into [lo, hi] - keeps the offset-shifted window inside the
- * controller RAM (see s3_lcd_window). */
+ * controller RAM (see s3_lcd_draw_bitmap). */
 static int s3_lcd_clamp(int v, int lo, int hi)
 {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -120,20 +120,12 @@ static int s3_lcd_clamp(int v, int lo, int hi)
  * CASET/RASET take x1/x2 and y1/y2 big-endian; RAMWR (no params) arms
  * the write. The five window values go out as polling transactions via
  * esp_lcd_panel_io_tx_param; the caller then streams the pixel payload
- * with esp_lcd_panel_io_tx_color. */
+ * with esp_lcd_panel_io_tx_color. Coordinates must already lie inside
+ * the native 0..319 / 0..479 RAM range: s3_lcd_draw_bitmap applies the
+ * CLOCK_ILI_XOFF/YOFF offsets and clips the window there, so what
+ * goes out here can never wrap the big-endian CASET/RASET bytes. */
 static esp_err_t s3_lcd_window(int x1, int y1, int x2, int y2)
 {
-    /* Bring-up offsets (CLOCK_ILI_XOFF/YOFF): shift the whole address
-     * window in controller RAM for assemblies that clip 0-319/0-479
-     * differently. Defaults (0) are the identity; applied to every
-     * draw - LVGL flushes and the boot test pattern alike. Clamped
-     * into the native RAM range afterwards so a large offset can
-     * never wrap the big-endian CASET/RASET bytes (a window pushed
-     * past the edge simply clips, like the panel itself would). */
-    x1 = s3_lcd_clamp(x1 + CONFIG_CLOCK_ILI_XOFF, 0, S3_LCD_NATIVE_W - 1);
-    x2 = s3_lcd_clamp(x2 + CONFIG_CLOCK_ILI_XOFF, 0, S3_LCD_NATIVE_W - 1);
-    y1 = s3_lcd_clamp(y1 + CONFIG_CLOCK_ILI_YOFF, 0, S3_LCD_NATIVE_H - 1);
-    y2 = s3_lcd_clamp(y2 + CONFIG_CLOCK_ILI_YOFF, 0, S3_LCD_NATIVE_H - 1);
     uint8_t caset[4] = {
         (uint8_t)(x1 >> 8), (uint8_t)(x1 & 0xFF),
         (uint8_t)(x2 >> 8), (uint8_t)(x2 & 0xFF),
@@ -155,16 +147,71 @@ static esp_err_t s3_lcd_window(int x1, int y1, int x2, int y2)
 
 /* Draw one RGB565 window: window commands, then the payload as one
  * queued DMA chain (lcd_cmd -1: RAMWR was already sent above; the
- * panel-io splits payloads larger than the bus max_transfer_sz). */
+ * panel-io splits payloads larger than the bus max_transfer_sz).
+ *
+ * Bring-up offsets (CLOCK_ILI_XOFF/YOFF): shift the whole address
+ * window in controller RAM for assemblies that clip 0-319/0-479
+ * differently. Defaults (0) are the identity; applied to every draw -
+ * LVGL flushes and the boot test pattern alike. The shifted window is
+ * CLIPPED here (not just clamped - s3_lcd_window must never see an
+ * out-of-range value): a window pushed past the edge simply clips,
+ * like the panel itself would. The clip also has to keep the pixel
+ * payload consistent with the window the controller actually arms, so
+ * the length is computed from the CLIPPED width/height, and the
+ * clipped-off leading pixels/rows are skipped in the source: pixel
+ * (i, j) of the clipped payload comes from source pixel
+ * (lead_x + i, lead_y + j) of the caller's w_src x h_src row-major
+ * buffer. Source rows are w_src pixels wide while the payload rows
+ * are cw wide, so a column-clipped window cannot be expressed by
+ * merely advancing the base pointer - the surviving rows are
+ * compacted to the front of the staging buffer in place instead
+ * (every destination is at or below its source, so the forward
+ * row-by-row memmove is safe, and the DMA start stays 4-byte
+ * aligned at the buffer base). Returns ESP_ERR_NOT_FOUND when the
+ * shifted window clips away entirely: nothing is queued in that
+ * case, so on_color_trans_done will NOT fire for this call. */
 static esp_err_t s3_lcd_draw_bitmap(int x1, int y1, int x2, int y2,
-                                     const void *rgb565)
+                                    uint16_t *rgb565)
 {
-    esp_err_t err = s3_lcd_window(x1, y1, x2, y2);
+    const int w_src = x2 - x1 + 1;
+    const int h_src = y2 - y1 + 1;
+    const int sx1 = x1 + CONFIG_CLOCK_ILI_XOFF;
+    const int sx2 = x2 + CONFIG_CLOCK_ILI_XOFF;
+    const int sy1 = y1 + CONFIG_CLOCK_ILI_YOFF;
+    const int sy2 = y2 + CONFIG_CLOCK_ILI_YOFF;
+    /* Off-panel test must be on the SHIFTED range (not the clamped
+     * values): a window shifted entirely past an edge would clamp to
+     * a degenerate window whose lead runs past the source bounds. */
+    if (sx2 < 0 || sx1 > S3_LCD_NATIVE_W - 1 ||
+        sy2 < 0 || sy1 > S3_LCD_NATIVE_H - 1) {
+        return ESP_ERR_NOT_FOUND;   /* window entirely off-panel */
+    }
+    const int cx1 = s3_lcd_clamp(sx1, 0, S3_LCD_NATIVE_W - 1);
+    const int cx2 = s3_lcd_clamp(sx2, 0, S3_LCD_NATIVE_W - 1);
+    const int cy1 = s3_lcd_clamp(sy1, 0, S3_LCD_NATIVE_H - 1);
+    const int cy2 = s3_lcd_clamp(sy2, 0, S3_LCD_NATIVE_H - 1);
+    const int cw = cx2 - cx1 + 1;      /* clipped window width  */
+    const int ch = cy2 - cy1 + 1;      /* clipped window height */
+    const int lead_x = cx1 - sx1;      /* columns clipped off the left  */
+    const int lead_y = cy1 - sy1;      /* rows clipped off the top     */
+    if (cw != w_src || ch != h_src) {
+        /* Some edge clipped: compact the surviving ch rows of cw
+         * pixels to the front (drops lead_x leading columns, the
+         * w_src - cw - lead_x trailing columns and lead_y leading
+         * rows in one pass). No-op when only trailing rows were
+         * clipped (cw == w_src, lead_x == lead_y == 0). */
+        for (int j = 0; j < ch; j++) {
+            memmove(rgb565 + (size_t)j * cw,
+                    rgb565 + (size_t)(lead_y + j) * w_src + lead_x,
+                    (size_t)cw * sizeof(uint16_t));
+        }
+    }
+    esp_err_t err = s3_lcd_window(cx1, cy1, cx2, cy2);
     if (err != ESP_OK) {
         return err;
     }
     return esp_lcd_panel_io_tx_color(s_s3_io, -1, rgb565,
-                                     (size_t)(x2 - x1 + 1) * (y2 - y1 + 1) * 2);
+                                     (size_t)cw * ch * 2);
 }
 
 /* esp_lcd panel-io callback: runs in SPI ISR context when the LAST
@@ -222,10 +269,23 @@ static void s3_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
     esp_err_t err = s3_lcd_draw_bitmap(area->y1, S3_LCD_NATIVE_H - 1 - area->x2,
                                        area->y2, S3_LCD_NATIVE_H - 1 - area->x1,
                                        s_s3_stage);
+    if (err == ESP_ERR_NOT_FOUND) {
+        /* The XOFF/YOFF-shifted window clipped away entirely: no
+         * transfer was queued, so s3_on_color_trans_done will not
+         * fire - release LVGL here. */
+        lv_display_flush_ready(disp);
+        return;
+    }
     if (err != ESP_OK) {
         /* Unstick LVGL on error: the ISR callback only fires for a
-         * successfully queued transfer. */
+         * successfully queued transfer. tx_color can also fail AFTER
+         * queueing some of its DMA chunks - those chunks are still
+         * reading s_s3_stage, so drain the panel-io queue (the same
+         * zero-length tx_param barrier as the boot test pattern uses)
+         * BEFORE flush_ready lets LVGL rotate the next strip into
+         * this same buffer. */
         ESP_LOGE(TAG, "ili9488 tx_color: %s", esp_err_to_name(err));
+        esp_lcd_panel_io_tx_param(s_s3_io, 0x00, NULL, 0);
         lv_display_flush_ready(disp);
     }
     /* Success: flush_ready comes from s3_on_color_trans_done when the
@@ -267,6 +327,22 @@ static void s3_lcd_test_pattern(void)
     const int xm = S3_LCD_NATIVE_W - 1 - S3_TEST_MARK;  /* 303 */
     const int ym = S3_LCD_NATIVE_H - 1 - S3_TEST_MARK;  /* 463 */
     for (int y0 = 0; y0 < S3_LCD_NATIVE_H; y0 += S3_LCD_STRIP_H) {
+        /* DMA barrier - refill only after the previous strip has
+         * landed: esp_lcd_panel_io_tx_color is ASYNC (it queues the
+         * chunks and returns), so without this the CPU refill of
+         * s_s3_stage for strip N+1 lands inside strip N's DMA window
+         * (~2.56 ms for 12800 bytes at 40 MHz) and the pattern
+         * smears exactly during bring-up. A zero-length
+         * esp_lcd_panel_io_tx_param acquires the SPI bus and drains
+         * every queued transaction before its own command goes out
+         * (IDF v6.1.1 esp_lcd_panel_io_spi.c:219-225); the 0x00
+         * command byte is the ILI9488 NOP, harmless to the armed
+         * RAMWR window. */
+        esp_err_t err = esp_lcd_panel_io_tx_param(s_s3_io, 0x00, NULL, 0);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "test pattern barrier: %s", esp_err_to_name(err));
+            return;
+        }
         for (int y = 0; y < S3_LCD_STRIP_H; y++) {
             const int py = y0 + y;   /* native row */
             for (int x = 0; x < S3_LCD_NATIVE_W; x++) {
@@ -291,9 +367,14 @@ static void s3_lcd_test_pattern(void)
                     (uint16_t)((c >> 8) | (c << 8));   /* byte swap */
             }
         }
-        esp_err_t err = s3_lcd_draw_bitmap(0, y0, S3_LCD_NATIVE_W - 1,
-                                           y0 + S3_LCD_STRIP_H - 1,
-                                           s_s3_stage);
+        err = s3_lcd_draw_bitmap(0, y0, S3_LCD_NATIVE_W - 1,
+                                  y0 + S3_LCD_STRIP_H - 1,
+                                  s_s3_stage);
+        if (err == ESP_ERR_NOT_FOUND) {
+            /* Strip fully off-panel after the XOFF/YOFF shift: the
+             * draw clipped away entirely, keep the remaining strips. */
+            continue;
+        }
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "test pattern tx: %s", esp_err_to_name(err));
             return;

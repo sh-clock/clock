@@ -41,7 +41,11 @@ static const char *TAG = "bus";
 #define BUS_RX_PIN     15   /* P4 IO15 <- C61 TX (free on user pin map) */
 #elif CONFIG_IDF_TARGET_ESP32S3
 /* S3 SIM tester only — the real-hw S3 tester installs no bus UART at
- * all (see bus_client_start): sim loopback on UART2, sim-only pins. */
+ * all (see bus_client_start): sim loopback, sim-only pins. UART2 was
+ * exonerated as the QEMU-freeze cause (a minimal app with this exact
+ * UART2 init boots fine in QEMU); the S12 stall is a timing-dependent
+ * app-level deadlock under investigation (leading theory: heap
+ * pressure — the gltf bake logs "no mem" on a ~202 KiB heap). */
 #define BUS_UART_NUM   UART_NUM_2
 #define BUS_TX_PIN     21   /* sim-only: no real peripheral on S3 hw */
 #define BUS_RX_PIN     20
@@ -247,6 +251,16 @@ static void handle_frame(const bus_frame_t *f)
             ota_update_on_avail(&a);
         }
         break;
+    case BUS_T_OTA_BEGIN:
+    case BUS_T_OTA_BLOCK:
+    case BUS_T_OTA_COMMIT:
+    case BUS_T_OTA_ABORT:
+        /* v5.5 §18.4 bus-streaming OTA: ota_update.c validates each
+         * body, hands at most one frame to the dedicated ota task
+         * (single-slot mailbox; the engine is strictly stop-and-wait)
+         * and ACKs there — this task never touches flash. */
+        ota_update_on_stream_frame(f->type, f->body, f->len);
+        break;
     default:
         break;
     }
@@ -403,6 +417,18 @@ void bus_client_send_setup_request(const bus_setup_request_t *r,
     memcpy(body, r, sizeof(*r));
     memcpy(body + sizeof(*r), tlvs, tlvs_len);
     send_frame(BUS_T_SETUP_REQUEST, body, sizeof(*r) + tlvs_len);
+}
+
+/* v5.5 §18.4 bus-streaming OTA, P4 -> engine: both bodies are pre-
+ * sealed by ota_update.c under K_ota_bus — these just frame them. */
+void bus_client_ota_start(const bus_ota_start_t *s)
+{
+    send_frame(BUS_T_OTA_START, (const uint8_t *)s, sizeof(*s));
+}
+
+void bus_client_ota_ack(const bus_ota_ack_t *a)
+{
+    send_frame(BUS_T_OTA_ACK, (const uint8_t *)a, sizeof(*a));
 }
 
 /* ---- init -------------------------------------------------------------- */

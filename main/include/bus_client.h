@@ -34,6 +34,13 @@ void bus_client_send_exit_proof(const char *alm, const char *date);
 void bus_client_send_setup_request(const bus_setup_request_t *r,
                                    const uint8_t *tlvs, uint16_t tlvs_len);
 
+/* v5.5 §18.4 bus-streaming OTA, P4 -> engine. Both bodies are
+ * pre-sealed by ota_update.c under K_ota_bus; these just frame them. */
+/* Accepted update offer: ask the engine to stream it ("otastart" MAC). */
+void bus_client_ota_start(const bus_ota_start_t *s);
+/* Ack one streaming step (BUS_OTA_ACK_BLOCK/_BEGIN/_COMMIT + status). */
+void bus_client_ota_ack(const bus_ota_ack_t *a);
+
 #ifdef __cplusplus
 }
 #endif

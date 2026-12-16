@@ -29,6 +29,15 @@ void bus_server_setup_announce(const bus_setup_announce_t *a);
  * just frames them (the v5.5 offer body is bus_ota_avail_t: ver + MAC). */
 void bus_server_ota_key(const bus_ota_key_t *k);
 void bus_server_ota_avail(const bus_ota_avail_t *a);
+/* v5.5 §18.4 bus-streaming OTA, engine -> P4. BEGIN/COMMIT bodies are
+ * pre-sealed by ota_engine.c under K_ota_bus; block packs
+ * {seq, len, data[len]} (wire body 6+len bytes, NOT the padded struct)
+ * so the last block may carry a short tail; abort frames carry the
+ * one-byte reason. */
+void bus_server_ota_begin(const bus_ota_begin_t *b);
+void bus_server_ota_block(uint32_t seq, const uint8_t *data, uint16_t len);
+void bus_server_ota_commit(const bus_ota_commit_t *c);
+void bus_server_ota_abort(uint8_t reason);
 
 #ifdef __cplusplus
 }

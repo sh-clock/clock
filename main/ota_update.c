@@ -1,9 +1,11 @@
 /*
  * ota_update.c — P4-side v5.4/v5.5 OTA update: HMAC-authenticated
  * Ed25519 verify-key provisioning + Ed25519-verified A/B slot update
- * (bus_proto.h "OTA updates (protocol v5.4, extended in v5.5)";
- * §18.4: the APP owns the key, verifies the signature and writes the
- * image — the engine only relays).
+ * over the §18.4 BUS-STREAM (bus_proto.h "bus-streaming OTA (protocol
+ * v5.5 §18.4, D1 closure)"). The P4 app has NO network (the C61
+ * engine owns WiFi/LWIP/TLS), so the engine downloads and streams
+ * the image block by block; the P4 alone owns the key, verifies the
+ * signature and writes the image.
  *
  * v5.5 (D2/D4 audit fixes): key frames are epoch-monotonic — the P4
  * keeps NVS "otakey"/"epoch" and refuses any frame whose epoch is not
@@ -12,29 +14,43 @@
  * check; the epoch is MAC-bound in both domain proofs, so a replayed
  * frame can never roll the key back. Update offers (BUS_T_OTA_AVAIL)
  * arrive as bus_ota_avail_t and the offer version is verified under
- * K_ota_bus ("otaavail"||ver_le(4)) before it is acted on.
+ * K_ota_bus ("otaavail"||ver_le(4)) before it is acted on; an accepted
+ * offer answers with a MACed BUS_T_OTA_START asking the engine to
+ * stream it (the P4 alone knows its installed ver, so the trigger
+ * semantics are unchanged from the direct-path days — only the
+ * transport moved to the engine).
+ *
+ * Streaming flow (bus_proto.h §18.4 diagram): BEGIN(ver,size,sig,mac)
+ * -> esp_ota_begin; BLOCK(seq,len,data) -> strict seq gate +
+ * esp_ota_write (duplicates re-ACKed, never rewritten; gaps abort);
+ * COMMIT(total_blocks,mac) -> size+count cross-check, mmap the slot,
+ * Ed25519-verify the RAW image with the NVS key, esp_ota_end (which
+ * only validates the image and frees the write handle — in IDF v6.1.1
+ * the otadata switch lives in esp_ota_set_boot_partition, like it did
+ * inside the retired esp_https_ota path), esp_ota_set_boot_partition
+ * (the ONLY call that switches the boot slot) and NVS ver update — in
+ * THAT order, so a failed verify or a failed switch never leaves a
+ * half-activated update: the running partition keeps booting until
+ * the switch succeeds, and the ver is recorded only after it (a
+ * failed switch leaves the ver unwritten so the same ver can be
+ * re-offered and the stream retried). Every step is ACKed; the
+ * engine sends the next frame only after the previous ACK
+ * (stop-and-wait), which is why a single-slot mailbox below is
+ * sufficient and why the P4's bus rx task never blocks on flash.
  *
  * Crypto policy (no custom math):
  *   - HMAC-SHA256 under K_ota_bus via PSA (psa_import_key +
- *     psa_mac_verify — setup_channel.c style). K_ota_bus is enrolled
- *     at pairing (setup_channel_on_announce -> ota_update_enroll_bus_mac,
- *     NVS "otakey"/"busmac") and is the ONE secret the P4 keeps.
+ *     psa_mac_compute/verify — setup_channel.c style). K_ota_bus is
+ *     enrolled at pairing (setup_channel_on_announce ->
+ *     ota_update_enroll_bus_mac, NVS "otakey"/"busmac") and is the
+ *     ONE secret the P4 keeps.
  *   - Ed25519 verify via the vendored orlp/ed25519 ref10 subset
  *     (third_party/ed25519, zlib license). mbedTLS 4.1.1 PSA has no
  *     EdDSA driver, so this is the native path for verification.
  *
- * Update flow (verified against IDF v6.1.1 sources):
- *   esp_https_ota_begin -> perform loop -> esp_partition_mmap the
- *   written slot (the same one begin() chose: both call
- *   esp_ota_get_next_update_partition(NULL), which walks ota_0..ota_1
- *   after the running slot — esp_ota_ops.c) -> ed25519_verify the RAW
- *   image with the NVS key -> esp_https_ota_finish. Only finish()
- *   switches the boot partition (esp_https_ota.c); every failure path
- *   below calls esp_https_ota_abort, which does NOT touch the boot
- *   flags — the running partition keeps booting. The new slot is
- *   marked valid by ota_update_boot_ok() on the next successful boot
- *   (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE); a boot that never gets
- *   there rolls back automatically.
+ * The new slot is marked valid by ota_update_boot_ok() on the next
+ * successful boot (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE); a boot
+ * that never gets there rolls back automatically.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -49,19 +65,14 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <psa/crypto.h>
-#include <esp_http_client.h>
-#include <esp_crt_bundle.h>
-#include <esp_https_ota.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 
 #include "ota_update.h"
+#include "bus_client.h"
 #include <ed25519.h>
 
 static const char *TAG = "ota";
-
-/* One update at a time (bus rx task offers, ota_task runs). */
-static volatile bool s_ota_busy;
 
 #define NVS_NS     "otakey"
 #define NVS_PUB    "pub"      /* 32B blob: installed Ed25519 verify key */
@@ -69,9 +80,6 @@ static volatile bool s_ota_busy;
 #define NVS_VER    "ver"      /* u32: installed image version */
 #define NVS_EPOCH  "epoch"    /* u32: installed key epoch (v5.5, D2) */
 
-#ifndef CONFIG_CLOCK_OTA_URL_BASE
-#define CONFIG_CLOCK_OTA_URL_BASE "https://clock.example.workers.dev/ota"
-#endif
 #ifndef CONFIG_CLOCK_OTA_PUBKEY_HEX
 #define CONFIG_CLOCK_OTA_PUBKEY_HEX ""
 #endif
@@ -145,6 +153,26 @@ static psa_status_t hmac_verify(const uint8_t key[32], const uint8_t *msg,
     if (st == PSA_SUCCESS) {
         st = psa_mac_verify(id, PSA_ALG_HMAC(PSA_ALG_SHA_256),
                            msg, msg_len, mac, 32);
+        psa_destroy_key(id);
+    }
+    return st;
+}
+
+/* HMAC-SHA256(key, msg) -> mac — mirror of hmac_verify for the one
+ * frame the P4 SEALS itself (BUS_T_OTA_START, "otastart"||ver_le(4)). */
+static psa_status_t hmac_compute(const uint8_t key[32], const uint8_t *msg,
+                                 size_t msg_len, uint8_t mac[32])
+{
+    psa_key_attributes_t a = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&a, PSA_KEY_TYPE_HMAC);
+    psa_set_key_usage_flags(&a, PSA_KEY_USAGE_SIGN_MESSAGE);
+    psa_set_key_algorithm(&a, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+    psa_key_id_t id = 0;
+    psa_status_t st = psa_import_key(&a, key, 32, &id);
+    if (st == PSA_SUCCESS) {
+        size_t ml = 0;
+        st = psa_mac_compute(id, PSA_ALG_HMAC(PSA_ALG_SHA_256),
+                             msg, msg_len, mac, 32, &ml);
         psa_destroy_key(id);
     }
     return st;
@@ -319,291 +347,480 @@ void ota_update_enroll_bus_mac(const uint8_t k_ota_bus[32])
     }
 }
 
-/* ---- manifest + HTTP ---------------------------------------------------- */
+/* ---- §18.4 bus-streaming OTA (D1 closure) --------------------------------
+ *
+ * The P4 has no netif, so the engine downloads and streams (bus_proto.h
+ * §18.4 diagram). Everything below runs in a dedicated task: the bus rx
+ * task only validates + copies one frame into the single-slot mailbox. */
 
-/* Minimal manual JSON value scan (same posture as ota_engine.c's
- * /config relay — no JSON dependency in the app). Returns the char
- * after "\"key\":", NULL when absent. */
-static const char *json_value(const char *js, const char *key)
+/* Idle teardown: if the engine dies mid-stream the P4 must not sit on
+ * an armed session forever (a later BEGIN would hit BUSY). The engine
+ * ABORTs on its own failures; this timeout is the backstop and covers
+ * the engine's per-step retry budgets while a stream is armed — the
+ * BLOCK/COMMIT 3 x 5 s with margin (BEGIN's long 60 s x 2 budget runs
+ * while no session is armed yet, so it never races this timer). */
+#define OTA_IDLE_TIMEOUT_MS 30000
+
+/* Single-slot mailbox: the bus rx task copies ONE streaming frame in
+ * and notifies the ota task, which processes + ACKs it. Safe because
+ * the engine is strictly stop-and-wait (bus_proto.h §18.4): it never
+ * puts a second OTA frame on the wire before the previous ACK, so a
+ * frame arriving while the slot is occupied is a protocol violation
+ * and is dropped without acknowledgement — ONE exception (D1-c): an
+ * incoming ABORT outranks a frame still pending in the slot, via the
+ * s_abort_pend latch. Without the priority, an engine that times out
+ * a BEGIN mid-erase would have its ABORT dropped (slot busy holding a
+ * stale retried BEGIN) and the stale BEGIN would then re-arm a dead
+ * session and wedge the NEXT session's BEGIN with BUSY. The latch is
+ * used instead of a direct slot overwrite because the ota task may be
+ * mid-copy of the slot: while the latch is armed nothing new enters
+ * the slot, so the frame it holds provably predates the ABORT and is
+ * drained as stale. See bus_proto.h §18.4 "P4 admission + mailbox". */
+typedef struct {
+    uint8_t  type;                    /* BUS_T_OTA_* frame type */
+    uint16_t len;                    /* validated body length */
+    uint8_t  body[6 + BUS_OTA_BLOCK_DATA_MAX];  /* worst case: BLOCK */
+} ota_rx_msg_t;
+
+static ota_rx_msg_t s_rx;            /* bus rx task -> ota task */
+static volatile bool s_rx_full;
+/* D1-c abort latch: set by the bus rx task when an ABORT arrives while
+ * the slot is full; drained by the ota task BEFORE the slot, and any
+ * frame still in the slot is discarded as stale. */
+static volatile bool s_abort_pend;
+static volatile uint8_t s_abort_reason;
+static TaskHandle_t s_task;
+
+/* Session state, owned by the ota task alone (the bus rx task reads
+ * s_active only to skip duplicate offers). */
+static volatile bool s_active;       /* BEGIN accepted, esp_ota open */
+static uint32_t s_ver;               /* image version (BEGIN) */
+static uint32_t s_size;              /* exact image size (BEGIN) */
+static uint32_t s_written;           /* bytes written so far */
+static uint32_t s_blocks;            /* blocks written so far */
+static uint32_t s_next_seq;          /* next expected block seq */
+static uint8_t  s_sig[64];           /* detached Ed25519 sig (BEGIN) */
+static esp_ota_handle_t s_handle;
+
+static void ack_send(uint8_t what, uint8_t status, uint32_t seq)
 {
-    char pat[24];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(js, pat);
-    if (!p) {
-        return NULL;
-    }
-    p = strchr(p + strlen(pat), ':');
-    if (!p) {
-        return NULL;
-    }
-    p++;
-    while (*p == ' ' || *p == '\t') {
-        p++;
-    }
-    return p;
+    bus_ota_ack_t a = { .what = what, .status = status, .seq = seq };
+    bus_client_ota_ack(&a);
 }
 
-static bool json_u32(const char *js, const char *key, uint32_t *out)
+/* Tear the session down WITHOUT touching the boot flags: esp_ota_abort
+ * invalidates the half-written slot and keeps the running partition
+ * booting (the property esp_https_ota_abort had in the retired direct
+ * path). */
+static void stream_teardown(void)
 {
-    const char *p = json_value(js, key);
-    if (!p) {
-        return false;
+    if (!s_active) {
+        return;
     }
-    char *end = NULL;
-    unsigned long v = strtoul(p, &end, 10);
-    if (end == p) {
-        return false;
-    }
-    *out = (uint32_t)v;
-    return true;
-}
-
-/* Bare string value; backslash escapes are rejected (our manifest
- * carries plain-ASCII URLs and hex signatures, nothing that needs
- * escaping — an escaped one is a malformed manifest). */
-static bool json_str(const char *js, const char *key, char *out, size_t cap)
-{
-    const char *p = json_value(js, key);
-    if (!p || *p != '"') {
-        return false;
-    }
-    p++;
-    size_t n = 0;
-    while (p[n] && p[n] != '"') {
-        if (p[n] == '\\' || n + 1 >= cap) {
-            return false;
-        }
-        out[n] = p[n];
-        n++;
-    }
-    if (p[n] != '"') {
-        return false;
-    }
-    out[n] = 0;
-    return true;
-}
-
-/* GET one small JSON body (net_client.c net_get style, no auth header).
- * Reads the whole body in a loop — single reads truncate on any body
- * larger than one TCP segment. */
-static esp_err_t http_get(const char *url, char *buf, size_t cap,
-                          size_t *out_len)
-{
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .timeout_ms = 15000,
-        .buffer_size = 1024,
-    };
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) {
-        return ESP_FAIL;
-    }
-    esp_err_t err = esp_http_client_open(c, 0);
+    s_active = false;
+    esp_err_t err = esp_ota_abort(s_handle);
     if (err != ESP_OK) {
-        esp_http_client_cleanup(c);
-        return err;
+        ESP_LOGW(TAG, "ota abort: %s", esp_err_to_name(err));
     }
-    (void)esp_http_client_fetch_headers(c);
-    int status = esp_http_client_get_status_code(c);
-    if (status != 200) {
-        esp_http_client_close(c);
-        esp_http_client_cleanup(c);
-        ESP_LOGW(TAG, "GET %s -> HTTP %d", url, status);
-        return ESP_ERR_INVALID_STATE;
-    }
-    size_t got = 0;
-    while (got < cap - 1) {
-        int r = esp_http_client_read(c, buf + got, (int)(cap - 1 - got));
-        if (r <= 0) {
-            break;
-        }
-        got += (size_t)r;
-    }
-    esp_http_client_close(c);
-    esp_http_client_cleanup(c);
-    buf[got] = 0;
-    *out_len = got;
-    return got > 0 ? ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
-/* ---- download + verify + commit ------------------------------------------ */
+/* --- BEGIN: MAC, downgrade re-check, esp_ota_begin ---------------------- */
 
-static esp_err_t ota_update_start(const char *url, const uint8_t sig[64],
-                                  size_t size, uint32_t ver)
+static void on_begin(const bus_ota_begin_t *b)
 {
+    /* MAC first, silent drop on failure (T2 posture, bus_proto.h). */
+    uint8_t k_bus[32];
+    if (!nvs_read_blob32(NVS_BUSMAC, k_bus)) {
+        ESP_LOGW(TAG, "OTA_BEGIN dropped: K_ota_bus not enrolled "
+                 "(pairing not complete)");
+        return;
+    }
+    uint8_t msg[16];
+    size_t mlen = bus_ota_begin_mac_msg(msg, b->ver, b->size);
+    if (hmac_verify(k_bus, msg, mlen, b->hmac) != PSA_SUCCESS) {
+        ESP_LOGW(TAG, "OTA_BEGIN MAC mismatch — dropped, no ack");
+        return;
+    }
+
+    /* BEGIN retry after a lost ACK: idempotent re-ack of the very
+     * session we already armed (no re-begin, no state change). */
+    if (s_active) {
+        if (b->ver == s_ver && b->size == s_size) {
+            ack_send(BUS_OTA_ACK_BEGIN, BUS_OTA_E_OK, 0);
+            return;
+        }
+        ESP_LOGW(TAG, "OTA_BEGIN refused: a stream is already active");
+        ack_send(BUS_OTA_ACK_BEGIN, BUS_OTA_E_BUSY, 0);
+        return;
+    }
+
+    /* The manifest may have moved on since the offer; the P4 re-checks
+     * the sticky downgrade guard at BEGIN too (same NVS record the
+     * offer was checked against). */
+    uint32_t installed = 0;
+    (void)nvs_read_u32(NVS_VER, &installed);
+    if (!bus_ota_ver_ok(installed, b->ver)) {
+        ESP_LOGI(TAG, "OTA_BEGIN ver %u <= installed %u — refused",
+                 (unsigned)b->ver, (unsigned)installed);
+        ack_send(BUS_OTA_ACK_BEGIN, BUS_OTA_E_DOWNGRADE, 0);
+        return;
+    }
     uint8_t pub[32];
     if (!nvs_read_blob32(NVS_PUB, pub)) {
-        ESP_LOGW(TAG, "no OTA verify key installed — update refused "
-                 "(provision first)");
-        return ESP_ERR_INVALID_STATE;
+        ESP_LOGW(TAG, "OTA_BEGIN refused: no verify key installed");
+        ack_send(BUS_OTA_ACK_BEGIN, BUS_OTA_E_NOKEY, 0);
+        return;
+    }
+    if (b->size == 0) {
+        ack_send(BUS_OTA_ACK_BEGIN, BUS_OTA_E_BADSEQ, 0);
+        return;
     }
 
-    esp_http_client_config_t hc = {
-        .url = url,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .timeout_ms = 15000,
-        .keep_alive_enable = true,
-    };
-    esp_https_ota_config_t cfg = {
-        .http_config = &hc,
-        .bulk_flash_erase = true,
-    };
+    /* Same slot the retired direct path used (both call
+     * esp_ota_get_next_update_partition(NULL), which walks ota_0..ota_1
+     * after the running slot — deterministic, so the mmap at COMMIT
+     * maps exactly what begin() opened). */
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    if (!part || b->size > part->size) {
+        ESP_LOGE(TAG, "update slot missing/too small for %u bytes — refused",
+                 (unsigned)b->size);
+        ack_send(BUS_OTA_ACK_BEGIN, BUS_OTA_E_FLASH, 0);
+        return;
+    }
+    esp_err_t err = esp_ota_begin(part, b->size, &s_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin: %s — refused", esp_err_to_name(err));
+        ack_send(BUS_OTA_ACK_BEGIN, BUS_OTA_E_FLASH, 0);
+        return;
+    }
+    s_active = true;
+    s_ver = b->ver;
+    s_size = b->size;
+    s_written = 0;
+    s_blocks = 0;
+    s_next_seq = 0;
+    memcpy(s_sig, b->sig, sizeof(s_sig));
+    ESP_LOGI(TAG, "stream begin: ver %u, %u bytes into %s",
+             (unsigned)b->ver, (unsigned)b->size, part->label);
+    ack_send(BUS_OTA_ACK_BEGIN, BUS_OTA_E_OK, 0);
+}
 
-    esp_https_ota_handle_t ota = NULL;
-    esp_err_t err = esp_https_ota_begin(&cfg, &ota);
-    if (err != ESP_OK || !ota) {
-        ESP_LOGE(TAG, "ota begin failed: %s", esp_err_to_name(err));
-        return err != ESP_OK ? err : ESP_FAIL;
+/* --- BLOCK: seq gate + esp_ota_write ------------------------------------- */
+
+static void on_block(uint32_t seq, uint16_t len, const uint8_t *data)
+{
+    if (!s_active) {
+        ESP_LOGW(TAG, "OTA_BLOCK with no session — dropped");
+        return;
+    }
+    /* Seq gate FIRST (bus_proto.h §18.4): a duplicate must re-ack
+     * WITHOUT the size gate — a lost-ACK retry of the final block has
+     * written + len > size and would otherwise kill a stream whose
+     * bytes all landed. */
+    switch (bus_ota_block_seq_check(s_next_seq, seq)) {
+    case BUS_OTA_RX_DUP:
+        /* Lost-ACK retry of an already-written block (or a hostile
+         * replay — indistinguishable, and equally harmless): re-ack,
+         * NEVER rewrite; the slot keeps the first copy. */
+        ack_send(BUS_OTA_ACK_BLOCK, BUS_OTA_E_OK, seq);
+        return;
+    case BUS_OTA_RX_GAP:
+        ESP_LOGW(TAG, "block %u out of order (expected %u) — aborted",
+                 (unsigned)seq, (unsigned)s_next_seq);
+        stream_teardown();
+        ack_send(BUS_OTA_ACK_BLOCK, BUS_OTA_E_BADSEQ, seq);
+        return;
+    default:
+        break;   /* BUS_OTA_RX_WRITE */
+    }
+    if (!bus_ota_block_len_ok(s_written, s_size, len)) {
+        ESP_LOGW(TAG, "block %u len %u invalid (written %u/%u) — aborted",
+                 (unsigned)seq, len, (unsigned)s_written, (unsigned)s_size);
+        stream_teardown();
+        ack_send(BUS_OTA_ACK_BLOCK, BUS_OTA_E_BADSEQ, seq);
+        return;
+    }
+    if (esp_ota_write(s_handle, data, len) != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_write failed at seq %u — aborted",
+                 (unsigned)seq);
+        stream_teardown();
+        ack_send(BUS_OTA_ACK_BLOCK, BUS_OTA_E_FLASH, seq);
+        return;
+    }
+    s_written += len;
+    s_blocks++;
+    s_next_seq++;
+    ack_send(BUS_OTA_ACK_BLOCK, BUS_OTA_E_OK, seq);
+}
+
+/* --- COMMIT: cross-check, mmap + Ed25519, esp_ota_end, NVS ver ----------- */
+
+static void on_commit(const bus_ota_commit_t *c)
+{
+    if (!s_active) {
+        ESP_LOGW(TAG, "OTA_COMMIT with no session — dropped");
+        return;
+    }
+    /* MAC first, silent drop on failure (T2 posture). The ver is NOT
+     * in the frame — it is the session's BEGIN ver, MAC-bound here. */
+    uint8_t k_bus[32];
+    if (!nvs_read_blob32(NVS_BUSMAC, k_bus)) {
+        return;
+    }
+    uint8_t msg[17];
+    size_t mlen = bus_ota_commit_mac_msg(msg, s_ver, c->total_blocks);
+    if (hmac_verify(k_bus, msg, mlen, c->hmac) != PSA_SUCCESS) {
+        ESP_LOGW(TAG, "OTA_COMMIT MAC mismatch — dropped, no ack");
+        return;
     }
 
-    while (1) {
-        err = esp_https_ota_perform(ota);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "ota download failed: %s — aborted, running "
-                     "partition kept", esp_err_to_name(err));
-            esp_https_ota_abort(ota);
-            return err;
-        }
-        if (esp_https_ota_is_complete_data_received(ota)) {
-            break;
-        }
-    }
-    if (esp_https_ota_get_status_code(ota) != 200) {
-        ESP_LOGE(TAG, "image url -> HTTP %d — aborted",
-                 esp_https_ota_get_status_code(ota));
-        esp_https_ota_abort(ota);
-        return ESP_ERR_INVALID_STATE;
-    }
-    int got = esp_https_ota_get_image_len_read(ota);
-    if ((size_t)got != size) {
-        ESP_LOGE(TAG, "downloaded %d of %u bytes — aborted", got,
-                 (unsigned)size);
-        esp_https_ota_abort(ota);
-        return ESP_ERR_INVALID_SIZE;
+    /* Truncation / over-long stream / count mismatch: refuse without
+     * touching the boot flags. */
+    if (!bus_ota_stream_complete(s_size, s_written, s_blocks,
+                                 c->total_blocks)) {
+        ESP_LOGE(TAG, "stream incomplete: %u of %u bytes, %u of %u "
+                 "blocks — aborted, running partition kept",
+                 (unsigned)s_written, (unsigned)s_size, (unsigned)s_blocks,
+                 (unsigned)c->total_blocks);
+        stream_teardown();
+        ack_send(BUS_OTA_ACK_COMMIT, BUS_OTA_E_VERIFY, 0);
+        return;
     }
 
     /* Verify the RAW written image by mapping the SAME slot begin()
-     * wrote (both sides use esp_ota_get_next_update_partition(NULL):
-     * running slot -> next of ota_0/ota_1 — deterministic). mmap maps
-     * the enclosing 64K pages and hands back an offset pointer. */
-    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
-    if (!part || size > part->size) {
-        ESP_LOGE(TAG, "update slot missing/too small for %u bytes — aborted",
-                 (unsigned)size);
-        esp_https_ota_abort(ota);
-        return ESP_FAIL;
+     * wrote; mmap maps the enclosing 64K pages and hands back an
+     * offset pointer. The boot slot is switched only AFTER the
+     * signature checks out — esp_ota_end just validates the image and
+     * frees the write handle; esp_ota_set_boot_partition below is the
+     * call that flips otadata — so a failed verify leaves the running
+     * partition booting. */
+    uint8_t pub[32];
+    if (!nvs_read_blob32(NVS_PUB, pub)) {
+        stream_teardown();
+        ack_send(BUS_OTA_ACK_COMMIT, BUS_OTA_E_NOKEY, 0);
+        return;
     }
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     const void *map = NULL;
     esp_partition_mmap_handle_t mh;
-    err = esp_partition_mmap(part, 0, size, ESP_PARTITION_MMAP_DATA,
-                            &map, &mh);
+    esp_err_t err = part ? esp_partition_mmap(part, 0, s_size,
+                            ESP_PARTITION_MMAP_DATA, &map, &mh)
+                         : ESP_FAIL;
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "slot mmap failed: %s — aborted",
                  esp_err_to_name(err));
-        esp_https_ota_abort(ota);
-        return err;
+        stream_teardown();
+        ack_send(BUS_OTA_ACK_COMMIT, BUS_OTA_E_VERIFY, 0);
+        return;
     }
-    bool ok = ed25519_verify(sig, (const unsigned char *)map, size, pub) == 1;
+    bool ok = ed25519_verify(s_sig, (const unsigned char *)map, s_size,
+                             pub) == 1;
     esp_partition_munmap(mh);
     if (!ok) {
         ESP_LOGE(TAG, "Ed25519 signature INVALID — aborted, running "
                  "partition kept");
-        esp_https_ota_abort(ota);
-        return ESP_ERR_INVALID_CRC;
+        stream_teardown();
+        ack_send(BUS_OTA_ACK_COMMIT, BUS_OTA_E_VERIFY, 0);
+        return;
     }
 
-    /* Commit. finish() is the ONLY call that switches the boot
-     * partition (esp_https_ota.c); every earlier exit keeps the
-     * running slot booting. */
-    err = esp_https_ota_finish(ota);
+    err = esp_ota_end(s_handle);
+    s_active = false;
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "ota finish failed: %s — running partition kept",
+        ESP_LOGE(TAG, "esp_ota_end: %s — running partition kept",
                  esp_err_to_name(err));
-        return err;
+        ack_send(BUS_OTA_ACK_COMMIT, BUS_OTA_E_FLASH, 0);
+        return;
+    }
+
+    /* D1-a: esp_ota_end only VALIDATES the image and frees the write
+     * handle — in IDF v6.1.1 the otadata switch happens ONLY here, in
+     * esp_ota_set_boot_partition (the retired esp_https_ota path did
+     * this internally; the bus-stream rewrite dropped it, so streamed
+     * updates validated but never activated — and the NVS ver write
+     * below then blocked re-offering the same ver). part is the same
+     * slot begin() opened (esp_ota_get_next_update_partition is
+     * deterministic, and no reboot happened mid-session). Switch the
+     * boot slot BEFORE recording the ver: on failure the ver is NOT
+     * written, so the engine can re-offer this ver and the whole
+     * stream retries onto the same validated slot. */
+    err = esp_ota_set_boot_partition(part);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_set_boot_partition: %s — ver NOT "
+                 "recorded, same ver can be re-offered",
+                 esp_err_to_name(err));
+        ack_send(BUS_OTA_ACK_COMMIT, BUS_OTA_E_FLASH, 0);
+        return;
     }
 
     /* Record the installed version so the downgrade guard can see it
-     * (best effort — a failed write only loses the guard, not the slot). */
+     * (best effort — a failed write only loses the guard, not the
+     * slot). */
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        esp_err_t e = nvs_set_u32(h, NVS_VER, ver);
+        esp_err_t e = nvs_set_u32(h, NVS_VER, s_ver);
         if (e == ESP_OK) {
             nvs_commit(h);
         }
         nvs_close(h);
     }
-    ESP_LOGI(TAG, "update ver %u downloaded, Ed25519-verified and "
-             "committed — the new slot boots on the next reboot", ver);
-    return ESP_OK;
+    ESP_LOGI(TAG, "update ver %u streamed, Ed25519-verified and "
+             "activated (boot slot switched) — the new slot boots on "
+             "the next reboot", (unsigned)s_ver);
+    ack_send(BUS_OTA_ACK_COMMIT, BUS_OTA_E_OK, 0);
 }
 
-static void ota_task(void *arg)
+static void on_abort(uint8_t reason)
 {
-    uint32_t offer_ver = (uint32_t)(uintptr_t)arg;
-
-    /* Downgrade guard against the installed record: refuse ver <= it. */
-    uint32_t installed = 0;
-    (void)nvs_read_u32(NVS_VER, &installed);
-    if (offer_ver <= installed) {
-        ESP_LOGI(TAG, "update offer ver %u <= installed %u — refused",
-                 offer_ver, installed);
-        goto done;
+    if (!s_active) {
+        return;
     }
-
-    /* Fetch the manifest: {"ver","size","url","sig"} with sig = hex
-     * of the 64-byte detached Ed25519 signature over the raw image. */
-    char murl[288];
-    snprintf(murl, sizeof(murl), "%s/manifest.json",
-             CONFIG_CLOCK_OTA_URL_BASE);
-    char mf[1024];
-    size_t mlen = 0;
-    if (http_get(murl, mf, sizeof(mf), &mlen) != ESP_OK) {
-        ESP_LOGW(TAG, "manifest fetch failed — update not started");
-        goto done;
-    }
-
-    uint32_t mver = 0, msize = 0;
-    char url[256];
-    char sighex[129];
-    uint8_t sig[64];
-    if (!json_u32(mf, "ver", &mver) || !json_u32(mf, "size", &msize) ||
-        !json_str(mf, "url", url, sizeof(url)) ||
-        !json_str(mf, "sig", sighex, sizeof(sighex)) ||
-        !hex_decode(sighex, sig, sizeof(sig))) {
-        ESP_LOGW(TAG, "manifest malformed — update refused");
-        goto done;
-    }
-    if (mver <= installed) {
-        ESP_LOGI(TAG, "manifest ver %u <= installed %u — refused "
-                 "(downgrade guard)", mver, installed);
-        goto done;
-    }
-    if (mver != offer_ver) {
-        ESP_LOGW(TAG, "manifest ver %u != offered %u (stale offer?) — "
-                 "manifest wins", mver, offer_ver);
-    }
-    if (msize == 0) {
-        ESP_LOGW(TAG, "manifest size is 0 — update refused");
-        goto done;
-    }
-
-    (void)ota_update_start(url, sig, msize, mver);
-done:
-    s_ota_busy = false;
-    vTaskDelete(NULL);
+    stream_teardown();
+    ESP_LOGW(TAG, "engine aborted the stream (reason 0x%02x) — slot "
+             "invalidated, running partition kept", reason);
 }
+
+/* ---- ota task ------------------------------------------------------------
+ * esp_ota_begin's partition erase takes seconds and every block costs a
+ * flash write — this task keeps all of that OFF the bus rx task
+ * (heartbeats, TIME, ROWS_BATCH keep flowing while an update streams). */
+static void ota_stream_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        uint32_t n = ulTaskNotifyTake(pdTRUE, s_active
+                                        ? pdMS_TO_TICKS(OTA_IDLE_TIMEOUT_MS)
+                                        : portMAX_DELAY);
+        if (n == 0) {
+            if (s_active) {
+                ESP_LOGW(TAG, "stream idle %d ms — session torn down",
+                         OTA_IDLE_TIMEOUT_MS);
+                stream_teardown();
+            }
+            continue;
+        }
+        /* D1-c: the ABORT latch drains FIRST and outranks the slot.
+         * Any frame still in the slot arrived BEFORE the latched ABORT
+         * (nothing new enters the slot while the latch is armed), so
+         * it is stale by definition — discard it without processing:
+         * a pending BEGIN would otherwise re-arm a session the engine
+         * just killed and wedge the NEXT session's BEGIN with BUSY. */
+        if (s_abort_pend) {
+            s_abort_pend = false;
+            if (s_rx_full) {
+                ESP_LOGW(TAG, "stale pending OTA frame (type 0x%02x) "
+                         "discarded — latched ABORT outranks it",
+                         s_rx.type);
+                s_rx_full = false;
+            }
+            on_abort(s_abort_reason);
+            continue;
+        }
+        if (!s_rx_full) {
+            continue;   /* spurious wake: nothing queued */
+        }
+        ota_rx_msg_t m = s_rx;   /* consume before the next frame may land */
+        s_rx_full = false;
+
+        switch (m.type) {
+        case BUS_T_OTA_BEGIN:
+            if (m.len >= sizeof(bus_ota_begin_t)) {
+                bus_ota_begin_t b;
+                memcpy(&b, m.body, sizeof(b));
+                on_begin(&b);
+            }
+            break;
+        case BUS_T_OTA_BLOCK: {
+            /* body: seq u32 | len u16 | data[len]; on_stream_frame
+             * already proved len == m.len - 6. */
+            bus_ota_block_t h;
+            memcpy(&h, m.body, 6);
+            on_block(h.seq, h.len, m.body + 6);
+            break;
+        }
+        case BUS_T_OTA_COMMIT:
+            if (m.len >= sizeof(bus_ota_commit_t)) {
+                bus_ota_commit_t c;
+                memcpy(&c, m.body, sizeof(c));
+                on_commit(&c);
+            }
+            break;
+        case BUS_T_OTA_ABORT:
+            if (m.len >= 1) {
+                on_abort(m.body[0]);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/* bus_client RX entry point for the four §18.4 streaming frames. Runs
+ * in the bus rx task: validate cheaply (the EXACT body-size gate
+ * below), copy at most one frame into the slot, notify the ota task —
+ * never blocks, never writes flash. */
+void ota_update_on_stream_frame(uint8_t type, const uint8_t *body,
+                                uint16_t len)
+{
+    ota_ensure_init();
+
+    /* D1-b: EXACT body-size admission BEFORE the mailbox copy — the
+     * bus can deliver up to 1094-byte bodies (BUS_RX_MAX 1104 minus
+     * the 10-byte frame overhead), while the slot's body is 1030
+     * bytes, so a forged CRC-valid BEGIN with a 1094-byte body used to
+     * pass the old lower-bound check and overflow 64 bytes past s_rx
+     * BEFORE any MAC check ran. Malformed sizes are dropped without
+     * acknowledgement (T2). Shared inline: the host test compiles
+     * this exact gate, so firmware and test cannot drift. */
+    if (!bus_ota_frame_len_ok(type, body, len)) {
+        return;
+    }
+
+    if (!s_task) {
+        /* First streaming frame ever: the handler task is created here
+         * (this runs only in the bus rx task — no create race). */
+        if (xTaskCreate(ota_stream_task, "ota_stream", 8192, NULL, 5,
+                        &s_task) != pdPASS) {
+            ESP_LOGE(TAG, "ota task alloc failed — frame dropped");
+            return;
+        }
+    }
+    if (type == BUS_T_OTA_ABORT && s_rx_full) {
+        /* D1-c: an incoming ABORT outranks a frame still pending in
+         * the slot — the engine that just gave up must not leave a
+         * stale BEGIN behind to re-arm a dead session. Overwriting the
+         * slot directly would race the ota task's consume copy, so
+         * the eviction rides the latch: the ota task drains it first
+         * and discards whatever the slot holds (it predates the
+         * ABORT). */
+        s_abort_reason = body[0];
+        s_abort_pend = true;
+        xTaskNotifyGive(s_task);
+        return;
+    }
+    if (s_rx_full) {
+        /* Stop-and-wait violation (bus_proto.h §18.4): drop, never
+         * overwrite an unconsumed frame. */
+        return;
+    }
+    s_rx.type = type;
+    s_rx.len = len;
+    memcpy(s_rx.body, body, len);
+    s_rx_full = true;
+    xTaskNotifyGive(s_task);
+}
+
+/* ---- update offers (BUS_T_OTA_AVAIL) ------------------------------------- */
 
 void ota_update_on_avail(const bus_ota_avail_t *a)
 {
     ota_ensure_init();
 
-    /* v5.5 (D4): the offer version is now MAC-covered — verify under
+    /* v5.5 (D4): the offer version is MAC-covered — verify under
      * K_ota_bus ("otaavail"||ver_le(4), bus_proto.h) BEFORE acting on
-     * it. Until v5.5 the ver u32 crossed the bus unauthenticated while
-     * the docs claimed MAC coverage; any unauthenticated offer (and
-     * any v5.4-era 4-byte body, which fails the bus_client size check)
-     * is dropped without acknowledgement. */
+     * it; any unauthenticated offer is dropped without
+     * acknowledgement. */
     uint8_t k_bus[32];
     if (!nvs_read_blob32(NVS_BUSMAC, k_bus)) {
         ESP_LOGW(TAG, "OTA_AVAIL dropped: K_ota_bus not enrolled "
@@ -620,25 +837,33 @@ void ota_update_on_avail(const bus_ota_avail_t *a)
 
     uint32_t installed = 0;
     (void)nvs_read_u32(NVS_VER, &installed);
-    if (ver <= installed) {
+    if (!bus_ota_ver_ok(installed, ver)) {
         ESP_LOGI(TAG, "update offer ver %u <= installed %u — refused "
-                 "(downgrade guard)", ver, installed);
+                 "(downgrade guard)", (unsigned)ver, (unsigned)installed);
+        return;
+    }
+    if (s_active) {
+        ESP_LOGW(TAG, "update offer ver %u skipped — a stream is running",
+                 (unsigned)ver);
         return;
     }
 
-    /* Never block the bus rx task on TLS — the whole download runs in
-     * its own task; a second offer while one runs is just logged. */
-    if (s_ota_busy) {
-        ESP_LOGW(TAG, "update offer ver %u skipped — update already running",
-                 ver);
+    /* D1: the P4 has no network, so it does not download — it asks the
+     * engine (which owns WiFi/LWIP/TLS) to stream the image (§18.4).
+     * The START frame is MACed under K_ota_bus ("otastart"||ver_le(4),
+     * bus_proto.h) so only a paired P4 can make the engine spend its
+     * TLS stack on a download; the P4 alone knows its installed ver,
+     * so the trigger stays exactly where it was in the direct-path
+     * days — only the transport moved to the engine. */
+    bus_ota_start_t s;
+    s.ver = ver;
+    uint8_t smsg[12];
+    size_t slen = bus_ota_start_mac_msg(smsg, ver);
+    if (hmac_compute(k_bus, smsg, slen, s.hmac) != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "OTA_START HMAC failed — offer dropped");
         return;
     }
-    s_ota_busy = true;
-    if (xTaskCreate(ota_task, "ota", 8192, (void *)(uintptr_t)ver, 4,
-                    NULL) != pdPASS) {
-        s_ota_busy = false;
-        ESP_LOGE(TAG, "ota task alloc failed — offer dropped");
-        return;
-    }
-    ESP_LOGI(TAG, "update offer ver %u accepted — fetching manifest", ver);
+    bus_client_ota_start(&s);
+    ESP_LOGI(TAG, "update offer ver %u accepted — engine asked to stream",
+             (unsigned)ver);
 }

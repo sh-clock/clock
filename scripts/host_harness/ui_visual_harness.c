@@ -202,31 +202,55 @@ int main(int argc, char **argv)
         ui_settings_setup_update(1, qr, pass);
     }
 #endif
+    /* Order invariant: the unpaired announce is applied BEFORE this
+     * snap — snap 4 is the state a real user sees (settings open,
+     * announce lands: QR visible without scrolling). */
     pump(500);
     snprintf(path, sizeof(path), "%s_settings.ppm", prefix);
     write_ppm(path);
 
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
     /* ---- 4b) pairing-QR audit snap ----
-     * The REAL layout (ui_settings.c) puts the 100x100 QR to the
-     * right of the pairing text column. The REAL 32-char base32 pass
-     * label (446px in montserrat_20) plus the QR exceeds the 460px
-     * panel's inner width, so the flex row pushes the QR past the
-     * panel's right edge where the panel clips it — with a real
-     * announce the QR is invisible in the unscrolled view (same on
-     * the device's 800x480 logical canvas; see snap 4). Scroll the
-     * QR into view — a gesture a real user can do on the panel —
-     * and snap it so the QR itself is auditable. */
+     * ui_settings.c wraps the 32-char pass label at 300px, so the
+     * 100x100 QR fits INSIDE the 460px panel next to it, within the
+     * 384px inner height (see the height budget in ui_settings.c's
+     * pairing row). Snap 4 above already contains the QR unscrolled;
+     * this snap is the dedicated close audit of it. Machine-check the
+     * unscrolled invariant first — the QR bbox must lie fully inside
+     * the panel's content area — so a layout regression (or a stale
+     * snap artifact) cannot pass silently; the scroll_to_view below is
+     * a no-op today and is kept only as a belt-and-suspenders
+     * guarantee. */
     {
         lv_obj_t *qr = find_qr(lv_screen_active());
         if (!qr) {
             printf("QR widget NOT found on settings screen!\n");
         } else {
-            lv_area_t c;
+            lv_area_t c, pc;
             lv_obj_get_coords(qr, &c);
             printf("QR widget at (%d,%d)-(%d,%d), render_valid=%d%s\n",
                    c.x1, c.y1, c.x2, c.y2, lv_qrcode_is_render_valid(qr),
                    lv_obj_has_flag(qr, LV_OBJ_FLAG_HIDDEN) ? " HIDDEN" : "");
+            /* panel = qr -> pairing row2 -> panel; the panel clips its
+             * children to its content area (inside the padding), so
+             * that is the box the QR must fit in. */
+            lv_obj_t *pan = lv_obj_get_parent(lv_obj_get_parent(qr));
+            if (pan) {
+                lv_obj_get_coords(pan, &pc);
+                int pl = lv_obj_get_style_pad_left(pan, 0);
+                int pr = lv_obj_get_style_pad_right(pan, 0);
+                int pt = lv_obj_get_style_pad_top(pan, 0);
+                int pb = lv_obj_get_style_pad_bottom(pan, 0);
+                int ok = c.x1 >= pc.x1 + pl && c.x2 <= pc.x2 - pr &&
+                         c.y1 >= pc.y1 + pt && c.y2 <= pc.y2 - pb;
+                printf("panel (%d,%d)-(%d,%d) pad l/r/t/b=%d/%d/%d/%d; "
+                       "QR fully inside panel content area (unscrolled): %s\n",
+                       pc.x1, pc.y1, pc.x2, pc.y2, pl, pr, pt, pb,
+                       ok ? "YES" : "NO");
+            }
+#ifdef HARNESS_DEBUG_TREE
+            dump_tree(lv_screen_active(), 0);
+#endif
             lv_obj_scroll_to_view(qr, LV_ANIM_OFF);
             pump(200);
             snprintf(path, sizeof(path), "%s_settings_qr.ppm", prefix);

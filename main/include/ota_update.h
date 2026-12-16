@@ -1,24 +1,28 @@
 #pragma once
 /*
  * ota_update.h — P4-side v5.4/v5.5 OTA update (see bus_proto.h "OTA
- * updates (protocol v5.4, extended in v5.5)" for the wire protocol and
- * key rules).
+ * updates" and "bus-streaming OTA (protocol v5.5 §18.4, D1 closure)"
+ * for the wire protocol and key rules).
  *
- * Split of duties (§18.4): the C61 engine relays the phone-published
- * Ed25519 verify key and update offers as authenticated bus frames;
- * the APP alone owns the key, verifies signatures and writes the
- * image. The one secret the P4 keeps from a pairing is the OTA bus
- * MAC key K_ota_bus (NVS "otakey"/"busmac", enrolled at pairing by
- * setup_channel.c) — it authenticates exactly these control frames,
- * never data (§18.2 untouched).
+ * Split of duties (§18.4): the C61 engine owns WiFi/LWIP/TLS — it
+ * downloads the image and STREAMS it over the bus; the APP alone owns
+ * the key, verifies the signature and writes the image (the P4 has no
+ * netif; the retired direct esp_https_ota path could never work on
+ * real hardware — that was defect D1). The one secret the P4 keeps
+ * from a pairing is the OTA bus MAC key K_ota_bus (NVS
+ * "otakey"/"busmac", enrolled at pairing by setup_channel.c) — it
+ * authenticates exactly these control frames, never data (§18.2
+ * untouched).
  *
- * v5.5 coverage (both control frames fully MAC-covered under
- * K_ota_bus, message layouts shared via bus_proto.h inlines):
- *   - BUS_T_OTA_KEY: domain || epoch_le(4) || pub — the monotonic
- *     epoch (NVS "otakey"/"epoch") makes key installs/rotations
- *     replay-proof.
+ * v5.5 MAC coverage (message layouts shared via bus_proto.h inlines):
+ *   - BUS_T_OTA_KEY: "otakey"/"otakey-rot" || epoch_le(4) || pub —
+ *     the monotonic epoch (NVS "otakey"/"epoch") makes key installs/
+ *     rotations replay-proof.
  *   - BUS_T_OTA_AVAIL: "otaavail" || ver_le(4) — the offered version
- *     is authenticated (it crossed the bus unauthenticated in v5.4).
+ *     is authenticated.
+ *   - OTA_START (sealed BY the P4): "otastart" || ver_le(4).
+ *   - OTA_BEGIN: "otabegin" || ver_le(4) || size_le(4).
+ *   - OTA_COMMIT: "otacommit" || ver_le(4) || total_blocks_le(4).
  *
  * Ed25519 verification uses the vendored orlp/ed25519 ref10 subset
  * (third_party/ed25519, zlib license): mbedTLS 4.1.1 PSA has no
@@ -68,12 +72,27 @@ void ota_update_on_key_frame(const bus_ota_key_t *f);
  * (bus_ota_avail_t = ver u32 + hmac[32], v5.5). The offer is first
  * authenticated — HMAC-SHA256(K_ota_bus, "otaavail"||ver_le(4)) must
  * verify — then the downgrade guard applies: ver <= installed NVS
- * "otakey"/"ver" is refused; anything newer fetches the
- * CONFIG_CLOCK_OTA_URL_BASE manifest and runs the download ->
- * Ed25519 verify -> commit flow in its own task (the bus rx task
- * must not block on TLS). An unauthenticated or stale-body (v5.4,
- * 4-byte) offer is dropped without acknowledgement. */
+ * "otakey"/"ver" is refused. A NEWER offer is accepted by sending a
+ * MACed BUS_T_OTA_START asking the engine to stream the image (the
+ * engine owns WiFi/LWIP/TLS, §18.4); the actual stream arrives as
+ * OTA_BEGIN/OTA_BLOCK/OTA_COMMIT and lands in
+ * ota_update_on_stream_frame below. An unauthenticated or stale-body
+ * (v5.4, 4-byte) offer is dropped without acknowledgement. */
 void ota_update_on_avail(const bus_ota_avail_t *a);
+
+/* bus_client RX entry point for the four §18.4 streaming frames
+ * (OTA_BEGIN 0x84, OTA_BLOCK 0x07, OTA_COMMIT 0x85, OTA_ABORT 0x0D).
+ * Runs in the bus rx task: it validates the body, copies at most one
+ * frame into a single-slot mailbox and wakes the dedicated ota task
+ * (stop-and-wait: the engine never has a second frame in flight
+ * before an ACK, bus_proto.h §18.4). The ota task owns the session:
+ * BEGIN -> MAC + downgrade re-check + esp_ota_begin; BLOCK -> strict
+ * seq gate (duplicates re-ACKed, never rewritten; gaps abort) +
+ * esp_ota_write; COMMIT -> size/count cross-check + mmap + Ed25519
+ * verify + esp_ota_end + NVS ver update, ONLY in that order, so a
+ * failed verify never touches the boot flags; ABORT -> teardown. */
+void ota_update_on_stream_frame(uint8_t type, const uint8_t *body,
+                                uint16_t len);
 
 /* setup_channel_on_announce (v5.4 pairing): enroll the K_ota_bus this
  * side derived (HKDF info "clock-v5/ota/bus" over the same X25519

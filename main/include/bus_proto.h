@@ -16,6 +16,16 @@
  * short frame simply fails the size check / MAC and is dropped
  * without acknowledgement.
  *
+ * v5.5 §18.4 addition (D1 closure): the bus-streaming OTA download
+ * the docs always promised — the C61 engine owns WiFi/LWIP/TLS and
+ * downloads the image, the P4 (no netif) writes + Ed25519-verifies
+ * it. See the "bus-streaming OTA (v5.5 §18.4)" block below: OTA_BEGIN
+ * /OTA_COMMIT (ids reserved since the v5.0 sketch, never sent by any
+ * build) and OTA_BLOCK (dead v5.0 sketch layout, never sent either)
+ * get their real bodies and directions, OTA_ACK/OTA_START/OTA_ABORT
+ * are new. Still all under BUS_VERSION 1 — no existing frame layout
+ * changed on the wire.
+ *
  * v5.1 change: bus_event_t gained a trailing `flags` byte — bit0
  * carries the alarm's require_exit so an engine-relayed RING can
  * escalate on the P4 (5-min re-rings until exit proof, §11). The byte
@@ -48,9 +58,10 @@
  * "RPC: versioned framed messages over UART (>= 2 Mbaud; SDIO for
  *  headroom). Sketch: engine -> app : CONFIG_VER(ep), ROWS_BATCH
  *  (plaintext rows), EVENT(ring/silenced/snoozed), PRESENCE, TIME,
- *  NET_STATE(up/down, rssi), OTA_BLOCK(img, off), SAS_SHOW(digits)
+ *  NET_STATE(up/down, rssi), SAS_SHOW(digits), OTA_* (v5.5 §18.4:
+ *  BLOCK/BEGIN/COMMIT/ABORT, see the streaming block below)
  *  app -> engine : ROWS_ACK, TELEMETRY(batt, charging, state),
- *  EXIT_PROOF(alm, date), OTA_BEGIN/COMMIT, SAS_CONFIRM(ok)"
+ *  EXIT_PROOF(alm, date), OTA_ACK/OTA_START (v5.5 §18.4), SAS_CONFIRM(ok)"
  *
  * Wire format (little-endian, CRC-32 protected):
  *   magic(2) 0xBE 0xEF | ver u8 =1 | type u8 | len u16 LE | body[len] | crc32 u32 LE
@@ -87,22 +98,34 @@ extern "C" {
 #define BUS_T_PRESENCE     0x04             // u8 present
 #define BUS_T_TIME         0x05             // bus_time_t
 #define BUS_T_NET_STATE    0x06             // bus_net_state_t
-#define BUS_T_OTA_BLOCK     0x07             // bus_ota_block_t
+#define BUS_T_OTA_BLOCK     0x07             // bus_ota_block_t (v5.5 §18.4 streaming;
+                                              // body 7..6+BUS_OTA_BLOCK_DATA_MAX bytes)
 #define BUS_T_SAS_SHOW     0x08             // 6 ASCII digits + NUL
 #define BUS_T_HEARTBEAT    0x09             // u8 engine state flags: bit0 provisioned,
-                                             // bit1 radios_suspended (body len 1)
+                                              // bit1 radios_suspended (body len 1)
 #define BUS_T_SETUP_ANNOUNCE 0x0A           // bus_setup_announce_t (v5.2, engine unpaired)
+/* engine -> app, protocol v5.4/v5.5 (OTA updates; see the v5.4 block below) */
+#define BUS_T_OTA_KEY   0x0B             // bus_ota_key_t (Ed25519 verify key provisioning, epoch-MACed v5.5)
+#define BUS_T_OTA_AVAIL 0x0C             // bus_ota_avail_t (v5.5: ver + HMAC, Worker offers an update)
+/* engine -> app, protocol v5.5 §18.4 (bus-streaming OTA; see the
+ * §18.4 block below). OTA_BEGIN/OTA_COMMIT were reserved as app->
+ * engine ids in the v5.0 sketch and NEVER sent by any build — v5.5
+ * gives them their real engine->app bodies, so no deployed peer ever
+ * sees a different frame on the wire. */
+#define BUS_T_OTA_ABORT 0x0D             // u8 reason (engine tears the stream down)
+#define BUS_T_OTA_BEGIN 0x84             // bus_ota_begin_t (stream metadata + Ed25519 sig)
+#define BUS_T_OTA_COMMIT 0x85            // bus_ota_commit_t (all blocks sent)
 /* app -> engine */
 #define BUS_T_ROWS_ACK     0x81             // u32 max_id_stable
 #define BUS_T_TELEMETRY    0x82             // bus_telemetry_t
 #define BUS_T_EXIT_PROOF   0x83             // bus_exit_proof_t
-#define BUS_T_OTA_BEGIN    0x84             // u32 total_len, u8 slot
-#define BUS_T_OTA_COMMIT   0x85             // empty
 #define BUS_T_SAS_CONFIRM  0x86             // u8 ok
 #define BUS_T_SETUP_REQUEST 0x87            // bus_setup_request_t (v5.2) + optional wifi TLVs (v5.3)
-/* engine -> app, protocol v5.4/v5.5 (OTA updates; see the v5.4 block below) */
-#define BUS_T_OTA_KEY   0x0B             // bus_ota_key_t (Ed25519 verify key provisioning, epoch-MACed v5.5)
-#define BUS_T_OTA_AVAIL 0x0C             // bus_ota_avail_t (v5.5: ver + HMAC, Worker offers an update)
+/* app -> engine, protocol v5.5 §18.4 (bus-streaming OTA) */
+#define BUS_T_OTA_ACK    0x88             // bus_ota_ack_t (per-step ack / refusal)
+#define BUS_T_OTA_START  0x89             // bus_ota_start_t (P4 accepts an offer, asks the
+                                           // engine to stream it — the P4 alone knows its
+                                           // installed ver, so it alone triggers the download)
 
 /* --- X25519 setup channel (protocol v5.2 bootstrap) ---------------------
  *
@@ -142,9 +165,7 @@ extern "C" {
 /* --- OTA updates (protocol v5.4, extended in v5.5) ----------------------
  *
  * Spec: "Clock can be updated via OTA, keys are retained across
- * firmware versions." Two new engine->app frames (the app->engine
- * OTA_BEGIN/OTA_COMMIT ids stay reserved for the future bus-streaming
- * download path, §18.4):
+ * firmware versions." Two engine->app frames:
  *
  *   BUS_T_OTA_KEY   0x0B  bus_ota_key_t   — Ed25519 verify-key provisioning
  *   BUS_T_OTA_AVAIL 0x0C  bus_ota_avail_t — Worker offers update (v5.5: MACed)
@@ -242,6 +263,294 @@ static inline bool bus_ota_epoch_ok(uint32_t installed_epoch,
                                     uint32_t frame_epoch)
 {
     return frame_epoch > installed_epoch;
+}
+
+/* --- bus-streaming OTA (protocol v5.5 §18.4, D1 closure) ------------------
+ *
+ * The P4 app has NO network (the C61 engine owns WiFi/LWIP/TLS), so
+ * the old direct download (esp_https_ota on the P4) could never work
+ * on real hardware — offers failed closed at the manifest fetch/DNS.
+ * The real §18.4 split, as the docs always drew it: the ENGINE
+ * downloads over its TLS stack and STREAMS the image over the bus;
+ * the P4 writes it to the OTA partition, Ed25519-verifies and
+ * commits. Only the transport changed — the trigger keeps today's
+ * semantics (the engine relays a MACed offer, the P4 alone knows its
+ * installed ver, so the P4 alone decides):
+ *
+ *   engine                              P4
+ *   ------                              --
+ *   /config ota_ver ---- OTA_AVAIL(ver,mac) -->          (existing v5.5 frame)
+ *                                          MAC-verify + downgrade guard
+ *                                     <-- OTA_START(ver, mac)      0x89
+ *   fetch manifest (ver,size,url,sig) — on any failure: OTA_ABORT
+ *                                     --> OTA_BEGIN(ver,size,sig,mac) 0x84
+ *                                          MAC-verify, esp_ota_begin,
+ *                                          re-check ver > installed
+ *                                     <-- OTA_ACK(BEGIN, ok)          0x88
+ *   stream image in BUS_OTA_BLOCK_DATA_MAX-byte chunks:
+ *                                     --> OTA_BLOCK(seq, len, data)   0x07
+ *                                          seq gate, esp_ota_write
+ *                                     <-- OTA_ACK(BLOCK, ok, seq)
+ *   (stop-and-wait: the engine sends block n+1 only after block n's
+ *    ACK — at most one un-acked OTA frame exists at any instant,
+ *    which is what bounds both RX sides' buffering)
+ *   image complete:
+ *                                     --> OTA_COMMIT(total_blocks,mac) 0x85
+ *                                          size/count cross-check, mmap +
+ *                                          Ed25519 verify, esp_ota_end
+ *                                          (validates + frees),
+ *                                          esp_ota_set_boot_partition
+ *                                          (the otadata switch), NVS ver
+ *                                     <-- OTA_ACK(COMMIT, ok)
+ *   engine-side failure at any point: --> OTA_ABORT(reason)          0x0D
+ *
+ * MAC policy (K_ota_bus, the one P4-held pairing secret):
+ *   - BEGIN/COMMIT/START are MACed control frames (domains
+ *     "otabegin"/"otacommit"/"otastart"; messages below). A tampered
+ *     one is dropped WITHOUT acknowledgement (T2 posture, like
+ *     OTA_KEY/OTA_AVAIL) — the sender's retry+timeout then fails.
+ *   - BLOCK bodies are NOT MACed: the image bytes are already
+ *     end-to-end Ed25519-protected (sig in BEGIN covers the WHOLE
+ *     image) and every bus frame carries a CRC-32 — a per-block HMAC
+ *     would double the stream's crypto for no new attacker class.
+ *   - ACK/ABORT are NOT MACed: they carry no key material and can
+ *     only advance or stop a stream (pure denial surface); the
+ *     stream itself stays authenticated end-to-end. A forged ACK can
+ *     at worst make the engine skip ahead — the P4's strict seq gate
+ *     then sees a gap and refuses.
+ *
+ * Reassembly rules (enforced on the P4, host-testable below):
+ *   - the SEQ gate runs FIRST: block seq must EQUAL the expected seq
+ *     to be written; a lower seq is a duplicate (lost-ACK retry from
+ *     the engine — re-acked, NEVER rewritten: a hostile replay of an
+ *     old block cannot corrupt the slot); a higher seq is a gap ->
+ *     refusal + teardown. Ordering matters: a duplicate of the FINAL
+ *     block would otherwise fail the size gate (written + len would
+ *     exceed the BEGIN size) and kill a stream that actually landed.
+ *   - written bytes must reach the BEGIN size exactly (no
+ *     truncation, no over-long stream) and the block count must equal
+ *     COMMIT's total_blocks before esp_ota_end is allowed to run.
+ *
+ * P4 admission + mailbox (D1-b/D1-c audit fixes): every §18.4 frame
+ * body is size-gated BEFORE any copy into the ota task's mailbox —
+ * fixed-size frames at their EXACT body size, BLOCK at a well-formed
+ * 6+len with a matching len field (bus_ota_frame_len_ok, the shared
+ * inline the host test compiles). The mailbox is a single slot, safe
+ * under stop-and-wait, with ONE priority rule: an incoming ABORT
+ * outranks a frame still pending in the slot. The engine's BEGIN ack
+ * budget is deliberately long (60 s x 2 — the P4 acks BEGIN only after
+ * esp_ota_begin's synchronous slot erase, typ ~2.4 s / worst ~32 s per
+ * 1 MB image and worse as images grow; BLOCK/COMMIT stay 5 s x 3), so
+ * an engine that gives up mid-erase sends ABORT; without the priority
+ * rule that ABORT would be dropped (slot busy holding a stale retried
+ * BEGIN) and the stale BEGIN would then re-arm a dead session and
+ * wedge the NEXT session's BEGIN with BUSY. The P4 implements the
+ * priority as an abort LATCH, never a slot overwrite (a direct
+ * overwrite would race the ota task's consume copy of the slot): the
+ * latch is drained FIRST and any frame still in the slot is discarded
+ * as stale — it provably predates the ABORT, because nothing new
+ * enters the slot while the latch is armed.
+ */
+#define BUS_OTA_BLOCK_DATA_MAX 1024   /* see bus_ota_block_t: fits the two
+                                       * sides' 1104-byte RX body buffers
+                                       * (bus_client.c/bus_server.c) with
+                                       * margin; 1024 = natural flash
+                                       * write granularity */
+
+typedef struct __attribute__((packed)) {
+    uint32_t ver;          /* image version from the manifest (LE, > 0) */
+    uint32_t size;         /* EXACT image byte count (LE) */
+    uint8_t  sig[64];      /* detached Ed25519 signature over the raw
+                            * image, same domain as the retired direct
+                            * path (ota_update.c) */
+    uint8_t  hmac[32];     /* HMAC-SHA256(K_ota_bus,
+                            * "otabegin"||ver_le(4)||size_le(4)) */
+} bus_ota_begin_t;         /* 104 bytes */
+
+typedef struct __attribute__((packed)) {
+    uint32_t total_blocks; /* BLOCK frames the engine sent (LE) */
+    uint8_t  hmac[32];     /* HMAC-SHA256(K_ota_bus,
+                            * "otacommit"||ver_le(4)||total_blocks_le(4))
+                            * — ver is the BEGIN ver (session state) */
+} bus_ota_commit_t;        /* 36 bytes */
+
+/* BLOCK frame body: seq u32 | len u16 | data[len]. The wire body is
+ * 6 + len bytes (7..1030) — data is NOT zero-padded to the struct
+ * size, so the receiver must size-check the FRAME BODY, not
+ * sizeof(bus_ota_block_t), and require len == body_len - 6. 1024 was
+ * chosen as the largest power-of-two body that fits the 1104-byte RX
+ * body buffers both bus personalities compile with (1040 wire bytes
+ * incl. CRC overhead, 74 bytes margin). */
+typedef struct __attribute__((packed)) {
+    uint32_t seq;          /* 0-based, strictly +1 per frame */
+    uint16_t len;          /* valid bytes in data[]: 1024 except
+                            * possibly the final block's tail */
+    uint8_t  data[BUS_OTA_BLOCK_DATA_MAX];
+} bus_ota_block_t;         /* 1030 bytes (wire bodies are 6+len) */
+
+/* what field of bus_ota_ack_t */
+#define BUS_OTA_ACK_BLOCK  0
+#define BUS_OTA_ACK_BEGIN  1
+#define BUS_OTA_ACK_COMMIT 2
+
+/* OTA_ACK.status (P4) / internal refusal codes. The P4's refusals all
+ * ride an ACK (every step it can refuse has an ack slot); the engine
+ * aborts the stream on any nonzero status. */
+#define BUS_OTA_E_OK        0x00
+#define BUS_OTA_E_BUSY      0x81  /* P4: a stream is already active */
+#define BUS_OTA_E_DOWNGRADE 0x82 /* P4: ver <= installed (sticky guard) */
+#define BUS_OTA_E_NOKEY     0x83  /* P4: no Ed25519 verify key enrolled */
+#define BUS_OTA_E_BADSEQ    0x84  /* P4: block seq gap / malformed body */
+#define BUS_OTA_E_FLASH     0x85  /* P4: esp_ota_begin/write/end failed */
+#define BUS_OTA_E_VERIFY    0x86  /* P4: size/blocks mismatch or the
+                                   * Ed25519 signature is INVALID */
+
+/* OTA_ABORT.reason (engine side; the P4 tears its session down). */
+#define BUS_OTA_A_MANIFEST   0x01  /* manifest fetch/parse failed */
+#define BUS_OTA_A_DOWNLOAD   0x02  /* image download failed / short / HTTP */
+#define BUS_OTA_A_ACKTIMEOUT 0x03  /* P4 never acked a frame (per-step
+                                    * tries: 3 for BLOCK/COMMIT, 2 for
+                                    * the erase-bound BEGIN) */
+
+typedef struct __attribute__((packed)) {
+    uint8_t  what;         /* BUS_OTA_ACK_*: which step is acked */
+    uint8_t  status;       /* BUS_OTA_E_OK or the refusal code */
+    uint32_t seq;           /* block seq echoed (block acks; else 0) */
+} bus_ota_ack_t;            /* 6 bytes */
+
+typedef struct __attribute__((packed)) {
+    uint32_t ver;           /* the accepted offer's ver (LE) */
+    uint8_t  hmac[32];      /* HMAC-SHA256(K_ota_bus, "otastart"||ver_le(4)) */
+} bus_ota_start_t;          /* 36 bytes */
+
+/* Build the exact HMAC messages for the MACed streaming control
+ * frames (shared by BOTH personalities, like the key/avail builders
+ * above, so the two sides cannot diverge on the byte layout). */
+static inline size_t bus_ota_begin_mac_msg(uint8_t out[16], uint32_t ver,
+                                           uint32_t size)
+{
+    memcpy(out, "otabegin", 8);
+    out[8]  = (uint8_t)(ver);
+    out[9]  = (uint8_t)(ver >> 8);
+    out[10] = (uint8_t)(ver >> 16);
+    out[11] = (uint8_t)(ver >> 24);
+    out[12] = (uint8_t)(size);
+    out[13] = (uint8_t)(size >> 8);
+    out[14] = (uint8_t)(size >> 16);
+    out[15] = (uint8_t)(size >> 24);
+    return 16;
+}
+
+static inline size_t bus_ota_commit_mac_msg(uint8_t out[17], uint32_t ver,
+                                           uint32_t total_blocks)
+{
+    memcpy(out, "otacommit", 9);
+    out[9]  = (uint8_t)(ver);
+    out[10] = (uint8_t)(ver >> 8);
+    out[11] = (uint8_t)(ver >> 16);
+    out[12] = (uint8_t)(ver >> 24);
+    out[13] = (uint8_t)(total_blocks);
+    out[14] = (uint8_t)(total_blocks >> 8);
+    out[15] = (uint8_t)(total_blocks >> 16);
+    out[16] = (uint8_t)(total_blocks >> 24);
+    return 17;
+}
+
+static inline size_t bus_ota_start_mac_msg(uint8_t out[12], uint32_t ver)
+{
+    memcpy(out, "otastart", 8);
+    out[8]  = (uint8_t)(ver);
+    out[9]  = (uint8_t)(ver >> 8);
+    out[10] = (uint8_t)(ver >> 16);
+    out[11] = (uint8_t)(ver >> 24);
+    return 12;
+}
+
+/* Downgrade gate for offers/BEGINs (LE ver u32, monotonic versions):
+ * strictly greater than the installed record wins. The P4 re-checks
+ * this at BEGIN (the manifest ver may differ from the offered one).
+ * Host-testable (pure). */
+static inline bool bus_ota_ver_ok(uint32_t installed, uint32_t offer)
+{
+    return offer > installed;
+}
+
+/* P4 BLOCK admission, pure of flash/NVS. Host-testable (pure). */
+typedef enum {
+    BUS_OTA_RX_WRITE = 0,   /* seq == expected: write it, expected++ */
+    BUS_OTA_RX_DUP,          /* seq <  expected: already-written retry
+                              * (lost ACK) — re-ack, NEVER rewrite */
+    BUS_OTA_RX_GAP,          /* seq >  expected: refuse + abort */
+} bus_ota_rx_action_t;
+
+static inline bus_ota_rx_action_t bus_ota_block_seq_check(uint32_t expected,
+                                                          uint32_t seq)
+{
+    if (seq == expected) {
+        return BUS_OTA_RX_WRITE;
+    }
+    return seq < expected ? BUS_OTA_RX_DUP : BUS_OTA_RX_GAP;
+}
+
+/* A block body's len is admissible iff it carries at least one byte,
+ * does not exceed the fixed data[] size, and does not push the stream
+ * past the BEGIN size (over-long streams are caught here per block;
+ * truncation is caught at COMMIT). Host-testable (pure). */
+static inline bool bus_ota_block_len_ok(uint32_t written, uint32_t size,
+                                        uint16_t len)
+{
+    return len >= 1 && len <= BUS_OTA_BLOCK_DATA_MAX &&
+           written + (uint32_t)len <= size;
+}
+
+/* §18.4 streaming-frame BODY admission (D1-b audit fix): the size
+ * check the P4's bus rx task runs BEFORE copying a frame into the
+ * ota task's single-slot mailbox. Fixed-size frames must arrive at
+ * their EXACT wire body size — BEGIN 104, COMMIT 36, ABORT 1 — not
+ * merely at least that size: the bus can deliver up to 1094-byte
+ * bodies (the 1104-byte RX buffers minus the 10-byte frame overhead),
+ * while the mailbox body is 1030 bytes, so a forged CRC-valid BEGIN
+ * with a 1094-byte body used to pass a lower-bound check and overflow
+ * 64 bytes past the mailbox BEFORE any MAC check ran. A BLOCK body is
+ * variable (6 + len) but must be well-formed: 7..1030 bytes total and
+ * the embedded len field must equal body_len - 6 exactly. Anything
+ * else — including non-streaming frame types — is refused, so the
+ * caller drops the frame without acknowledgement (T2 posture).
+ * Shared inline: the firmware gate and the host test compile this
+ * exact code, so the test cannot drift from the P4's real rule.
+ * Host-testable (pure; reads body[4..5] only for BLOCK, and only
+ * after 7 <= len is proven). */
+static inline bool bus_ota_frame_len_ok(uint8_t type, const uint8_t *body,
+                                        uint16_t len)
+{
+    switch (type) {
+    case BUS_T_OTA_BEGIN:
+        return len == sizeof(bus_ota_begin_t);
+    case BUS_T_OTA_COMMIT:
+        return len == sizeof(bus_ota_commit_t);
+    case BUS_T_OTA_ABORT:
+        return len == 1;
+    case BUS_T_OTA_BLOCK: {
+        if (len < 7 || len > 6 + BUS_OTA_BLOCK_DATA_MAX) {
+            return false;
+        }
+        uint16_t blen = (uint16_t)(body[4] | ((uint16_t)body[5] << 8));
+        return blen == (uint16_t)(len - 6);
+    }
+    default:
+        return false;
+    }
+}
+
+/* The stream may be committed iff every promised byte arrived, the
+ * P4's block count matches the engine's COMMIT count, and at least
+ * one block was sent (a zero-size image was already refused at
+ * BEGIN). Host-testable (pure). */
+static inline bool bus_ota_stream_complete(uint32_t size, uint32_t written,
+                                           uint32_t blocks,
+                                           uint32_t total_blocks)
+{
+    return total_blocks > 0 && written == size && blocks == total_blocks;
 }
 
 typedef struct __attribute__((packed)) {
@@ -348,12 +657,6 @@ typedef struct __attribute__((packed)) {
     char     date[11];
     char     occ[17];
 } bus_exit_proof_t;
-
-typedef struct __attribute__((packed)) {
-    uint32_t offset;
-    uint32_t len;
-    uint8_t  data[1024];   // OTA chunk; frame body max 65535, 1KiB chosen
-} bus_ota_block_t;
 
 /* ROWS_BATCH body: count u16 then count * bus_row_t (packed, u16 blob_len
  * includes the JSON plaintext; the engine already decrypted it — §18.3

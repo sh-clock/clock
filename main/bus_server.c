@@ -22,6 +22,7 @@
 #include "crypto_engine.h"
 #include "clock_model.h"
 #include "setup_channel.h"
+#include "ota_engine.h"
 
 static const char *TAG = "bussrv";
 
@@ -94,8 +95,24 @@ static void handle_frame(const bus_frame_t *f)
         net_client_send_exit_proof(p.alm, p.date, occ);
         break;
     }
-    case BUS_T_OTA_BEGIN:
-    case BUS_T_OTA_COMMIT:
+    case BUS_T_OTA_ACK:
+        /* v5.5 §18.4: per-step ack from the P4 — queued for the
+         * streaming task (ota_engine.c owns the stop-and-wait logic). */
+        if (f->len >= sizeof(bus_ota_ack_t)) {
+            bus_ota_ack_t a;
+            memcpy(&a, f->body, sizeof(a));
+            ota_engine_on_ack(&a);
+        }
+        break;
+    case BUS_T_OTA_START:
+        /* v5.5 §18.4: the P4 accepted an offer and asked the engine
+         * to stream it — MAC-verified + spawned by ota_engine.c. */
+        if (f->len >= sizeof(bus_ota_start_t)) {
+            bus_ota_start_t s;
+            memcpy(&s, f->body, sizeof(s));
+            ota_engine_on_start(&s);
+        }
+        break;
     case BUS_T_SAS_CONFIRM:
     case BUS_T_ROWS_ACK:
         ESP_LOGI(TAG, "frame type %02x received (handled in ota/setup pass)",
@@ -249,6 +266,42 @@ void bus_server_ota_key(const bus_ota_key_t *k)
 void bus_server_ota_avail(const bus_ota_avail_t *a)
 {
     send_frame(BUS_T_OTA_AVAIL, (const uint8_t *)a, sizeof(*a));
+}
+
+/* v5.5 §18.4 bus-streaming OTA, engine -> P4. BEGIN/COMMIT are
+ * pre-sealed by ota_engine.c under K_ota_bus; the block body is packed
+ * per-frame ({seq, len, data[len]}, 6+len bytes — NOT the padded
+ * struct) so the last block may carry a short tail; abort carries the
+ * one-byte reason. */
+void bus_server_ota_begin(const bus_ota_begin_t *b)
+{
+    send_frame(BUS_T_OTA_BEGIN, (const uint8_t *)b, sizeof(*b));
+}
+
+void bus_server_ota_block(uint32_t seq, const uint8_t *data, uint16_t len)
+{
+    if (len == 0 || len > BUS_OTA_BLOCK_DATA_MAX) {
+        return;   /* caller constructs blocks by construction; refuse */
+    }
+    uint8_t body[6 + BUS_OTA_BLOCK_DATA_MAX];
+    body[0] = (uint8_t)(seq);
+    body[1] = (uint8_t)(seq >> 8);
+    body[2] = (uint8_t)(seq >> 16);
+    body[3] = (uint8_t)(seq >> 24);
+    body[4] = (uint8_t)(len & 0xFF);
+    body[5] = (uint8_t)(len >> 8);
+    memcpy(body + 6, data, len);
+    send_frame(BUS_T_OTA_BLOCK, body, (uint16_t)(6 + len));
+}
+
+void bus_server_ota_commit(const bus_ota_commit_t *c)
+{
+    send_frame(BUS_T_OTA_COMMIT, (const uint8_t *)c, sizeof(*c));
+}
+
+void bus_server_ota_abort(uint8_t reason)
+{
+    send_frame(BUS_T_OTA_ABORT, &reason, 1);
 }
 
 void bus_server_event(uint8_t kind, const char *alm, const char *date,

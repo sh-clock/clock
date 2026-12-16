@@ -135,11 +135,14 @@ menu "Clock configuration"
     config CLOCK_OTA_URL_BASE
         string "OTA manifest URL base"
         default "https://clock.example.workers.dev/ota"
-        depends on !CLOCK_ENGINE_BUILD
+        depends on CLOCK_ENGINE_BUILD
         help
-            Default manifest location: <base>/manifest.json, a small
-            JSON {"ver","size","url","sig"} where sig is the 64-byte
-            Ed25519 detached signature (hex) over the raw image .bin.
+            Engine-side manifest location (v5.5 §18.4: the C61 owns
+            WiFi/LWIP/TLS, so IT downloads for the networkless P4):
+            <base>/manifest.json, a small JSON {"ver","size","url","sig"}
+            where sig is the 64-byte Ed25519 detached signature (hex)
+            over the raw image .bin. The engine streams the image to
+            the P4 over the bus; the P4 verifies + writes.
 
     config CLOCK_OTA_AUTO_CHECK
         bool "Relay Worker update offers to the app (engine /config pass)"
@@ -147,8 +150,10 @@ menu "Clock configuration"
         depends on CLOCK_ENGINE_BUILD
         help
             When set, the engine relays a "/config ota_ver" > 0 as a
-            BUS_T_OTA_AVAIL frame; the P4 then fetches + verifies the
-            update. Disabled by default (console-less periodic check).
+            BUS_T_OTA_AVAIL frame; the P4 then verifies the offer and,
+            if newer than installed, asks the engine to stream the
+            update (v5.5 §18.4 bus-streaming). Disabled by default
+            (console-less periodic check).
 
     menu "S3 LCD (MSP3520/ILI9488)"
         config CLOCK_S3_LCD_MOSI
@@ -245,7 +250,8 @@ menu "Clock configuration"
                 Shift applied to both CASET (column window) values of
                 every draw. Some MSP3520 assemblies clip the 0-319 column
                 range differently; 0 (default) = no shift. The shifted
-                window is clamped into the native 0-319 range. Wrong
+                window is clipped into the native 0-319 range and the
+                pixel payload is cropped to match. Wrong
                 value on-panel: image shifted with a black stripe on one
                 side and the opposite edge cut off (the boot test
                 pattern's white border shows it directly).
@@ -256,9 +262,9 @@ menu "Clock configuration"
             default 0
             help
                 Shift applied to both RASET (row window) values of every
-                draw; 0 (default) = no shift, clamped into the native
-                0-479 range. Same symptom as CLOCK_ILI_XOFF, but
-                vertical.
+                draw; 0 (default) = no shift, clipped into the native
+                0-479 range (payload cropped to match). Same symptom as
+                CLOCK_ILI_XOFF, but vertical.
 
         config CLOCK_ILI_SWAP_XY
             bool "ILI9488 MV bit, X/Y address exchange (owns MADCTL bit 0x20)"
@@ -294,8 +300,14 @@ menu "Clock configuration"
 endmenu
 
 config CLOCK_SIM_SCREEN_SMALL
-    bool "Use a small sim screen canvas (160x240) for no-PSRAM testers"
+    bool "Use a small sim screen canvas (240x160) for no-PSRAM testers"
     default n
     help
-        The S3 tester has no PSRAM; the full 480x800 RGB888 framebuffer
-        (1.15MB) does not fit in internal RAM. Enable this on S3.
+        The S3 tester board is an ESP32-S3 N16R8 (16 MB flash + 8 MB
+        octal PSRAM; sdkconfig.s3hw enables CONFIG_SPIRAM in octal
+        mode), and the s3hw build drives the real panel anyway - it
+        does not use the sim canvas. Enable this only for sim builds
+        on PSRAM-less machines (e.g. the QEMU S3 sim, sdkconfig.s3):
+        the full 800x480 RGB888 sim framebuffer (1.15 MB) does not
+        fit in internal RAM there; the small 240x160 canvas needs
+        only 115 KB.

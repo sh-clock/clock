@@ -1,22 +1,38 @@
 /*
- * ota_engine.c — C61 OTA download + Ed25519-verified handoff to the P4
- * (§18.4: engine downloads, APP verifies against its per-device public
- * key and writes the image). Stage 2 (this file, v5.4): the /config
- * relay — the phone app publishes the device's Ed25519 verify key and
- * update offers via the Worker; the engine forwards them to the P4 as
- * authenticated v5.4/v5.5 bus frames. The engine itself NEVER verifies
- * signatures and holds no Ed25519 keys (§18.2).
+ * ota_engine.c — C61 OTA download + handoff to the P4 (§18.4: the
+ * ENGINE owns WiFi/LWIP/TLS and downloads the image; the APP alone
+ * verifies the signature against its per-device public key and writes
+ * the flash). The engine itself NEVER verifies signatures and holds no
+ * Ed25519 keys (§18.2).
  *
- * v5.5 (D2/D3/D4 audit fixes): every relayed OTA_KEY now carries a
+ * Stage 2 (v5.4/v5.5): the /config relay — the phone app publishes
+ * the device's Ed25519 verify key (otapub) and update offers (ota_ver)
+ * via the Worker; the engine forwards them to the P4 as authenticated
+ * bus frames.
+ *
+ * Stage 3 (v5.5 §18.4, D1 closure): the bus-streaming download. The
+ * P4 app has NO network, so an accepted offer now answers with a MACed
+ * BUS_T_OTA_START; the engine fetches the manifest
+ * (CONFIG_CLOCK_OTA_URL_BASE/manifest.json: {"ver","size","url","sig"}
+ * with strict-hex sig, exactly the format the retired P4-side direct
+ * path parsed), downloads the image with esp_http_client streaming
+ * reads and relays it as BEGIN -> BLOCK... -> COMMIT, one block at a
+ * time under strict stop-and-wait flow control (the engine sends the
+ * next frame only after the P4 acked the previous — per-step budgets:
+ * BLOCK/COMMIT 5 s x 3, BEGIN 60 s x 2 because the P4 acks it only
+ * after esp_ota_begin's synchronous slot erase, then BUS_T_OTA_ABORT).
+ * All of it runs in a dedicated task
+ * (8 KB stack): the bus rx task must never block on TLS.
+ *
+ * v5.5 (D2/D3/D4 audit fixes): every relayed OTA_KEY carries a
  * monotonic epoch drawn from NVS "otakey"/"epoch" (incremented on
- * every relay, committed BEFORE the frame is sent so a lost frame
- * only burns an epoch — never reuses one) and MAC-bound into both
- * domain proofs; the P4 refuses epoch <= installed, closing the
- * key-rollback replay. "otapub" is strictly hex-validated before the
- * relay (a non-hex pair used to strtoul() to 0 and install an
- * all-zero key). OTA_AVAIL is sealed as bus_ota_avail_t — ver +
- * HMAC-SHA256(K_ota_bus, "otaavail"||ver_le(4)) — instead of a bare
- * unauthenticated u32.
+ * every relay, committed BEFORE the frame is sent so a lost frame only
+ * burns an epoch — never reuses one) and MAC-bound into both domain
+ * proofs; the P4 refuses epoch <= installed, closing the key-rollback
+ * replay. "otapub" is strictly hex-validated before the relay (a
+ * non-hex pair used to strtoul() to 0 and install an all-zero key).
+ * OTA_AVAIL is sealed as bus_ota_avail_t — ver + HMAC-SHA256(K_ota_bus,
+ * "otaavail"||ver_le(4)) — instead of a bare unauthenticated u32.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -28,6 +44,11 @@
 #include <esp_log.h>
 #include <nvs.h>
 #include <psa/crypto.h>
+#include <esp_http_client.h>
+#include <esp_crt_bundle.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
 
 #include "ota_engine.h"
 #include "bus_proto.h"
@@ -40,11 +61,33 @@ static const char *TAG = "ota";
 #define NVS_NS_EKEY "otakey"    /* v5.5: engine-side key epoch counter */
 #define NVS_EPOCH   "epoch"     /* u32: monotonic, incremented per relay */
 
-esp_err_t ota_engine_init(void)
-{
-    ESP_LOGI(TAG, "ota engine ready (download role; P4 verifies signature)");
-    return ESP_OK;
-}
+#ifndef CONFIG_CLOCK_OTA_URL_BASE
+#define CONFIG_CLOCK_OTA_URL_BASE "https://clock.example.workers.dev/ota"
+#endif
+
+/* Stop-and-wait flow control (bus_proto.h §18.4), per step (D1-c):
+ *  - BLOCK/COMMIT: 5 s covers a full esp_ota_write + the P4's frame
+ *    round-trip with wide margin; 3 tries tolerates one lost frame AND
+ *    one lost ACK.
+ *  - BEGIN: the P4 acks only AFTER esp_ota_begin's synchronous slot
+ *    erase (ALIGN_UP(size, erase_size) — typ ~2.4 s, worst ~32 s for a
+ *    1 MB image, worse as images grow), so the old flat 5 s x 3 budget
+ *    aborted routine BEGINs on 2-3 MB images. BEGIN gets a 60 s budget
+ *    with 2 tries: a retry that lands after the erase is answered by
+ *    the P4's idempotent BEGIN re-ack, so the second attempt only ever
+ *    re-runs a full erase when the first frame never arrived at all. */
+#define OTA_ACK_TIMEOUT_MS       5000
+#define OTA_ACK_TRIES            3
+#define OTA_ACK_BEGIN_TIMEOUT_MS 60000
+#define OTA_ACK_BEGIN_TRIES      2
+
+/* One update stream at a time; ACKs queue while the streaming task
+ * works (depth is generous — stop-and-wait means at most a couple of
+ * stale/duplicate acks can pile up). */
+static QueueHandle_t s_acks;
+static volatile bool s_streaming;
+
+/* ---- crypto helpers ------------------------------------------------------ */
 
 /* HMAC-SHA256(key, msg) — native PSA, one-shot (crypto_engine.c style). */
 static psa_status_t hmac_compute(const uint8_t key[32], const uint8_t *msg,
@@ -60,6 +103,26 @@ static psa_status_t hmac_compute(const uint8_t key[32], const uint8_t *msg,
         size_t ml = 0;
         st = psa_mac_compute(id, PSA_ALG_HMAC(PSA_ALG_SHA_256),
                              msg, msg_len, mac, 32, &ml);
+        psa_destroy_key(id);
+    }
+    return st;
+}
+
+/* HMAC-SHA256(key, msg) == mac (P4's ota_update.c posture) — used to
+ * authenticate BUS_T_OTA_START, the one control frame the engine
+ * RECEIVES. */
+static psa_status_t hmac_verify(const uint8_t key[32], const uint8_t *msg,
+                                size_t msg_len, const uint8_t mac[32])
+{
+    psa_key_attributes_t a = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&a, PSA_KEY_TYPE_HMAC);
+    psa_set_key_usage_flags(&a, PSA_KEY_USAGE_VERIFY_MESSAGE);
+    psa_set_key_algorithm(&a, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+    psa_key_id_t id = 0;
+    psa_status_t st = psa_import_key(&a, key, 32, &id);
+    if (st == PSA_SUCCESS) {
+        st = psa_mac_verify(id, PSA_ALG_HMAC(PSA_ALG_SHA_256),
+                           msg, msg_len, mac, 32);
         psa_destroy_key(id);
     }
     return st;
@@ -116,6 +179,142 @@ static bool epoch_next(uint32_t *out)
     *out = next;
     return true;
 }
+
+/* ---- manifest fetch + parse (moved from the retired P4 direct path) ------ */
+
+/* Exact-length hex -> nbytes; a stray trailing char rejects it (D3
+ * posture: a non-hex value must never decode to a zeroed key/sig). */
+static bool hex_decode(const char *hex, uint8_t *out, size_t nbytes)
+{
+    if (strlen(hex) != 2 * nbytes) {
+        return false;
+    }
+    for (size_t i = 0; i < nbytes; i++) {
+        int hi = isxdigit((unsigned char)hex[2 * i])
+                   ? (isdigit((unsigned char)hex[2 * i])
+                        ? hex[2 * i] - '0'
+                        : (tolower((unsigned char)hex[2 * i]) - 'a' + 10))
+                   : -1;
+        int lo = isxdigit((unsigned char)hex[2 * i + 1])
+                   ? (isdigit((unsigned char)hex[2 * i + 1])
+                        ? hex[2 * i + 1] - '0'
+                        : (tolower((unsigned char)hex[2 * i + 1]) - 'a' + 10))
+                   : -1;
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+/* Minimal manual JSON value scan (same posture as the /config relay —
+ * no JSON dependency in the engine). Returns the char after
+ * "\"key\":", NULL when absent. */
+static const char *json_value(const char *js, const char *key)
+{
+    char pat[24];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(js, pat);
+    if (!p) {
+        return NULL;
+    }
+    p = strchr(p + strlen(pat), ':');
+    if (!p) {
+        return NULL;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    return p;
+}
+
+static bool json_u32(const char *js, const char *key, uint32_t *out)
+{
+    const char *p = json_value(js, key);
+    if (!p) {
+        return false;
+    }
+    char *end = NULL;
+    unsigned long v = strtoul(p, &end, 10);
+    if (end == p) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+/* Bare string value; backslash escapes are rejected (the manifest
+ * carries plain-ASCII URLs and hex signatures, nothing that needs
+ * escaping — an escaped one is a malformed manifest). */
+static bool json_str(const char *js, const char *key, char *out, size_t cap)
+{
+    const char *p = json_value(js, key);
+    if (!p || *p != '"') {
+        return false;
+    }
+    p++;
+    size_t n = 0;
+    while (p[n] && p[n] != '"') {
+        if (p[n] == '\\' || n + 1 >= cap) {
+            return false;
+        }
+        out[n] = p[n];
+        n++;
+    }
+    if (p[n] != '"') {
+        return false;
+    }
+    out[n] = 0;
+    return true;
+}
+
+/* GET one small JSON body (net_client.c net_get style, no auth header).
+ * Reads the whole body in a loop — single reads truncate on any body
+ * larger than one TCP segment. */
+static esp_err_t http_get(const char *url, char *buf, size_t cap,
+                          size_t *out_len)
+{
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = 15000,
+        .buffer_size = 1024,
+    };
+    esp_http_client_handle_t c = esp_http_client_init(&cfg);
+    if (!c) {
+        return ESP_FAIL;
+    }
+    esp_err_t err = esp_http_client_open(c, 0);
+    if (err != ESP_OK) {
+        esp_http_client_cleanup(c);
+        return err;
+    }
+    (void)esp_http_client_fetch_headers(c);
+    int status = esp_http_client_get_status_code(c);
+    if (status != 200) {
+        esp_http_client_close(c);
+        esp_http_client_cleanup(c);
+        ESP_LOGW(TAG, "GET %s -> HTTP %d", url, status);
+        return ESP_ERR_INVALID_STATE;
+    }
+    size_t got = 0;
+    while (got < cap - 1) {
+        int r = esp_http_client_read(c, buf + got, (int)(cap - 1 - got));
+        if (r <= 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    esp_http_client_close(c);
+    esp_http_client_cleanup(c);
+    buf[got] = 0;
+    *out_len = got;
+    return got > 0 ? ESP_OK : ESP_ERR_INVALID_SIZE;
+}
+
+/* ---- key provisioning relay (BUS_T_OTA_KEY) ------------------------------ */
 
 /* Forward a (hex) verify key from /config to the P4 as BUS_T_OTA_KEY.
  * The engine cannot know the P4's install state, so it seals BOTH
@@ -227,4 +426,325 @@ void ota_engine_config_relay(const char *cfg, size_t len)
         }
     }
 #endif
+}
+
+/* ---- §18.4 bus-streaming download ---------------------------------------- */
+
+esp_err_t ota_engine_init(void)
+{
+    if (!s_acks) {
+        s_acks = xQueueCreate(8, sizeof(bus_ota_ack_t));
+        if (!s_acks) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    ESP_LOGI(TAG, "ota engine ready (download role; P4 verifies + writes)");
+    return ESP_OK;
+}
+
+/* bus_server RX: one P4 ack — just queued; the streaming task drains
+ * it. Overflow (impossible under stop-and-wait) drops the oldest-free
+ * path: xQueueSend from ISR-safe context not needed, from a task with
+ * 0 timeout it simply fails and the ack is lost — the sender retries. */
+void ota_engine_on_ack(const bus_ota_ack_t *a)
+{
+    if (s_acks) {
+        (void)xQueueSend(s_acks, a, 0);
+    }
+}
+
+/* Wait for the ack matching (what, seq). Stale/duplicate acks (e.g.
+ * the P4 re-ack of a retried block) are drained while the remaining
+ * timeout budget lasts. timeout_ms is the PER-STEP budget (D1-c:
+ * BEGIN passes the long one — the P4 acks it only after
+ * esp_ota_begin's synchronous slot erase). Returns 0 = acked ok,
+ * 1 = refused (status in *status_out), -1 = timeout. */
+static int ack_wait(uint8_t what, uint32_t seq, uint8_t *status_out,
+                    uint32_t timeout_ms)
+{
+    TickType_t deadline = xTaskGetTickCount() +
+                          pdMS_TO_TICKS(timeout_ms);
+    while (1) {
+        TickType_t now = xTaskGetTickCount();
+        if ((int32_t)(now - deadline) >= 0) {
+            return -1;
+        }
+        bus_ota_ack_t a;
+        if (xQueueReceive(s_acks, &a, deadline - now) != pdTRUE) {
+            return -1;
+        }
+        if (a.what != what) {
+            continue;   /* stale ack of another step */
+        }
+        if (what == BUS_OTA_ACK_BLOCK && a.seq != seq) {
+            continue;   /* stale ack of another block (retry echo) */
+        }
+        *status_out = a.status;
+        return a.status == BUS_OTA_E_OK ? 0 : 1;
+    }
+}
+
+/* Send one streamed frame and wait for its ACK, retrying the SAME
+ * frame on timeout (every frame is deterministic, so a retry is
+ * byte-identical — the P4's seq gate and idempotent BEGIN re-ack make
+ * duplicate deliveries harmless). The (timeout_ms, tries) pair is the
+ * PER-STEP budget (D1-c): BEGIN passes the long erase-aware budget,
+ * BLOCK/COMMIT the short one. Returns 0 = acked ok, 1 = refused by
+ * the P4, -1 = unreachable. */
+#define STREAM_SEND_ACKED(name, send_expr, what, seq, timeout_ms, tries)     \
+    ({                                                                       \
+        int _r = 0;                                                          \
+        for (int _attempt = 1; _attempt <= (tries); _attempt++) {             \
+            send_expr;                                                       \
+            uint8_t _status = BUS_OTA_E_OK;                                  \
+            _r = ack_wait((what), (seq), &_status, (timeout_ms));           \
+            if (_r == 0) {                                                   \
+                break;                                                       \
+            }                                                                \
+            if (_r > 0) {                                                    \
+                ESP_LOGW(TAG, "%s refused by the P4 (status 0x%02x) — "      \
+                         "stream stopped", name, _status);                   \
+                break;                                                       \
+            }                                                                \
+            ESP_LOGW(TAG, "%s ack timeout (%d/%d) — retrying", name,         \
+                     _attempt, (tries));                                     \
+        }                                                                    \
+        _r;                                                                  \
+    })
+
+/* The streaming task: manifest -> image download -> BEGIN -> BLOCKs
+ * -> COMMIT, all under stop-and-wait (bus_proto.h §18.4). arg is the
+ * requested ver (uintptr). */
+static void ota_stream_task(void *arg)
+{
+    uint32_t req_ver = (uint32_t)(uintptr_t)arg;
+    uint8_t k_bus[32];
+    bool have_key = load_k_ota_bus(k_bus);
+    esp_http_client_handle_t http = NULL;
+    uint8_t chunk[BUS_OTA_BLOCK_DATA_MAX];
+
+    /* Drop stale acks from any previous stream before starting. */
+    xQueueReset(s_acks);
+
+    if (!have_key) {
+        goto abort_manifest;   /* the START itself could not have been
+                                * MAC-verified, but be honest anyway */
+    }
+
+    /* 1. Manifest: {"ver","size","url","sig"} — sig is the 64-byte
+     * detached Ed25519 signature (hex) over the raw image. */
+    {
+        static char mf[1024];
+        char murl[288];
+        snprintf(murl, sizeof(murl), "%s/manifest.json",
+                 CONFIG_CLOCK_OTA_URL_BASE);
+        size_t mlen = 0;
+        if (http_get(murl, mf, sizeof(mf), &mlen) != ESP_OK) {
+            ESP_LOGW(TAG, "manifest fetch failed — update not streamed");
+            goto abort_manifest;
+        }
+        uint32_t mver = 0, msize = 0;
+        char url[256];
+        char sighex[129];
+        if (!json_u32(mf, "ver", &mver) || !json_u32(mf, "size", &msize) ||
+            !json_str(mf, "url", url, sizeof(url)) ||
+            !json_str(mf, "sig", sighex, sizeof(sighex))) {
+            ESP_LOGW(TAG, "manifest malformed — update refused");
+            goto abort_manifest;
+        }
+        if (msize == 0) {
+            ESP_LOGW(TAG, "manifest size is 0 — update refused");
+            goto abort_manifest;
+        }
+        if (mver != req_ver) {
+            ESP_LOGW(TAG, "manifest ver %u != requested %u (stale offer?) "
+                     "— manifest wins", (unsigned)mver, (unsigned)req_ver);
+        }
+
+        /* 2. Open the image: 200 + a content-length that must not
+         * contradict the manifest size. */
+        esp_http_client_config_t hc = {
+            .url = url,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+            .timeout_ms = 15000,
+            .buffer_size = 1024,
+            .keep_alive_enable = true,
+        };
+        http = esp_http_client_init(&hc);
+        if (!http) {
+            goto abort_download;
+        }
+        if (esp_http_client_open(http, 0) != ESP_OK) {
+            goto abort_download;
+        }
+        int64_t clen = esp_http_client_fetch_headers(http);
+        if (esp_http_client_get_status_code(http) != 200) {
+            ESP_LOGW(TAG, "image url -> HTTP %d — update refused",
+                     esp_http_client_get_status_code(http));
+            goto abort_download;
+        }
+        if (clen >= 0 && (uint64_t)clen != msize) {
+            ESP_LOGW(TAG, "content-length %lld != manifest %u — refused",
+                     (long long)clen, (unsigned)msize);
+            goto abort_download;
+        }
+
+        /* 3. BEGIN: metadata + signature, MACed under K_ota_bus. */
+        bus_ota_begin_t b = { .ver = mver, .size = msize };
+        if (!hex_decode(sighex, b.sig, sizeof(b.sig))) {
+            ESP_LOGW(TAG, "manifest sig is not 128 hex chars — refused");
+            goto abort_manifest;
+        }
+        {
+            uint8_t msg[16];
+            size_t n = bus_ota_begin_mac_msg(msg, mver, msize);
+            if (hmac_compute(k_bus, msg, n, b.hmac) != PSA_SUCCESS) {
+                ESP_LOGE(TAG, "OTA_BEGIN HMAC failed — not streamed");
+                goto abort_manifest;
+            }
+        }
+        {
+            /* D1-c: BEGIN gets the erase-aware budget — the P4 acks it
+             * only after esp_ota_begin's synchronous slot erase. */
+            int r = STREAM_SEND_ACKED("OTA_BEGIN", bus_server_ota_begin(&b),
+                                      BUS_OTA_ACK_BEGIN, 0,
+                                      OTA_ACK_BEGIN_TIMEOUT_MS,
+                                      OTA_ACK_BEGIN_TRIES);
+            if (r == 1) {
+                goto out;   /* P4 refused: it never armed, nothing to abort */
+            }
+            if (r != 0) {
+                goto abort_acktimeout;
+            }
+        }
+        ESP_LOGI(TAG, "streaming ver %u (%u bytes) to the P4",
+                 (unsigned)mver, (unsigned)msize);
+
+        /* 4. Blocks: read exactly BUS_OTA_BLOCK_DATA_MAX bytes per
+         * frame (the last one may be short) and stop-and-wait each. */
+        uint32_t seq = 0;
+        uint32_t total = 0;
+        while (total < msize) {
+            size_t want = msize - total > BUS_OTA_BLOCK_DATA_MAX
+                            ? BUS_OTA_BLOCK_DATA_MAX
+                            : (size_t)(msize - total);
+            size_t got = 0;
+            while (got < want) {
+                int r2 = esp_http_client_read(http, (char *)(chunk + got),
+                                              (int)(want - got));
+                if (r2 < 0) {
+                    ESP_LOGE(TAG, "image download failed at +%u — "
+                             "stream aborted", (unsigned)total);
+                    goto abort_download;
+                }
+                if (r2 == 0) {
+                    break;   /* EOF: short body caught below */
+                }
+                got += (size_t)r2;
+            }
+            if (got == 0) {
+                break;
+            }
+            {
+                int r = STREAM_SEND_ACKED("OTA_BLOCK",
+                                          bus_server_ota_block(seq, chunk,
+                                                               (uint16_t)got),
+                                          BUS_OTA_ACK_BLOCK, seq,
+                                          OTA_ACK_TIMEOUT_MS,
+                                          OTA_ACK_TRIES);
+                if (r == 1) {
+                    goto out;   /* P4 refused: it tore down already */
+                }
+                if (r != 0) {
+                    goto abort_acktimeout;
+                }
+            }
+            total += (uint32_t)got;
+            seq++;
+        }
+        if (total != msize) {
+            ESP_LOGE(TAG, "image truncated: %u of %u bytes — aborted",
+                     (unsigned)total, (unsigned)msize);
+            goto abort_download;
+        }
+
+        /* 5. COMMIT: MAC binds ver + the exact block count. */
+        {
+            bus_ota_commit_t c = { .total_blocks = seq };
+            uint8_t msg[17];
+            size_t n = bus_ota_commit_mac_msg(msg, mver, seq);
+            if (hmac_compute(k_bus, msg, n, c.hmac) != PSA_SUCCESS) {
+                ESP_LOGE(TAG, "OTA_COMMIT HMAC failed — not sent");
+                goto abort_acktimeout;
+            }
+            int r = STREAM_SEND_ACKED("OTA_COMMIT", bus_server_ota_commit(&c),
+                                      BUS_OTA_ACK_COMMIT, 0,
+                                      OTA_ACK_TIMEOUT_MS,
+                                      OTA_ACK_TRIES);
+            if (r == 1) {
+                goto out;   /* the P4 verified and refused (it tore itself
+                             * down); nothing left to abort there */
+            }
+            if (r != 0) {
+                goto abort_acktimeout;
+            }
+        }
+        ESP_LOGI(TAG, "update ver %u fully streamed and committed by "
+                 "the P4", (unsigned)mver);
+        goto out;
+    }
+
+abort_manifest:
+    bus_server_ota_abort(BUS_OTA_A_MANIFEST);
+    goto out;
+abort_download:
+    bus_server_ota_abort(BUS_OTA_A_DOWNLOAD);
+    goto out;
+abort_acktimeout:
+    bus_server_ota_abort(BUS_OTA_A_ACKTIMEOUT);
+    /* fall through */
+out:
+    if (http) {
+        esp_http_client_close(http);
+        esp_http_client_cleanup(http);
+    }
+    s_streaming = false;
+    vTaskDelete(NULL);
+}
+
+/* bus_server RX (BUS_T_OTA_START): the P4 accepted an offer and asked
+ * the engine to stream it. MAC-verify first (T2: a tampered request is
+ * dropped without acknowledgement), then spawn the dedicated
+ * streaming task — never block the bus rx task on TLS. */
+void ota_engine_on_start(const bus_ota_start_t *s)
+{
+    if (!s_acks) {
+        ESP_LOGW(TAG, "OTA_START dropped: engine not initialized");
+        return;
+    }
+    uint8_t k[32];
+    if (!load_k_ota_bus(k)) {
+        return;
+    }
+    psa_crypto_init();
+    uint8_t msg[12];
+    size_t n = bus_ota_start_mac_msg(msg, s->ver);
+    if (hmac_verify(k, msg, n, s->hmac) != PSA_SUCCESS) {
+        ESP_LOGW(TAG, "OTA_START MAC mismatch — dropped, no ack");
+        return;
+    }
+    if (s_streaming) {
+        ESP_LOGW(TAG, "OTA_START ver %u ignored — a stream is running",
+                 (unsigned)s->ver);
+        return;
+    }
+    s_streaming = true;
+    if (xTaskCreate(ota_stream_task, "ota_stream", 8192,
+                    (void *)(uintptr_t)s->ver, 4, NULL) != pdPASS) {
+        s_streaming = false;
+        ESP_LOGE(TAG, "stream task alloc failed — OTA_START dropped");
+        return;
+    }
+    ESP_LOGI(TAG, "update stream task started (ver %u requested)",
+             (unsigned)s->ver);
 }

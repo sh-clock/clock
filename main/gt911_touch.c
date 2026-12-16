@@ -390,7 +390,13 @@ void gt911_touch_map(int32_t raw_x, int32_t raw_y,
     *logical_y = ly;
 }
 
-static portMUX_TYPE s_lock;
+/* MUST carry portMUX_INITIALIZER_UNLOCKED: on IDF v6.1.1 a zeroed
+ * spinlock is neither free (0xB33FFFFF) nor a valid owner, so the
+ * first portENTER_CRITICAL spins forever — found via QEMU+GDB: the
+ * LVGL pump wedged here on its first touch indev read, starving
+ * app_main (display mutex held). The P4 branch (line 46) was already
+ * initialized correctly. */
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static gt911_sample_t s_sample;
 
 void gt911_get_sample(gt911_sample_t *out)

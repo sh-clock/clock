@@ -47,6 +47,11 @@ void app_main(void)
          * P4 display while provisioning. */
     }
 
+    /* OTA engine BEFORE the bus server: ota_engine_init() creates the
+     * §18.4 streaming ack mailbox, which bus_server forwards into —
+     * it must exist before any OTA_ACK can arrive. */
+    ESP_ERROR_CHECK(ota_engine_init());
+
     ESP_ERROR_CHECK(bus_server_start());
     if (crypto_engine_provisioned()) {
         ESP_ERROR_CHECK(net_client_start());
@@ -55,7 +60,6 @@ void app_main(void)
     } else {
         ESP_LOGW(TAG, "network duties deferred until provisioned (§18.2)");
     }
-    ESP_ERROR_CHECK(ota_engine_init());
 
     ESP_LOGI(TAG, "engine up");
 }

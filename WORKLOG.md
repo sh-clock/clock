@@ -799,3 +799,60 @@ download/qemu_s3/ (README, flash.bin, serial log).
 Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS +
 PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA
 WORKLOG + RECLONE.
+
+## Session 13 (2026-12-16) — QEMU S3 FULL BOOT (gt911 spinlock root cause), OTA D1-a/b/c + display D1/D2/D3 fixes, PSRAM octal
+
+1. ROOT CAUSE of the QEMU S3 sim deadlock (stalking since S12): NOT
+   UART2, NOT heap. GDB on the frozen image (QEMU -s + xtensa gdb)
+   backtrace: lv_pump_task -> lv_indev_read_timer_cb ->
+   sim_touch_indev_read -> gt911_get_sample -> portENTER_CRITICAL
+   spins forever. main/gt911_touch.c's sim/non-P4 branch declared
+   `static portMUX_TYPE s_lock;` WITHOUT portMUX_INITIALIZER_UNLOCKED
+   (the P4 branch had it) — on IDF v6.1.1 a zeroed spinlock is neither
+   free (0xB33FFFFF) nor a valid owner, so the first touch read wedged
+   the LVGL pump (holding the display mutex) and starved app_main.
+   Present since session 6. ONE-LINE FIX => FULL BOOT in QEMU:
+   "bus client up (uart4 @ 2000000 baud, pins 21/20)",
+   "clock: SH-clock up (sim=1)", "Returned from app_main()", 0
+   partition-table failures, no watchdog. Controls: wallpaper-off
+   build still froze (heap theory refuted); minimal UART2 app booted
+   (UART exonerated). Agent B's UART1 experiment reverted to UART2.
+   GDB evidence + heap math: download/qemu_s3/heap_test/; boot proof
+   artifacts refreshed in download/qemu_s3/.
+2. D1 bus-streaming OTA harsh audit found 3 defects, ALL FIXED:
+   (a) CRITICAL: esp_ota_set_boot_partition was NEVER called —
+   esp_ota_end only validates/frees in IDF v6.1.1, so committed
+   updates never activated AND the NVS ver write then blocked the
+   same ver forever. Fix: set_boot after successful end; NVS ver only
+   after set_boot OK (same ver re-offerable on failure).
+   (b) .bss overflow before MAC check: BEGIN/COMMIT/ABORT were
+   lower-bound-only; a forged 1094B CRC-valid BEGIN memcpy'd 64 bytes
+   past the 1030B mailbox. Fix: bus_ota_frame_len_ok shared inline
+   (exact sizes: 104/36/1; BLOCK 7..1030 + len==body-6), gate runs
+   before any copy; host test compiles the SAME inline (no drift).
+   (c) BEGIN-erase (typ 2.4s, worst 32s) vs 15s ack budget: engine
+   now uses per-step budgets (BEGIN 60s x2; BLOCK/COMMIT 5s x3) and
+   the P4 mailbox latches ABORT with priority over a stale pending
+   frame (race-free latch + drain-first).
+   Host selftest: 73/73 PASS (+18 gate checks). p4/c61 rc=0.
+3. s3hw display fixes (audit D1/D2/D3): boot-test-pattern DMA race
+   fixed (zero-length tx_param NOP barrier drains in-flight DMA each
+   strip; same drain on s3_flush error path before flush_ready);
+   XOFF/YOFF now clip correctly (window clamp moved to caller, payload
+   from clipped cw*ch, leading pixels/rows skipped, row compaction) —
+   pixel-exact vs reference model incl. 3000/3000 fuzz cases (old
+   code: up to 6400/6400 wrong pixels per strip); N16R8 octal PSRAM
+   enabled on s3hw (SPIRAM_MODE_OCT, 80M, malloc<16KB stays internal,
+   display buffers stay internal DMA RAM) — gltf bake (~37KB arrays +
+   48KB fb) now lands in PSRAM; stale "no PSRAM" Kconfig text fixed.
+4. BUILDS: all 4 targets rc=0 (p4, c61, s3, s3hw). Host harness
+   re-run: 7 snaps non-blank, no regressions.
+5. Open nits (non-blocking): engine ota_stream task stack 8KB is
+   IDF-example-sized (measure high-water on hw); key rotation
+   mid-stream wastes the stream (fails closed); manifest url fetched
+   verbatim (SSRF note, integrity held by Ed25519); OTA_AUTO_CHECK
+   still default-n; CLOCK_OTA docs updated in bus_proto.h §18.4.
+
+Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS +
+PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA
+WORKLOG + RECLONE.

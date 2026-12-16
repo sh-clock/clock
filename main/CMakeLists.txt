@@ -81,6 +81,9 @@ else()
     # glTF wallpaper: cgltf is header-only (INCLUDE_DIRS) and room.glb is
     # embedded as _binary_room_glb_start/_end. App-only — never the C61
     # engine branch above (no LVGL there).
+    # v5.5 §18.4: esp_https_ota dropped — the app no longer downloads
+    # (the engine streams; ota_update.c uses raw esp_ota_ops + the
+    # vendored Ed25519 verify only). app_update provides the OTA APIs.
     idf_component_register(
         SRCS ${app_sources}
         INCLUDE_DIRS "include" "private" "third_party/cgltf"
@@ -90,7 +93,7 @@ else()
             esp_driver_uart esp_driver_i2c esp_driver_i2s esp_driver_gpio
             esp_driver_ledc esp_driver_rmt esp_lcd esp_rom esp_wifi mbedtls lwip
             esp_lvgl_port esp_lcd_st7701 esp_lcd_touch_gt911 led_strip
-            esp_https_ota app_update
+            app_update
         EMBED_FILES "assets/room.glb"
     )
 endif()
