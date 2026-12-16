@@ -5,12 +5,14 @@
  *
  * Pipeline:
  *   boot/build_face()  -> gltf_wallpaper_init(): parse the GLB embedded
- *                         via CMake EMBED_FILES (_binary_room_glb_*) with
- *                         cgltf into PSRAM arrays (positions, per-vertex
- *                         colors, flattened indices), compute per-face
- *                         normals and resolve flat lambert shading ONCE
- *                         per triangle (static scene + static light), then
- *                         spawn the low-priority 2 fps "gltf_wp" task.
+ *                         via CMake EMBED_FILES (_binary_*_glb_*; the
+ *                         room scene or the SU0303 test asset, selected
+ *                         by CLOCK_GLT_ASSET) with cgltf into PSRAM
+ *                         arrays (positions, colors, flattened
+ *                         indices), compute per-face normals and resolve
+ *                         flat lambert shading ONCE per triangle
+ *                         (static scene + static light), then spawn the
+ *                         low-priority 2 fps "gltf_wp" task.
  *   gltf_wp_task       -> while an lv_image is attached and the mode is
  *                         CLOCK_MODE_ACTIVE: gltf_wallpaper_step() into
  *                         the 200x120 RGB565 PSRAM framebuffer, then
@@ -33,9 +35,33 @@
  *            integer pixel coords, shared edges may double-draw (opaque,
  *            harmless) but never gap.
  *
+ * Asset tolerance (needed by the SU0303 test asset; every rule below
+ * is a NO-OP for room.glb, whose frames are bit-identical before and
+ * after — verified by the scripts/wp_render host harness):
+ *   nodes   mesh nodes nested under group nodes are walked depth-first
+ *           (parents before children, document order). room.glb is a
+ *           flat scene, so the order is unchanged.
+ *   colors  per-vertex COLOR_0 first; absent that the material's
+ *           baseColorFactor as a per-primitive constant color (glTF
+ *           default [1,1,1]); absent that white. KNOWN LIMITATION: the
+ *           software rasterizer has no texture support — materials
+ *           whose color lives in baseColorTexture (all four SU0303
+ *           materials, PNG textures embedded in the GLB) render as
+ *           flat white shaded only by the lambert term (grayscale).
+ *   cap     over WP_MAX_TRIS baked triangles, keep the LARGEST by
+ *           world-space area (area descending, face index ascending on
+ *           ties — deterministic), logged with the kept-area coverage.
+ *   frame   the camera is authored for room.glb; an asset whose bounds
+ *           sit farther than the orbit radius from the look-at point
+ *           (SU0303 is ~190 m away in its own world frame) would be
+ *           entirely off-frustum, so it is recentered on the look-at
+ *           point and uniformly scaled to a 1 m largest half-extent.
+ *           room.glb's bounds contain the look-at point: no fit.
+ *
  * SPDX-License-Identifier: GPL-3.0
  */
 
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
@@ -55,9 +81,15 @@
 #define CGLTF_IMPLEMENTATION
 #include "cgltf.h"
 
-/* Embedded room.glb (CMake EMBED_FILES assets/room.glb). */
-extern const uint8_t room_glb_start[] asm("_binary_room_glb_start");
-extern const uint8_t room_glb_end[] asm("_binary_room_glb_end");
+/* Embedded GLB (CMake EMBED_FILES assets/<asset>.glb): the room scene
+ * (default) or the SU0303 test asset, per CLOCK_GLT_ASSET. */
+#if CONFIG_CLOCK_GLT_ASSET_SU0303
+extern const uint8_t wp_glb_start[] asm("_binary_su0303_glb_start");
+extern const uint8_t wp_glb_end[]   asm("_binary_su0303_glb_end");
+#else
+extern const uint8_t wp_glb_start[] asm("_binary_room_glb_start");
+extern const uint8_t wp_glb_end[]   asm("_binary_room_glb_end");
+#endif
 
 static const char *TAG = "gltf_wp";
 
@@ -149,17 +181,55 @@ static const cgltf_accessor *wp_find_attr(const cgltf_primitive *pr,
     return NULL;
 }
 
+/* Depth-first scene flattening: glTF scenes may nest mesh nodes under
+ * group nodes (the SU0303 asset has 40 empty root nodes with every mesh
+ * on a child). Mesh-bearing nodes are collected parents-before-
+ * children in document order; for a flat scene like room.glb the list
+ * is exactly the old sc->nodes iteration order. */
+typedef struct {
+    const cgltf_node **v;   /* PSRAM, cap entries */
+    cgltf_size n, cap;
+} wp_nodes_t;
+
+static void wp_collect_nodes(wp_nodes_t *l, const cgltf_node *node)
+{
+    if (node->mesh && l->n < l->cap) {
+        l->v[l->n++] = node;
+    }
+    for (cgltf_size i = 0; i < node->children_count; i++) {
+        wp_collect_nodes(l, node->children[i]);
+    }
+}
+
+/* qsort comparators for the deterministic over-cap triangle selection
+ * (largest area first; face index ascending on exact ties). */
+typedef struct { float area; uint32_t idx; } wp_sel_t;
+
+static int wp_sel_cmp(const void *a, const void *b)
+{
+    const wp_sel_t *x = a, *y = b;
+    if (x->area > y->area) { return -1; }
+    if (x->area < y->area) { return 1; }
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+
+static int wp_u32_cmp(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
 /* ---- one-time bake: GLB -> flat-shaded triangles in PSRAM -------------- */
 
 static bool wp_bake_scene(void)
 {
     cgltf_options opts;
     cgltf_data *g = NULL;
-    const size_t glb_len = (size_t)(room_glb_end - room_glb_start);
+    const size_t glb_len = (size_t)(wp_glb_end - wp_glb_start);
 
     memset(&opts, 0, sizeof(opts));
     opts.type = cgltf_file_type_glb;
-    if (cgltf_parse(&opts, room_glb_start, glb_len, &g) != cgltf_result_success || !g) {
+    if (cgltf_parse(&opts, wp_glb_start, glb_len, &g) != cgltf_result_success || !g) {
         ESP_LOGE(TAG, "cgltf_parse failed (%u bytes)", (unsigned)glb_len);
         cgltf_free(g);
         return false;
@@ -179,10 +249,30 @@ static bool wp_bake_scene(void)
         return false;
     }
 
+    /* Flatten the scene (nested mesh nodes included, see
+     * wp_collect_nodes). cap = all nodes: always enough for the mesh
+     * nodes reachable from the scene. */
+    wp_nodes_t nodes = { NULL, 0, g->nodes_count };
+    nodes.v = wp_alloc(g->nodes_count * sizeof(cgltf_node *));
+    if (!nodes.v) {
+        ESP_LOGE(TAG, "node list: no mem");
+        cgltf_free(g);
+        return false;
+    }
+    for (cgltf_size ri = 0; ri < sc->nodes_count; ri++) {
+        wp_collect_nodes(&nodes, sc->nodes[ri]);
+    }
+    if (nodes.n == 0) {
+        ESP_LOGE(TAG, "scene has no mesh nodes");
+        free(nodes.v);
+        cgltf_free(g);
+        return false;
+    }
+
     /* Pass 1: count vertices / flattened indices over all triangles. */
     size_t nverts = 0, nidx = 0;
-    for (cgltf_size ni = 0; ni < sc->nodes_count; ni++) {
-        const cgltf_mesh *m = sc->nodes[ni]->mesh;
+    for (cgltf_size ni = 0; ni < nodes.n; ni++) {
+        const cgltf_mesh *m = nodes.v[ni]->mesh;
         if (!m) {
             continue;
         }
@@ -202,57 +292,70 @@ static bool wp_bake_scene(void)
     }
     if (nidx == 0 || nverts == 0) {
         ESP_LOGE(TAG, "empty scene");
+        free(nodes.v);
         cgltf_free(g);
         return false;
     }
     const size_t nfaces = nidx / 3;
 
     /* PSRAM working arrays: positions, per-vertex colors, flattened
-     * indices, per-face normals, per-face emissive flags. */
+     * indices, per-face normals, per-face emissive flags, per-face
+     * areas (for the deterministic over-cap selection below). */
     float *pos = wp_alloc(nverts * 3 * sizeof(float));
     float *col = wp_alloc(nverts * 3 * sizeof(float));
     uint32_t *idx = wp_alloc(nidx * sizeof(uint32_t));
     float *nrm = wp_alloc(nfaces * 3 * sizeof(float));
     uint8_t *emis = wp_alloc(nfaces);
-    if (!pos || !col || !idx || !nrm || !emis) {
+    float *area = wp_alloc(nfaces * sizeof(float));
+    if (!pos || !col || !idx || !nrm || !emis || !area) {
         ESP_LOGE(TAG, "parse arrays: no mem");
-        free(pos); free(col); free(idx); free(nrm); free(emis);
+        free(pos); free(col); free(idx); free(nrm); free(emis); free(area);
+        free(nodes.v);
         cgltf_free(g);
         return false;
     }
 
-    /* Pass 2: read positions/colors (node transforms baked into world
-     * space — our GLB uses identity nodes), flatten indices. */
+    /* Pass 2: read positions/colors (node world transforms applied),
+     * flatten indices. */
     size_t vi = 0, ii = 0, fi = 0;
-    for (cgltf_size ni = 0; ni < sc->nodes_count; ni++) {
-        const cgltf_node *node = sc->nodes[ni];
+    unsigned tex_only = 0;   /* prims whose color lives in a texture */
+    for (cgltf_size ni = 0; ni < nodes.n; ni++) {
+        const cgltf_node *node = nodes.v[ni];
         if (!node->mesh) {
             continue;
         }
-        cgltf_float m[16];
-        cgltf_node_transform_world(node, m);   /* identity for our GLB */
-        for (cgltf_size pi = 0; pi < node->mesh->primitives_count; pi++) {
-            const cgltf_primitive *pr = &node->mesh->primitives[pi];
-            if (pr->type != cgltf_primitive_type_triangles) {
-                continue;
-            }
-            const cgltf_accessor *pa =
-                wp_find_attr(pr, cgltf_attribute_type_position);
-            const cgltf_accessor *ca =
-                wp_find_attr(pr, cgltf_attribute_type_color);
-            if (!pa) {
-                continue;
-            }
-            bool em = pr->material &&
-                (pr->material->emissive_factor[0] > 0.01f ||
-                 pr->material->emissive_factor[1] > 0.01f ||
-                 pr->material->emissive_factor[2] > 0.01f);
-            float base[3] = {1.0f, 1.0f, 1.0f};
-            if (!ca && pr->material) {
-                base[0] = pr->material->pbr_metallic_roughness.base_color_factor[0];
-                base[1] = pr->material->pbr_metallic_roughness.base_color_factor[1];
-                base[2] = pr->material->pbr_metallic_roughness.base_color_factor[2];
-            }
+            cgltf_float m[16];
+            cgltf_node_transform_world(node, m);   /* identity for room.glb */
+            for (cgltf_size pi = 0; pi < node->mesh->primitives_count; pi++) {
+                const cgltf_primitive *pr = &node->mesh->primitives[pi];
+                if (pr->type != cgltf_primitive_type_triangles) {
+                    continue;
+                }
+                const cgltf_accessor *pa =
+                    wp_find_attr(pr, cgltf_attribute_type_position);
+                const cgltf_accessor *ca =
+                    wp_find_attr(pr, cgltf_attribute_type_color);
+                if (!pa) {
+                    continue;
+                }
+                bool em = pr->material &&
+                    (pr->material->emissive_factor[0] > 0.01f ||
+                     pr->material->emissive_factor[1] > 0.01f ||
+                     pr->material->emissive_factor[2] > 0.01f);
+                /* Color source order: per-vertex COLOR_0, then the
+                 * material's baseColorFactor (glTF default [1,1,1]),
+                 * then white. KNOWN LIMITATION: baseColorTexture is NOT
+                 * supported — a texture-only material renders as flat
+                 * white under the lambert shading (grayscale). */
+                float base[3] = {1.0f, 1.0f, 1.0f};
+                if (!ca && pr->material) {
+                    base[0] = pr->material->pbr_metallic_roughness.base_color_factor[0];
+                    base[1] = pr->material->pbr_metallic_roughness.base_color_factor[1];
+                    base[2] = pr->material->pbr_metallic_roughness.base_color_factor[2];
+                    if (pr->material->pbr_metallic_roughness.base_color_texture.texture) {
+                        tex_only++;
+                    }
+                }
 
             size_t vbase = vi;
             for (cgltf_size v = 0; v < pa->count; v++) {
@@ -296,7 +399,70 @@ static bool wp_bake_scene(void)
         }
     }
 
-    /* Pass 3: per-face normals (computed once, at parse time). */
+    /* Scene fit (no-op for room.glb): the fixed camera — orbit
+     * r = WP_CAM_R at eye height WP_CAM_Y around the look-at point
+     * (0, WP_TGT_Y, 0) — is authored for the room, whose bounds
+     * SURROUND the orbit circle. An asset authored in its own world
+     * frame (the SU0303 house sits ~190 m away) would be entirely
+     * off-frustum: every triangle culled, nothing but black frames.
+     * When the look-at point is farther than the orbit radius from
+     * the asset bounds, recenter the geometry on the look-at point
+     * and scale it uniformly so the largest half-extent is 1 m — the
+     * object then sits inside the orbit circle, centered where the
+     * camera looks. Normals are unaffected (uniform scale +
+     * translation); room.glb's bounds contain the look-at point, so
+     * its geometry is untouched, bit for bit. */
+    {
+        float bmin[3], bmax[3];
+        for (int a = 0; a < 3; a++) {
+            bmin[a] = bmax[a] = pos[a];
+        }
+        for (size_t v = 1; v < nverts; v++) {
+            for (int a = 0; a < 3; a++) {
+                float x = pos[v * 3 + a];
+                if (x < bmin[a]) { bmin[a] = x; }
+                if (x > bmax[a]) { bmax[a] = x; }
+            }
+        }
+        float look[3] = {0.0f, WP_TGT_Y, 0.0f};
+        float d2 = 0.0f;
+        for (int a = 0; a < 3; a++) {
+            float d = 0.0f;
+            if (look[a] < bmin[a]) { d = bmin[a] - look[a]; }
+            else if (look[a] > bmax[a]) { d = look[a] - bmax[a]; }
+            d2 += d * d;
+        }
+        if (d2 > WP_CAM_R * WP_CAM_R) {
+            float half = bmax[0] - bmin[0];
+            for (int a = 1; a < 3; a++) {
+                if (bmax[a] - bmin[a] > half) { half = bmax[a] - bmin[a]; }
+            }
+            half *= 0.5f;
+            if (half > 1e-9f) {
+                float s = 1.0f / half;
+                for (size_t v = 0; v < nverts; v++) {
+                    pos[v * 3 + 0] =
+                        (pos[v * 3 + 0] - (bmin[0] + bmax[0]) * 0.5f) * s;
+                    pos[v * 3 + 1] =
+                        (pos[v * 3 + 1] - (bmin[1] + bmax[1]) * 0.5f) * s
+                        + WP_TGT_Y;
+                    pos[v * 3 + 2] =
+                        (pos[v * 3 + 2] - (bmin[2] + bmax[2]) * 0.5f) * s;
+                }
+                ESP_LOGI(TAG, "scene fit: asset %.1f m off the room camera "
+                         "frame; centered on the look-at point, scale %.5f",
+                         sqrtf(d2), s);
+            }
+        }
+    }
+    if (tex_only) {
+        ESP_LOGW(TAG, "%u prims have texture-only materials: flat white "
+                 "shading (no texture support in the rasterizer)", tex_only);
+    }
+
+    /* Pass 3: per-face normals (computed once, at parse time). The
+     * cross-product length is 2x the triangle area — also recorded for
+     * the deterministic over-cap selection below. */
     for (size_t f = 0; f < nfaces; f++) {
         const float *a = &pos[idx[3 * f] * 3];
         const float *b = &pos[idx[3 * f + 1] * 3];
@@ -307,6 +473,7 @@ static bool wp_bake_scene(void)
         float ny = e1[2] * e2[0] - e1[0] * e2[2];
         float nz = e1[0] * e2[1] - e1[1] * e2[0];
         float len = sqrtf(nx * nx + ny * ny + nz * nz);
+        area[f] = 0.5f * len;
         if (len > 1e-12f) {
             nrm[3 * f + 0] = nx / len;
             nrm[3 * f + 1] = ny / len;
@@ -314,6 +481,46 @@ static bool wp_bake_scene(void)
         } else {
             nrm[3 * f + 0] = nrm[3 * f + 1] = nrm[3 * f + 2] = 0.0f;
         }
+    }
+
+    /* Triangle cap: when the scene has MORE than WP_MAX_TRIS faces,
+     * keep the largest by world-space area (deterministic: area
+     * descending, face index ascending on ties) — big faces carry the
+     * silhouette, small faces are detail — and bake the kept faces in
+     * original order. Under the cap every face is kept in original
+     * order, exactly the previous behavior (room.glb: 108 of 512). */
+    uint32_t *sel = NULL;
+    size_t sel_n = nfaces;
+    if (nfaces > (size_t)WP_MAX_TRIS) {
+        wp_sel_t *by = wp_alloc(nfaces * sizeof(wp_sel_t));
+        sel = wp_alloc((size_t)WP_MAX_TRIS * sizeof(uint32_t));
+        if (!by || !sel) {
+            ESP_LOGE(TAG, "cap selection: no mem");
+            free(by); free(sel);
+            free(pos); free(col); free(idx); free(nrm); free(emis);
+            free(area); free(nodes.v);
+            cgltf_free(g);
+            return false;
+        }
+        for (size_t f = 0; f < nfaces; f++) {
+            by[f].area = area[f];
+            by[f].idx = (uint32_t)f;
+        }
+        qsort(by, nfaces, sizeof(wp_sel_t), wp_sel_cmp);
+        float kept = 0.0f, total = 0.0f;
+        for (size_t f = 0; f < nfaces; f++) {
+            total += area[f];
+        }
+        for (int k = 0; k < WP_MAX_TRIS; k++) {
+            sel[k] = by[k].idx;
+            kept += area[by[k].idx];
+        }
+        qsort(sel, (size_t)WP_MAX_TRIS, sizeof(uint32_t), wp_u32_cmp);
+        sel_n = (size_t)WP_MAX_TRIS;
+        ESP_LOGW(TAG, "over cap: kept the %d largest of %u tris "
+                 "(%.1f%% of the total world area)", WP_MAX_TRIS,
+                 (unsigned)nfaces, total > 0.0f ? 100.0f * kept / total : 0.0f);
+        free(by);
     }
 
     /* Pass 4: flat lambert resolved ONCE per triangle (static scene +
@@ -330,11 +537,13 @@ static bool wp_bake_scene(void)
         free(s_tris); free(s_draw);
         s_tris = NULL; s_draw = NULL;
         free(pos); free(col); free(idx); free(nrm); free(emis);
+        free(area); free(sel); free(nodes.v);
         cgltf_free(g);
         return false;
     }
     s_tri_count = 0;
-    for (size_t f = 0; f < nfaces && s_tri_count < WP_MAX_TRIS; f++) {
+    for (size_t k = 0; k < sel_n && s_tri_count < WP_MAX_TRIS; k++) {
+        size_t f = sel ? sel[k] : k;   /* selection only when over cap */
         uint32_t i0 = idx[3 * f], i1 = idx[3 * f + 1], i2 = idx[3 * f + 2];
         wp_tri_t *t = &s_tris[s_tri_count++];
         memcpy(t->v, &pos[i0 * 3], 3 * sizeof(float));
@@ -354,6 +563,7 @@ static bool wp_bake_scene(void)
     }
 
     free(pos); free(col); free(idx); free(nrm); free(emis);
+    free(area); free(sel); free(nodes.v);
     cgltf_free(g);
     ESP_LOGI(TAG, "baked %d tris (%u skipped over cap %d)",
              s_tri_count, (unsigned)(nfaces > WP_MAX_TRIS ? nfaces - WP_MAX_TRIS : 0),
@@ -363,6 +573,7 @@ static bool wp_bake_scene(void)
 read_fail:
     ESP_LOGE(TAG, "accessor read failed");
     free(pos); free(col); free(idx); free(nrm); free(emis);
+    free(area); free(nodes.v);
     cgltf_free(g);
     return false;
 }

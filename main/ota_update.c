@@ -24,7 +24,8 @@
  * -> esp_ota_begin; BLOCK(seq,len,data) -> strict seq gate +
  * esp_ota_write (duplicates re-ACKed, never rewritten; gaps abort);
  * COMMIT(total_blocks,mac) -> size+count cross-check, mmap the slot,
- * Ed25519-verify the RAW image with the NVS key, esp_ota_end (which
+ * Ed25519-verify the RAW image with the session-snapshotted key
+ * (v5.5.1: s_pub from BEGIN, never an NVS re-read), esp_ota_end (which
  * only validates the image and frees the write handle — in IDF v6.1.1
  * the otadata switch lives in esp_ota_set_boot_partition, like it did
  * inside the retired esp_https_ota path), esp_ota_set_boot_partition
@@ -37,6 +38,16 @@
  * engine sends the next frame only after the previous ACK
  * (stop-and-wait), which is why a single-slot mailbox below is
  * sufficient and why the P4's bus rx task never blocks on flash.
+ *
+ * v5.5.1 (session verify-key snapshot): on_begin copies the validated
+ * installed key into the session state (s_pub) and on_commit verifies
+ * the Ed25519 signature against THAT copy, never a re-read of NVS —
+ * an OTA_KEY rotation landing mid-stream no longer kills the running
+ * stream (the image was signed by the BEGIN-time key); the rotation
+ * applies to the NEXT stream. NVS otakey/pub+epoch still advance the
+ * moment the rotation frame validates (the anti-rollback epoch gate is
+ * untouched), and the BEGIN/COMMIT MACs stay under K_ota_bus
+ * (pairing-only), so neither is affected.
  *
  * Crypto policy (no custom math):
  *   - HMAC-SHA256 under K_ota_bus via PSA (psa_import_key +
@@ -400,6 +411,12 @@ static uint32_t s_written;           /* bytes written so far */
 static uint32_t s_blocks;            /* blocks written so far */
 static uint32_t s_next_seq;          /* next expected block seq */
 static uint8_t  s_sig[64];           /* detached Ed25519 sig (BEGIN) */
+static uint8_t  s_pub[32];           /* v5.5.1: session verify-key snapshot
+                                      * — BEGIN copies the validated NVS key
+                                      * here; COMMIT verifies against THIS,
+                                      * never a re-read, so a mid-stream key
+                                      * rotation cannot kill the running
+                                      * stream (it applies to the NEXT one) */
 static esp_ota_handle_t s_handle;
 
 static void ack_send(uint8_t what, uint8_t status, uint32_t seq)
@@ -500,6 +517,13 @@ static void on_begin(const bus_ota_begin_t *b)
     s_blocks = 0;
     s_next_seq = 0;
     memcpy(s_sig, b->sig, sizeof(s_sig));
+    /* v5.5.1: snapshot the verify key into the session. COMMIT verifies
+     * against THIS copy, so a rotation landing mid-stream (NVS pub
+     * advances the moment its frame validates; the epoch gate is
+     * untouched) cannot kill the running stream — the image was signed
+     * by the BEGIN-time key, and the new key applies to the NEXT
+     * stream only. */
+    memcpy(s_pub, pub, sizeof(s_pub));
     ESP_LOGI(TAG, "stream begin: ver %u, %u bytes into %s",
              (unsigned)b->ver, (unsigned)b->size, part->label);
     ack_send(BUS_OTA_ACK_BEGIN, BUS_OTA_E_OK, 0);
@@ -593,13 +617,12 @@ static void on_commit(const bus_ota_commit_t *c)
      * signature checks out — esp_ota_end just validates the image and
      * frees the write handle; esp_ota_set_boot_partition below is the
      * call that flips otadata — so a failed verify leaves the running
-     * partition booting. */
-    uint8_t pub[32];
-    if (!nvs_read_blob32(NVS_PUB, pub)) {
-        stream_teardown();
-        ack_send(BUS_OTA_ACK_COMMIT, BUS_OTA_E_NOKEY, 0);
-        return;
-    }
+     * partition booting. v5.5.1: the verify key is the SESSION
+     * snapshot s_pub (BEGIN's copy), never an NVS re-read — BEGIN
+     * already refused the session when no key was installed (that is
+     * why no NOKEY branch exists here), and a rotation landing
+     * mid-stream cannot kill the running stream: its image was signed
+     * by the BEGIN-time key, the new key applies to the NEXT stream. */
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     const void *map = NULL;
     esp_partition_mmap_handle_t mh;
@@ -614,7 +637,7 @@ static void on_commit(const bus_ota_commit_t *c)
         return;
     }
     bool ok = ed25519_verify(s_sig, (const unsigned char *)map, s_size,
-                             pub) == 1;
+                             s_pub) == 1;
     esp_partition_munmap(mh);
     if (!ok) {
         ESP_LOGE(TAG, "Ed25519 signature INVALID — aborted, running "

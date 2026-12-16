@@ -4,8 +4,10 @@
  * (ACTIVE power mode only; every other mode keeps the pure black
  * background per the spec).
  *
- * Data flow: the GLB produced by scripts/make_room_gltf.py is embedded
- * into the firmware image (CMake EMBED_FILES) as _binary_room_glb_*
+ * Data flow: the Kconfig-selected GLB (CLOCK_GLT_ASSET: the generated
+ * room scene, or the SU0303 test asset with its documented grayscale /
+ * triangle-cap limitations — see main/gltf_wallpaper.c) is embedded
+ * into the firmware image (CMake EMBED_FILES) as _binary_<asset>_glb_*
  * and parsed once by gltf_wallpaper_init() into flat-shaded triangles in
  * PSRAM. A low-priority task software-renders the orbiting camera into a
  * 200x120 RGB565 framebuffer (gltf_wallpaper_image_dsc) at 2 fps while a

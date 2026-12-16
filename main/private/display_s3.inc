@@ -283,9 +283,14 @@ static void s3_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
          * reading s_s3_stage, so drain the panel-io queue (the same
          * zero-length tx_param barrier as the boot test pattern uses)
          * BEFORE flush_ready lets LVGL rotate the next strip into
-         * this same buffer. */
+         * this same buffer. A failing barrier means chunks may STILL
+         * be in flight when that happens - log it, nothing more can
+         * be done from here. */
         ESP_LOGE(TAG, "ili9488 tx_color: %s", esp_err_to_name(err));
-        esp_lcd_panel_io_tx_param(s_s3_io, 0x00, NULL, 0);
+        err = esp_lcd_panel_io_tx_param(s_s3_io, 0x00, NULL, 0);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "ili9488 dma drain barrier: %s", esp_err_to_name(err));
+        }
         lv_display_flush_ready(disp);
     }
     /* Success: flush_ready comes from s3_on_color_trans_done when the

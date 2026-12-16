@@ -41,4 +41,5 @@ jobs:
           path: |
             build-${{ matrix.idf }}-${{ matrix.cfg }}/*.bin
             build-${{ matrix.idf }}-${{ matrix.cfg }}/**/bootloader/*.bin
+            build-${{ matrix.idf }}-${{ matrix.cfg }}/**/partition_table/*.bin
           retention-days: 7

@@ -319,6 +319,17 @@ static inline bool bus_ota_epoch_ok(uint32_t installed_epoch,
  *     at worst make the engine skip ahead — the P4's strict seq gate
  *     then sees a gap and refuses.
  *
+ * Key rotation mid-stream (session snapshot, v5.5.1): BEGIN snapshots
+ * the installed verify key into the session (ota_update.c s_pub) and
+ * COMMIT verifies the detached Ed25519 signature against THAT
+ * snapshot, never a re-read of NVS. NVS otakey/pub+epoch still advance
+ * the moment a validly MAC-proofed, epoch-fresh OTA_KEY lands (the
+ * anti-rollback epoch gate is untouched), but a rotation arriving
+ * while a stream is running cannot kill it — the running image was
+ * signed by the BEGIN-time key, so a rotation applies to the NEXT
+ * stream only. The BEGIN/COMMIT MACs stay under K_ota_bus
+ * (pairing-only), unaffected.
+ *
  * Reassembly rules (enforced on the P4, host-testable below):
  *   - the SEQ gate runs FIRST: block seq must EQUAL the expected seq
  *     to be written; a lower seq is a duplicate (lost-ACK retry from
@@ -516,6 +527,20 @@ static inline bool bus_ota_block_len_ok(uint32_t written, uint32_t size,
  * the embedded len field must equal body_len - 6 exactly. Anything
  * else — including non-streaming frame types — is refused, so the
  * caller drops the frame without acknowledgement (T2 posture).
+ *
+ * Forward-compat policy (deliberate deviation): §18.4 streaming frames
+ * use EXACT-size admission (BEGIN == 104, COMMIT == 36, ABORT == 1,
+ * BLOCK 7..1030 with len == body-6) via bus_ota_frame_len_ok, NOT the
+ * general appended-field tolerance policy stated at the top of this
+ * header (trailing-field growth with receiver size checks raised to
+ * match). A future firmware that appends a field to BEGIN or COMMIT
+ * will therefore be REFUSED by deployed receivers. The deviation is
+ * deliberate: this gate runs BEFORE the MAC check (T2:
+ * admission-before-MAC — the frame is dropped before any copy or
+ * crypto runs), so it must bound the mailbox copy exactly rather than
+ * trust a lower bound. Growing these bodies needs a NEW frame type,
+ * not an appended field.
+ *
  * Shared inline: the firmware gate and the host test compile this
  * exact code, so the test cannot drift from the P4's real rule.
  * Host-testable (pure; reads body[4..5] only for BLOCK, and only

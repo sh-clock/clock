@@ -46,6 +46,9 @@ static const char *TAG = "ld2450";
 
 static bool s_prev_present;
 static int64_t s_last_frame_us;   /* esp_timer time of last valid frame */
+static bool s_was_connected;      /* prev-frame connected state: edge-triggers
+                                   * the disconnect ESP_LOGW below (gps_nmea.c
+                                   * "no NMEA for 60 s" pattern) */
 
 /* ESPHome decode_coordinate(): sign-magnitude int16 in mm. */
 static int16_t decode_coordinate(uint8_t low, uint8_t high)
@@ -106,6 +109,7 @@ static void parse_frame(const uint8_t *f, clock_sensors_t *sn)
     sn->ld2450_present = raw_present || s_prev_present;
     s_prev_present = raw_present;
     sn->ld2450_connected = true;
+    s_was_connected = true;
 }
 
 void ld2450_init(void)
@@ -131,6 +135,12 @@ void ld2450_poll(clock_sensors_t *sn)
      * drop the presence latch so a reconnect debounces from scratch. */
     if (s_last_frame_us != 0 &&
         esp_timer_get_time() - s_last_frame_us > 5000000LL) {
+        /* Log the connected->disconnected EDGE only (once per dropout),
+         * not on every poll while it stays gone. */
+        if (s_was_connected) {
+            ESP_LOGW(TAG, "radar silent 5 s — LD2450 disconnected");
+        }
+        s_was_connected = false;
         sn->ld2450_connected = false;
         sn->ld2450_present = false;
         s_prev_present = false;

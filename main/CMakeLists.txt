@@ -84,6 +84,18 @@ else()
     # v5.5 §18.4: esp_https_ota dropped — the app no longer downloads
     # (the engine streams; ota_update.c uses raw esp_ota_ops + the
     # vendored Ed25519 verify only). app_update provides the OTA APIs.
+    # glTF wallpaper: cgltf is header-only (INCLUDE_DIRS) and the selected
+    # GLB (Kconfig CLOCK_GLT_ASSET) is embedded as
+    # _binary_<name>_glb_start/_end. App-only — never the C61 engine branch
+    # above (no LVGL there). su0303.glb 902 224 B vs room.glb 8 344 B
+    # (~+894 KB app image: p4 ~1.2 -> ~2.1 MB, s3hw ~0.88 -> ~1.8 MB, both
+    # vs the 4 MB factory partition; on-target build verification is
+    # deferred to the session's all-4 build).
+    if(CONFIG_CLOCK_GLT_ASSET_SU0303)
+        set(WP_GLB "assets/su0303.glb")
+    else()
+        set(WP_GLB "assets/room.glb")
+    endif()
     idf_component_register(
         SRCS ${app_sources}
         INCLUDE_DIRS "include" "private" "third_party/cgltf"
@@ -94,6 +106,6 @@ else()
             esp_driver_ledc esp_driver_rmt esp_lcd esp_rom esp_wifi mbedtls lwip
             esp_lvgl_port esp_lcd_st7701 esp_lcd_touch_gt911 led_strip
             app_update
-        EMBED_FILES "assets/room.glb"
+        EMBED_FILES ${WP_GLB}
     )
 endif()

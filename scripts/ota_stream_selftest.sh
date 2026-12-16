@@ -3,13 +3,17 @@
 # ota_stream_selftest.sh — v5.5 §18.4 bus-streaming OTA host selftest
 # (no ESP headers):
 #   1. python3-cryptography generates a 4219-byte image (4 full 1024
-#      blocks + a 123-byte tail) with a detached Ed25519 signature.
+#      blocks + a 123-byte tail) with detached Ed25519 signatures from
+#      TWO keypairs over the SAME image: key A (installed at stream 1's
+#      BEGIN) and key B (the v5.5.1 mid-stream rotation key).
 #   2. gcc host compile of the REAL protocol code (main/include/
 #      bus_proto.h + main/bus_proto.c) + the vendored orlp/ed25519
 #      verify subset + the test (-Werror).
 #   3. The test drives the P4 admission gates (seq/len/completion/ver),
-#      the MAC message builders (OpenSSL HMAC standing in for PSA) and
-#      the end-to-end Ed25519 verify over the reassembled slot.
+#      the MAC message builders (OpenSSL HMAC standing in for PSA), the
+#      end-to-end Ed25519 verify over the reassembled slot and the
+#      v5.5.1 session verify-key snapshot model (mid-stream rotation
+#      must not kill the running stream).
 #
 # Also re-runs scripts/ota_epoch_host_test.c (the v5.5 epoch/avail
 # regression) the same way.
@@ -25,7 +29,7 @@ ED="$BP/third_party/ed25519/src"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-echo "== fixture: 4219-byte image + detached Ed25519 signature =="
+echo "== fixture: 4219-byte image + 2x detached Ed25519 signature =="
 python3 - "$WORK" <<'PY'
 import os
 import sys
@@ -39,13 +43,25 @@ sig = sk.sign(img)       # detached Ed25519 signature over the raw image
 pub = sk.public_key().public_bytes(serialization.Encoding.Raw,
                                    serialization.PublicFormat.Raw)
 assert len(sig) == 64 and len(pub) == 32
+# v5.5.1 rotation model: key B signs the SAME image, so the key is the
+# only variable between stream 1 (signed by A, installed at BEGIN) and
+# the next stream after the mid-stream rotation.
+sk2 = Ed25519PrivateKey.generate()
+sig2 = sk2.sign(img)
+pub2 = sk2.public_key().public_bytes(serialization.Encoding.Raw,
+                                    serialization.PublicFormat.Raw)
+assert len(sig2) == 64 and len(pub2) == 32
 with open(os.path.join(work, "img.bin"), "wb") as f:
     f.write(img)
 with open(os.path.join(work, "pub.hex"), "w") as f:
     f.write(pub.hex())
 with open(os.path.join(work, "sig.hex"), "w") as f:
     f.write(sig.hex())
-print("signed 4219-byte image with Ed25519 (python cryptography)")
+with open(os.path.join(work, "pub2.hex"), "w") as f:
+    f.write(pub2.hex())
+with open(os.path.join(work, "sig2.hex"), "w") as f:
+    f.write(sig2.hex())
+print("signed 4219-byte image with Ed25519 x2 (key A + rotation key B)")
 PY
 
 echo
@@ -59,7 +75,8 @@ echo "compiled clean (rc=0)"
 
 echo
 echo "== v5.5 §18.4 streaming rules (gates + MAC layouts + reassembly) =="
-"$WORK/ota_stream_host_test" "$WORK/img.bin" "$WORK/pub.hex" "$WORK/sig.hex"
+"$WORK/ota_stream_host_test" "$WORK/img.bin" "$WORK/pub.hex" \
+    "$WORK/sig.hex" "$WORK/pub2.hex" "$WORK/sig2.hex"
 
 echo
 echo "== regression: v5.5 key-epoch / offer MAC host test =="

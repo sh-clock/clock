@@ -36,6 +36,23 @@
  *      refused BEFORE any copy (the 1030-byte mailbox cannot
  *      overflow); BLOCK len-field/body cross-check matrix; non-
  *      streaming types refused.
+ *  11. v5.5.1 session verify-key snapshot: the session model gains a
+ *      pub snapshot mirroring on_begin (p4_begin_snapshot) — (i) a
+ *      mid-stream key rotation does NOT kill the running stream (the
+ *      BEGIN-time key's signature verifies at COMMIT), (ii) a control
+ *      case PROVES the pre-v5.5.1 behavior (re-reading the installed
+ *      key at COMMIT) would fail the rotated-key image, (iii) the
+ *      NEXT stream after the rotation uses the new key.
+ *
+ * Firmware-only (NVS-bound) vs modeled: firmware-only are the real
+ * NVS key store ("otakey"/pub + "epoch", nvs_read_blob32) with its
+ * anti-rollback epoch gate, the K_ota_bus pairing enrollment, the
+ * esp_ota_begin/write/end flash writes, the boot-slot switch and the
+ * mailbox/task machinery. Modeled here: the installed-key store as a
+ * RAM p4_keystore_t (rotation is a plain copy — the epoch gate it
+ * bypasses is host-proven by ota_epoch_host_test.c), the session
+ * verify-key snapshot as p4_slot_t.pub_snap (ota_update.c s_pub) and
+ * commit-time Ed25519 against that snapshot (p4_commit_verify).
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -269,6 +286,10 @@ static void frame_gate_tests(void)
 typedef struct {
     uint8_t flash[512 * 1024];
     uint32_t size, written, blocks, next_seq;
+    uint8_t pub_snap[32];   /* v5.5.1: session verify-key snapshot —
+                             * mirrors ota_update.c s_pub (BEGIN's copy
+                             * of the installed key; COMMIT verifies
+                             * against THIS, never a re-read) */
 } p4_slot_t;
 
 /* Returns 0 ok, -1 refused, mirroring on_block(): the seq gate runs
@@ -295,6 +316,38 @@ static int p4_deliver_block(p4_slot_t *s, uint32_t seq, uint16_t len,
     return 0;
 }
 
+/* Modeled NVS "otakey"/"pub" store — firmware-only in ota_update.c
+ * (nvs_read_blob32 against real NVS, guarded by the anti-rollback
+ * epoch gate). Here it is a RAM stand-in, so a rotation is a plain
+ * copy; the epoch gate itself is host-proven separately
+ * (ota_epoch_host_test.c). */
+typedef struct {
+    uint8_t pub[32];
+    bool have;
+} p4_keystore_t;
+
+/* Mirrors ota_update.c on_begin (v5.5.1): the VALIDATED installed key
+ * is copied into the session snapshot (s_pub); a missing key refuses
+ * the BEGIN (NOKEY ack) — which is why an armed session always has a
+ * snapshot and on_commit needs no key branch at all. */
+static bool p4_begin_snapshot(p4_slot_t *s, const p4_keystore_t *nvs)
+{
+    if (!nvs->have) {
+        return false;   /* BUS_OTA_E_NOKEY at BEGIN */
+    }
+    memcpy(s->pub_snap, nvs->pub, sizeof(s->pub_snap));
+    return true;
+}
+
+/* Mirrors ota_update.c on_commit (v5.5.1): Ed25519 against the
+ * SESSION snapshot — never a re-read of the installed key (the
+ * pre-v5.5.1 behavior a mid-stream rotation used to trip). */
+static bool p4_commit_verify(const p4_slot_t *s, const uint8_t sig[64],
+                             size_t len)
+{
+    return ed25519_verify(sig, s->flash, len, s->pub_snap) == 1;
+}
+
 static uint8_t *load_file(const char *path, size_t *out_len)
 {
     FILE *f = fopen(path, "rb");
@@ -310,6 +363,19 @@ static uint8_t *load_file(const char *path, size_t *out_len)
     fclose(f);
     *out_len = (size_t)n;
     return buf;
+}
+
+/* Load a file of exactly 2*n hex chars into out[n]. */
+static void load_hex(const char *path, uint8_t *out, size_t n)
+{
+    size_t l = 0;
+    uint8_t *h = load_file(path, &l);
+    assert(l == 2 * n);
+    for (size_t i = 0; i < n; i++) {
+        char t[3] = { h[2 * i], h[2 * i + 1], 0 };
+        out[i] = (uint8_t)strtoul(t, NULL, 16);
+    }
+    free(h);
 }
 
 static void scenario_tests(const char *img_path, const char *pub_hex_path,
@@ -513,17 +579,107 @@ static void scenario_tests(const char *img_path, const char *pub_hex_path,
     free(img);
 }
 
+/* ---- 11. v5.5.1 session verify-key snapshot (mid-stream rotation) ------ */
+
+/* Stream 1 runs with key A installed (the fixture's original keypair,
+ * whose signature covers the image). MID-STREAM — after BEGIN armed
+ * the session, while blocks are still landing — the installed key is
+ * rotated to B: in the firmware ota_update_on_key_frame has ALREADY
+ * rewritten NVS otakey/pub+epoch the moment the validly MAC-proofed,
+ * epoch-fresh OTA_KEY arrived (anti-rollback gate unaffected), and
+ * the running stream must not die — its image was signed by the
+ * BEGIN-time key A, so the rotation applies to the NEXT stream only.
+ * The same image bytes are used for both streams (signed by A and by
+ * B), so the key is the only variable. */
+static void rotation_tests(const char *img_path, const char *pub_a_path,
+                           const char *sig_a_path, const char *pub_b_path,
+                           const char *sig_b_path)
+{
+    size_t img_len = 0;
+    uint8_t *img = load_file(img_path, &img_len);
+    uint8_t pub_a[32], sig_a[64], pub_b[32], sig_b[64];
+    load_hex(pub_a_path, pub_a, sizeof(pub_a));
+    load_hex(sig_a_path, sig_a, sizeof(sig_a));
+    load_hex(pub_b_path, pub_b, sizeof(pub_b));
+    load_hex(sig_b_path, sig_b, sizeof(sig_b));
+    uint32_t nblocks = (uint32_t)((img_len + BUS_OTA_BLOCK_DATA_MAX - 1) /
+                                  BUS_OTA_BLOCK_DATA_MAX);
+
+    p4_keystore_t nvs = { .have = true };
+    memcpy(nvs.pub, pub_a, sizeof(nvs.pub));   /* key A installed */
+
+    /* Stream 1: BEGIN snapshots key A, then all blocks land through
+     * the real delivery gates. */
+    p4_slot_t s1 = { .size = (uint32_t)img_len };
+    bool armed = p4_begin_snapshot(&s1, &nvs);
+    int refused = 0;
+    for (uint32_t seq = 0; seq < nblocks; seq++) {
+        size_t off = (size_t)seq * BUS_OTA_BLOCK_DATA_MAX;
+        uint16_t len = (uint16_t)(img_len - off > BUS_OTA_BLOCK_DATA_MAX
+                                    ? BUS_OTA_BLOCK_DATA_MAX
+                                    : img_len - off);
+        if (p4_deliver_block(&s1, seq, len, img + off) != 0) {
+            refused = 1;
+        }
+    }
+
+    /* MID-STREAM rotation: the installed key store advances to B
+     * immediately (the epoch gate and the BEGIN/COMMIT MACs under
+     * K_ota_bus are unaffected — see the firmware-only note in the
+     * file header). */
+    memcpy(nvs.pub, pub_b, sizeof(nvs.pub));
+
+    /* (i) v5.5.1: COMMIT verifies against the BEGIN-time snapshot, so
+     * the running stream survives the rotation. */
+    check(armed && !refused &&
+          bus_ota_stream_complete(s1.size, s1.written, s1.blocks, nblocks) &&
+          p4_commit_verify(&s1, sig_a, img_len),
+          "v5.5.1: mid-stream key rotation does not kill the running "
+          "stream (BEGIN-time key verifies at COMMIT)");
+
+    /* (ii) control — the pre-v5.5.1 behavior: re-read the installed
+     * key at COMMIT (the old on_commit) and verify the same slot
+     * against it. Key B never signed this image, so the old P4 would
+     * have failed the stream at the very last step. */
+    check(ed25519_verify(sig_a, s1.flash, img_len, nvs.pub) == 0,
+          "v5.5.1 control: re-reading the installed key at COMMIT (old "
+          "behavior) FAILS the rotated-key image");
+
+    /* (iii) the rotation applies to the NEXT stream: BEGIN snapshots
+     * key B, and B's signature verifies at COMMIT. */
+    p4_slot_t s2 = { .size = (uint32_t)img_len };
+    bool armed2 = p4_begin_snapshot(&s2, &nvs);
+    int refused2 = 0;
+    for (uint32_t seq = 0; seq < nblocks; seq++) {
+        size_t off = (size_t)seq * BUS_OTA_BLOCK_DATA_MAX;
+        uint16_t len = (uint16_t)(img_len - off > BUS_OTA_BLOCK_DATA_MAX
+                                    ? BUS_OTA_BLOCK_DATA_MAX
+                                    : img_len - off);
+        if (p4_deliver_block(&s2, seq, len, img + off) != 0) {
+            refused2 = 1;
+        }
+    }
+    check(armed2 && memcmp(s2.pub_snap, pub_b, sizeof(pub_b)) == 0 &&
+          !refused2 &&
+          bus_ota_stream_complete(s2.size, s2.written, s2.blocks, nblocks) &&
+          p4_commit_verify(&s2, sig_b, img_len),
+          "v5.5.1: the NEXT stream after the rotation uses the new key");
+
+    free(img);
+}
+
 int main(int argc, char **argv)
 {
     layout_tests();
     msg_builder_tests();
     gate_tests();
     frame_gate_tests();
-    if (argc == 4) {
+    if (argc == 6) {
         scenario_tests(argv[1], argv[2], argv[3]);
+        rotation_tests(argv[1], argv[2], argv[3], argv[4], argv[5]);
     } else {
-        printf("FAIL fixture missing (usage: %s img.bin pub.hex sig.hex)\n",
-               argv[0]);
+        printf("FAIL fixture missing (usage: %s img.bin pub_a.hex "
+               "sig_a.hex pub_b.hex sig_b.hex)\n", argv[0]);
         return 1;
     }
     if (fails) {

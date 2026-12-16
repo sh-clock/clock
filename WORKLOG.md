@@ -856,3 +856,56 @@ WORKLOG + RECLONE.
 Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS +
 PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA
 WORKLOG + RECLONE.
+
+## Session 15 (2026-12-16) — SU0303.glb test asset rendered; QEMU P4 FULL BOOT; S14 work re-applied after recycle
+
+1. RECOVERY: sandbox recycled with a twist — working tree restored to the
+   S13-start snapshot (HEAD 5aa0b4a + uncommitted S12 work) while S14
+   artifact dirs survived. a8adf79 was remote-only (CI green) → fetch +
+   reset --hard a8adf79 (all S13 fixes verified in-tree), then re-applied
+   the lost S14 code work per the S14 agent reports (spec'd precisely):
+2. OTA nits re-applied: s_pub[32] session verify-key snapshot (BEGIN
+   snapshots, COMMIT verifies snapshot — rotation kills only the NEXT
+   stream); §18.4 forward-compat doc (exact-size admission is a
+   deliberate T2 deviation); engine heap/stack high-water rate-limited
+   log at every stream exit; AUTO_CHECK help honesty (no manual trigger
+   exists — stock build updates only via option+cable). Host selftest
+   76/76 PASS (3 new rotation assertions).
+3. Sensor honesty: edge-triggered disconnect ESP_LOGW for LD2450
+   (5 s silent) and LD6003 (3 s silent), same idiom as the GPS driver;
+   s3_flush DMA-drain barrier return now checked+logged; ci.yml artifact
+   glob fixed — partition_table/partition-table.bin was omitted from
+   every fw-* artifact (bash glob simulation proof).
+4. glTF: wp_render harness rebuilt from scratch (fake-IDF, ld -r -b
+   binary asset link, task-loop mirror); room.glb regression byte-exact
+   vs prior run (134/134 checks). NEW TEST ASSET upload/SU0303.glb
+   (902 KB): analyzed — 47 meshes NESTED (bake only walked roots),
+   1356 tris > 512 cap, NO COLOR_0, 4 texture-only materials, bounds
+   190 m off-frame. Adaptations (room.glb behavior unchanged, regression
+   green): DFS node flattening; material-baseColor fallback chain;
+   deterministic largest-area tri selection to cap (72.5% world-area
+   coverage); bake-time scene fit. Renders: 42 frames, 3-5 grays
+   (textureless flat-lambert = documented limitation, textures NOT
+   implemented by design), night 100% black, 133/133 checks. Wired as
+   main/assets/su0303.glb + Kconfig CLOCK_GLT_ASSET (room default /
+   su0303) + conditional EMBED. Deliverables:
+   download/gltf_wallpaper/ + download/gltf_wallpaper_su0303/.
+5. QEMU P4 FULL BOOT (deferred since session 3): P4 is RISC-V — matching
+   qemu-riscv32 build reinstalled (sha256 vs release checksum). Three
+   sequential blockers beyond the S14 recipe: (1) OCTAL IS IMPOSSIBLE
+   on P4 (IDF 6.1 SPIRAM_MODE has HEX only — the S14 recipe could never
+   work); (2) IGNORE_NOTFOUND alone hangs: SPIRAM_XIP_FROM_PSRAM links
+   flash code into the dead 0x48 PSRAM window (GDB: mepc =
+   console_start_select fetch-fault) → XIP/FETCH/RODATA/FLASH_LOAD all
+   OFF; (3) QEMU flash is ISSI → enable ISSI chip driver. Result:
+   "clock: SH-clock up (sim=1)" @ I(405), full power-mode cycle to
+   NIGHT_STANDBY, "baked 108 tris" (P4 internal SRAM fits the bake —
+   no PSRAM needed, unlike S3). Artifacts: download/qemu_p4/.
+6. BUILDS: 5/5 green — p4, c61, s3, s3hw rc=0 + the su0303-asset p4
+   build rc=0 (clock.bin 2,103,744 B, fits 4 MB factory). One build
+   hiccup was self-inflicted (cleanup rm raced the 5th build; clean
+   rerun green). Host selftest 76/76; wp harness 134/134 + 133/133.
+
+Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS +
+PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA
+WORKLOG + RECLONE.

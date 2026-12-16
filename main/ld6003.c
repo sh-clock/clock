@@ -56,6 +56,9 @@ void ld6003_poll(clock_sensors_t *sn)
  * considered disconnected (honest disconnected reporting). */
 #define LD6003_SILENT_MS 3000
 static int64_t s_last_line_us;
+static bool s_was_connected;      /* prev-line connected state: edge-triggers
+                                   * the disconnect ESP_LOGW below (gps_nmea.c
+                                   * "no NMEA for 60 s" pattern) */
 
 void ld6003_init(void)
 {
@@ -119,6 +122,7 @@ void ld6003_poll(clock_sensors_t *sn)
                 if (scan_key_int(line, "present", &v)) {
                     sn->presence = v == 1;
                     sn->ld6003_connected = true;
+                    s_was_connected = true;
                     s_last_line_us = esp_timer_get_time();
                 }
                 if (scan_key_int(line, "hr", &v)) {
@@ -138,6 +142,12 @@ void ld6003_poll(clock_sensors_t *sn)
     (void)got_any;
     if (s_last_line_us != 0 &&
         esp_timer_get_time() - s_last_line_us > (int64_t)LD6003_SILENT_MS * 1000) {
+        /* Log the connected->disconnected EDGE only (once per dropout),
+         * not on every poll while it stays gone. */
+        if (s_was_connected) {
+            ESP_LOGW(TAG, "no frame for 3 s — LD6003 disconnected");
+        }
+        s_was_connected = false;
         sn->ld6003_connected = false;
         sn->presence = false;
         sn->hr_valid = false;

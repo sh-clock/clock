@@ -46,6 +46,7 @@
 #include <psa/crypto.h>
 #include <esp_http_client.h>
 #include <esp_crt_bundle.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
@@ -86,6 +87,15 @@ static const char *TAG = "ota";
  * stale/duplicate acks can pile up). */
 static QueueHandle_t s_acks;
 static volatile bool s_streaming;
+
+/* Stream accounting log rate limit (v5.5.1 observability): the FIRST
+ * stream always logs, then at most one line per 30 s — a re-offered
+ * failing update that loops the stream must not flood the console.
+ * Only the (single) streaming task touches these (s_streaming above
+ * serializes streams); the tick diff is wrap-safe. */
+#define OTA_ACCT_PERIOD_MS 30000
+static TickType_t s_acct_tick;
+static bool s_acct_ever;
 
 /* ---- crypto helpers ------------------------------------------------------ */
 
@@ -439,6 +449,15 @@ esp_err_t ota_engine_init(void)
         }
     }
     ESP_LOGI(TAG, "ota engine ready (download role; P4 verifies + writes)");
+#if defined(CONFIG_CLOCK_OTA_AUTO_CHECK) && CONFIG_CLOCK_OTA_AUTO_CHECK
+    ESP_LOGI(TAG, "OTA auto-check ENABLED — /config ota_ver offers are "
+             "relayed to the P4 as MACed BUS_T_OTA_AVAIL");
+#else
+    ESP_LOGI(TAG, "OTA auto-check DISABLED — no BUS_T_OTA_AVAIL is ever "
+             "emitted and the P4 never sends OTA_START; a stock build "
+             "updates only by enabling CONFIG_CLOCK_OTA_AUTO_CHECK and "
+             "reflashing over cable");
+#endif
     return ESP_OK;
 }
 
@@ -522,6 +541,13 @@ static void ota_stream_task(void *arg)
     bool have_key = load_k_ota_bus(k_bus);
     esp_http_client_handle_t http = NULL;
     uint8_t chunk[BUS_OTA_BLOCK_DATA_MAX];
+
+    /* Observability baseline (v5.5.1): free heap at task entry — the
+     * 8 KB task stack is already allocated (xTaskCreate at the START
+     * site below), and none of the TLS/http allocations have started.
+     * Reported at the single out: exit below, on success AND every
+     * abort path. */
+    size_t heap0 = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
 
     /* Drop stale acks from any previous stream before starting. */
     xQueueReset(s_acks);
@@ -708,6 +734,27 @@ out:
         esp_http_client_close(http);
         esp_http_client_cleanup(http);
     }
+    {
+        /* v5.5.1 observability — the SINGLE exit for success and every
+         * abort path: free heap before -> after (bytes) and the task's
+         * stack high-water mark, read while the task still exists.
+         * Rate-limited: first stream always, then one per 30 s
+         * (wrap-safe signed tick diff). */
+        TickType_t now = xTaskGetTickCount();
+        if (!s_acct_ever ||
+            (int32_t)(now - s_acct_tick) >=
+                (int32_t)pdMS_TO_TICKS(OTA_ACCT_PERIOD_MS)) {
+            s_acct_ever = true;
+            s_acct_tick = now;
+            size_t heap1 = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
+            UBaseType_t hw = uxTaskGetStackHighWaterMark(NULL);
+            ESP_LOGI(TAG, "ota stream accounting: free heap %u -> %u B "
+                     "(%+d B), stack high-water %u words (x4 = %u B) "
+                     "unused of 8192 B", (unsigned)heap0, (unsigned)heap1,
+                     (int)(heap1 - heap0), (unsigned)hw,
+                     (unsigned)(hw * 4));
+        }
+    }
     s_streaming = false;
     vTaskDelete(NULL);
 }
@@ -739,6 +786,14 @@ void ota_engine_on_start(const bus_ota_start_t *s)
         return;
     }
     s_streaming = true;
+    /* Stack accounting (v5.5.1 observability — kept at 8192 B): the
+     * stream task's own locals are ~2.2 KB — chunk[1024], murl[288],
+     * url[256], sighex[129], the BEGIN/COMMIT bodies (104/36 B) and
+     * the small hmac msgs; the 1 KB manifest buffer is STATIC .bss,
+     * not stack — TLS/http use heap, reported by the accounting log
+     * at out: (free heap before->after + the stack high-water mark).
+     * Bump rule: if a stream ever logs < 512 words (2048 B) unused,
+     * RAISE this stack — do not shrink the buffers instead. */
     if (xTaskCreate(ota_stream_task, "ota_stream", 8192,
                     (void *)(uintptr_t)s->ver, 4, NULL) != pdPASS) {
         s_streaming = false;

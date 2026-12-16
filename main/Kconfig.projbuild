@@ -70,10 +70,29 @@ menu "Clock configuration"
         bool "glTF room wallpaper (ACTIVE mode)"
         default y
         help
-            Live software-rendered glTF game-room wallpaper on the clock
-            face in ACTIVE mode (embedded room.glb, 2 fps orbiting
-            camera). Every other mode keeps the pure black background;
-            disable to render the flat black wallpaper only.
+            Live software-rendered glTF wallpaper on the clock face in
+            ACTIVE mode (embedded GLB, 2 fps orbiting camera). Every
+            other mode keeps the pure black background; disable to
+            render the flat black wallpaper only.
+
+    if CLOCK_GLT_WALLPAPER
+    choice CLOCK_GLT_ASSET
+        prompt "glTF wallpaper asset"
+        default CLOCK_GLT_ASSET_ROOM
+        help
+            Which GLB is embedded as the ACTIVE-mode wallpaper. room:
+            the generated 108-triangle game room (COLOR_0 vertex
+            colors, full color). su0303: the 1356-triangle test asset
+            (texture-only materials -> grayscale flat-lambert render,
+            largest-512 triangle reduction, bake-time scene fit; see
+            the asset-tolerance notes in main/gltf_wallpaper.c).
+
+        config CLOCK_GLT_ASSET_ROOM
+            bool "room (generated game room)"
+        config CLOCK_GLT_ASSET_SU0303
+            bool "su0303 (test asset, grayscale limitation)"
+    endchoice
+    endif
 
     config CLOCK_SETUP_CHANNEL
         bool "X25519 setup channel (bootstrap pairing + QR)"
@@ -152,8 +171,24 @@ menu "Clock configuration"
             When set, the engine relays a "/config ota_ver" > 0 as a
             BUS_T_OTA_AVAIL frame; the P4 then verifies the offer and,
             if newer than installed, asks the engine to stream the
-            update (v5.5 §18.4 bus-streaming). Disabled by default
-            (console-less periodic check).
+            update (v5.5 §18.4 bus-streaming).
+
+            When OFF, the trigger side of the OTA pipeline is fully
+            inert: the engine NEVER emits BUS_T_OTA_AVAIL, "/config
+            ota_ver" is ignored, and the P4 never sends OTA_START (an
+            accepted, MAC-verified offer is its only trigger). No
+            manual trigger exists anywhere (verified absent — no other
+            code path starts a stream). A stock build therefore
+            updates ONLY by enabling this option and reflashing over
+            cable. "otapub" key provisioning is NOT gated by this
+            option and still works.
+
+            Default n for flash-wear safety: with auto-check on, a
+            Worker that keeps re-offering an update that fails late
+            (bad signature / activation error — a failed stream leaves
+            the ver unwritten, so the same ver passes the downgrade
+            guard again) makes the pair re-download and re-erase the
+            OTA slot in a loop, wearing out the flash.
 
     menu "S3 LCD (MSP3520/ILI9488)"
         config CLOCK_S3_LCD_MOSI
