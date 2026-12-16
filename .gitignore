@@ -18,3 +18,4 @@ test*/**/*.bin
 core
 download_visual/
 build-*/
+__pycache__/

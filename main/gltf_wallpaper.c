@@ -8,10 +8,13 @@
  *                         via CMake EMBED_FILES (_binary_*_glb_*; the
  *                         room scene or the SU0303 test asset, selected
  *                         by CLOCK_GLT_ASSET) with cgltf into PSRAM
- *                         arrays (positions, colors, flattened
- *                         indices), compute per-face normals and resolve
- *                         flat lambert shading ONCE per triangle
- *                         (static scene + static light), then spawn the
+ *                         arrays (positions, colors, UVs, flattened
+ *                         indices), decode every material's
+ *                         baseColorTexture PNG ONCE into an RGB565
+ *                         texture cache (stb_image via main/gltf_tex.c),
+ *                         compute per-face normals and resolve flat
+ *                         lambert shading ONCE per triangle (static
+ *                         scene + static light), then spawn the
  *                         low-priority 2 fps "gltf_wp" task.
  *   gltf_wp_task       -> while an lv_image is attached and the mode is
  *                         CLOCK_MODE_ACTIVE: gltf_wallpaper_step() into
@@ -31,9 +34,19 @@
  *            the near plane) — never dropped whole.
  *   order    painter's sort, far -> near by mean view depth.
  *   fill     pure integer fixed-point (16.16) edge stepping with int64
- *            accumulators — no per-pixel float math; sample points are
- *            integer pixel coords, shared edges may double-draw (opaque,
- *            harmless) but never gap.
+ *            accumulators — no per-pixel float math for the geometry;
+ *            sample points are integer pixel coords, shared edges may
+ *            double-draw (opaque, harmless) but never gap. TEXTURED
+ *            triangles interpolate u,v per pixel from the SAME exact
+ *            int64 edge accumulators (barycentric weights, recomputed
+ *            fresh each pixel — no incremental drift), wrap them per
+ *            the glTF sampler (default REPEAT), and sample the RGB565
+ *            cache nearest-neighbor (the SU0303 samplers themselves
+ *            declare NEAREST); the texel is multiplied by the flat
+ *            lambert shade of its triangle. NO bilinear filtering (CPU
+ *            budget) and NO perspective correction (affine mapping —
+ *            PSX-style; UVs are exact per pixel, the interpolation is
+ *            screen-affine). Alpha is ignored (opaque wallpaper pass).
  *
  * Asset tolerance (needed by the SU0303 test asset; every rule below
  * is a NO-OP for room.glb, whose frames are bit-identical before and
@@ -43,11 +56,19 @@
  *           flat scene, so the order is unchanged.
  *   colors  per-vertex COLOR_0 first; absent that the material's
  *           baseColorFactor as a per-primitive constant color (glTF
- *           default [1,1,1]); absent that white. KNOWN LIMITATION: the
- *           software rasterizer has no texture support — materials
- *           whose color lives in baseColorTexture (all four SU0303
- *           materials, PNG textures embedded in the GLB) render as
- *           flat white shaded only by the lambert term (grayscale).
+ *           default [1,1,1]); absent that white.
+ *   tex     when the material has a pbrMetallicRoughness.
+ *           baseColorTexture with TEXCOORD_0 (set index 0), the PNG is
+ *           decoded at bake into an RGB565 cache (PSRAM-first, 2 MB
+ *           RGBA cap with integer box downsample) and the primitive
+ *           renders per-pixel texels x (lambert shade x baseColorFactor)
+ *           — the glTF base color formula. The texture replaces the
+ *           COLOR_0/baseColorFactor chain (COLOR_0 x texture, a valid
+ *           glTF combination, is not multiplied — documented
+ *           simplification; no shipped asset uses both). A texture that
+ *           cannot be bound (mismatched mimeType, texcoord set != 0,
+ *           decode failure) falls back to the color chain above and
+ *           logs the reason.
  *   cap     over WP_MAX_TRIS baked triangles, keep the LARGEST by
  *           world-space area (area descending, face index ascending on
  *           ties — deterministic), logged with the kept-area coverage.
@@ -73,6 +94,7 @@
 #include <lvgl.h>
 
 #include "gltf_wallpaper.h"
+#include "gltf_tex.h"
 #include "power_modes.h"
 #include "display.h"
 
@@ -98,6 +120,7 @@ static const char *TAG = "gltf_wp";
 #define WP_W            200
 #define WP_H            120
 #define WP_MAX_TRIS     512     /* per-frame cap */
+#define WP_MAX_TEX      16      /* unique decoded texture cache entries */
 #define WP_NEAR         0.05f   /* m; near-plane clip distance */
 #define WP_CAM_R        1.25f   /* orbit radius, m */
 #define WP_CAM_Y        1.60f   /* eye height, m */
@@ -118,10 +141,28 @@ static const char *TAG = "gltf_wp";
 #define WP_FX_SHIFT     16
 #define WP_FX_ONE       (1LL << WP_FX_SHIFT)
 
-/* Baked triangle: world-space verts + flat-shaded RGB565 color. */
+/* Texture wrap modes (glTF sampler wrapS/wrapT; the glTF DEFAULT is
+ * REPEAT — cgltf fills it in when the sampler omits the field). */
+enum {
+    WP_WRAP_REPEAT = 0,     /* frac(t) — tiles */
+    WP_WRAP_CLAMP  = 1,     /* clamp to edge */
+    WP_WRAP_MIRROR = 2,     /* mirrored repeat */
+};
+
+/* Per-face texture binding byte: 0xFF = none, else
+ *   bits 0..3  texture cache index (WP_MAX_TEX <= 16)
+ *   bits 4..5  wrap mode of u (wrapS)
+ *   bits 6..7  wrap mode of v (wrapT) */
+#define WP_TB_NONE      0xFFu
+
+/* Baked triangle: world-space verts + flat color + texture binding. */
 typedef struct {
     float v[9];         /* x0,y0,z0, x1,y1,z1, x2,y2,z2 (world) */
-    uint16_t color;
+    float uv[6];       /* u0,v0, u1,v1, u2,v2 (zeroed when untextured) */
+    float shade[3];     /* per-channel lambert shade x baseColorFactor */
+    uint16_t color;    /* flat RGB565 (untextured) / fallback color */
+    uint16_t tex;      /* texture cache index or WP_TB_NONE */
+    uint8_t wrap;      /* WP_WRAP_* of u | (of v << 2) */
 } wp_tri_t;
 
 /* Per-frame projected triangle (screen space, 16.16) for sorting/fill. */
@@ -129,7 +170,13 @@ typedef struct {
     int64_t x[3];
     int64_t y[3];
     float z;            /* mean view depth for the painter's sort */
-    uint16_t color;
+    uint16_t color;     /* flat color (untextured triangles) */
+    int16_t tex;        /* texture cache index or -1 */
+    uint8_t wrap;       /* WP_WRAP_* of u | (of v << 2) */
+    float u[3];         /* vertex UVs (clip-lerped when the tri crossed
+                         * the near plane) */
+    float v[3];
+    float sh[3];        /* per-channel shade (lambert x factor) */
 } wp_draw_t;
 
 static bool s_inited;               /* init ran (idempotence latch) */
@@ -137,9 +184,16 @@ static bool s_ready;                /* parse + alloc + task succeeded */
 static int s_tri_count;
 static wp_tri_t *s_tris;            /* PSRAM, s_tri_count entries */
 static wp_draw_t *s_draw;           /* PSRAM scratch, <= WP_MAX_TRIS */
-static uint16_t *s_fb;              /* PSRAM framebuffer WP_W x WP_H */
+static uint16_t *s_fb;             /* PSRAM framebuffer WP_W x WP_H */
 static TaskHandle_t s_task;
 static lv_obj_t *volatile s_img;    /* lv_image to invalidate (or NULL) */
+
+/* Texture cache: decoded PNGs (RGB565, PSRAM-first), one entry per
+ * unique GLB image bound through a material's baseColorTexture.
+ * s_tex_img[i] is the GLB image index the entry was decoded from. */
+static wp_tex_t s_tex[WP_MAX_TEX];
+static int s_tex_img[WP_MAX_TEX];
+static int s_tex_n;
 
 /* Public descriptor (data filled in by init): src for the UI's lv_image. */
 lv_image_dsc_t gltf_wallpaper_image_dsc;
@@ -181,6 +235,127 @@ static const cgltf_accessor *wp_find_attr(const cgltf_primitive *pr,
     return NULL;
 }
 
+/* ---- texture sampling (fill-time; the cache is baked by wp_bake_scene) */
+
+/* Nearest texel coordinate for interpolated UV coordinate t under the
+ * given wrap mode. REPEAT (the glTF default) and MIRROR map t into
+ * [0,1) first; CLAMP clamps the raw texel index. The final clamp
+ * guards the float edge where frac() rounds to exactly 1.0 (a t within
+ * one float-ulp of an integer boundary maps to the neighboring texel
+ * instead of wrapping — invisible, and it can never index OOB). */
+static int wp_texel(float t, int n, int mode)
+{
+    int i;
+    switch (mode) {
+    case WP_WRAP_CLAMP:
+        i = (int)(t * (float)n);
+        break;
+    case WP_WRAP_MIRROR:
+        t = t - 2.0f * floorf(t * 0.5f);        /* -> [0, 2) */
+        if (t > 1.0f) {
+            t = 2.0f - t;                      /* -> [0, 1) */
+        }
+        i = (int)(t * (float)n);
+        break;
+    default:                                    /* REPEAT */
+        t = t - floorf(t);
+        i = (int)(t * (float)n);
+        break;
+    }
+    if (i < 0) {
+        i = 0;
+    }
+    if (i >= n) {
+        i = n - 1;
+    }
+    return i;
+}
+
+/* Resolve a primitive's material -> pbrMetallicRoughness.
+ * baseColorTexture -> texture -> source image into a texture-cache
+ * index plus wrap bits (WP_TB_NONE when the primitive is not
+ * textured, or the binding cannot be satisfied — the caller then uses
+ * the color fallback chain). The PNG of every NEW unique image is
+ * decoded once (PSRAM-first; see main/gltf_tex.c); images already in
+ * the cache are reused. magFilter/minFilter are NEAREST by design (no
+ * bilinear on this CPU — the SU0303 samplers declare NEAREST too). */
+static uint8_t wp_bind_texture(const cgltf_data *g, const cgltf_primitive *pr,
+                              const cgltf_accessor *ua)
+{
+    if (!pr->material) {
+        return WP_TB_NONE;
+    }
+    const cgltf_texture_view *tv =
+        &pr->material->pbr_metallic_roughness.base_color_texture;
+    const cgltf_texture *tx = tv->texture;
+    if (!tx || !tx->image) {
+        return WP_TB_NONE;
+    }
+    /* We sample TEXCOORD_0 only; a texture pinned to another UV set
+     * (rare) falls back to the color chain. */
+    if (tv->texcoord != 0 || !ua) {
+        ESP_LOGW(TAG, "prim: texture texcoord set %d unsupported "
+                 "(TEXCOORD_0 only); flat color fallback", (int)tv->texcoord);
+        return WP_TB_NONE;
+    }
+    const cgltf_image *im = tx->image;
+    if (im->mime_type && strcmp(im->mime_type, "image/png") != 0) {
+        ESP_LOGW(TAG, "prim: texture mimeType %s != image/png; "
+                 "flat color fallback", im->mime_type);
+        return WP_TB_NONE;
+    }
+    if (!im->buffer_view || !im->buffer_view->buffer ||
+        !im->buffer_view->buffer->data) {
+        ESP_LOGW(TAG, "prim: texture image has no embedded bufferView; "
+                 "flat color fallback");
+        return WP_TB_NONE;
+    }
+    const int img_i = (int)(im - g->images);
+
+    /* Cache lookup (images are deduplicated by index). */
+    int ti = -1;
+    for (int k = 0; k < s_tex_n; k++) {
+        if (s_tex_img[k] == img_i) {
+            ti = k;
+            break;
+        }
+    }
+    if (ti < 0) {
+        if (s_tex_n >= WP_MAX_TEX) {
+            ESP_LOGW(TAG, "over %d unique textures: flat color fallback",
+                     WP_MAX_TEX);
+            return WP_TB_NONE;
+        }
+        const cgltf_buffer_view *bv = im->buffer_view;
+        const uint8_t *png =
+            (const uint8_t *)bv->buffer->data + bv->offset;
+        if (wp_tex_decode(png, bv->size, &s_tex[s_tex_n]) != 0) {
+            return WP_TB_NONE;   /* logged by wp_tex_decode */
+        }
+        ti = s_tex_n;
+        s_tex_img[s_tex_n++] = img_i;
+        ESP_LOGI(TAG, "texture %d (image %d): %dx%d%s -> RGB565 cache, "
+                 "%u bytes PSRAM", ti, img_i, s_tex[ti].w, s_tex[ti].h,
+                 s_tex[ti].reduced ? " (box-downsampled)" : "",
+                 (unsigned)(s_tex[ti].w * s_tex[ti].h * 2));
+    }
+
+    int ws = WP_WRAP_REPEAT, wt = WP_WRAP_REPEAT;  /* glTF defaults */
+    if (tx->sampler) {
+        if (tx->sampler->wrap_s == cgltf_wrap_mode_clamp_to_edge) {
+            ws = WP_WRAP_CLAMP;
+        } else if (tx->sampler->wrap_s == cgltf_wrap_mode_mirrored_repeat) {
+            ws = WP_WRAP_MIRROR;
+        }
+        if (tx->sampler->wrap_t == cgltf_wrap_mode_clamp_to_edge) {
+            wt = WP_WRAP_CLAMP;
+        } else if (tx->sampler->wrap_t == cgltf_wrap_mode_mirrored_repeat) {
+            wt = WP_WRAP_MIRROR;
+        }
+    }
+    return (uint8_t)(ti | (ws << 4) | (wt << 6));
+}
+
 /* Depth-first scene flattening: glTF scenes may nest mesh nodes under
  * group nodes (the SU0303 asset has 40 empty root nodes with every mesh
  * on a child). Mesh-bearing nodes are collected parents-before-
@@ -191,8 +366,27 @@ typedef struct {
     cgltf_size n, cap;
 } wp_nodes_t;
 
+/* Cycle guard: cgltf rejects multi-parent sharing but NOT cyclic
+ * hierarchies (A->B->A parses fine) — an unguarded DFS would recurse
+ * forever on a malformed asset (boot crash loop). Revisiting a seen
+ * node stops that branch. The fixed cap only bounds the guard's own
+ * storage: past it, new nodes are treated as seen (safe stop). */
+#define WP_SEEN_MAX 1024
+static const cgltf_node *s_dfs_seen[WP_SEEN_MAX];
+static int s_dfs_n;
+
+static bool wp_seen(const cgltf_node *node)
+{
+    for (int i = 0; i < s_dfs_n; i++) {
+        if (s_dfs_seen[i] == node) { return true; }
+    }
+    if (s_dfs_n < WP_SEEN_MAX) { s_dfs_seen[s_dfs_n++] = node; }
+    return false;
+}
+
 static void wp_collect_nodes(wp_nodes_t *l, const cgltf_node *node)
 {
+    if (wp_seen(node)) { return; }
     if (node->mesh && l->n < l->cap) {
         l->v[l->n++] = node;
     }
@@ -259,6 +453,7 @@ static bool wp_bake_scene(void)
         cgltf_free(g);
         return false;
     }
+    s_dfs_n = 0; /* fresh visited set per bake */
     for (cgltf_size ri = 0; ri < sc->nodes_count; ri++) {
         wp_collect_nodes(&nodes, sc->nodes[ri]);
     }
@@ -298,27 +493,34 @@ static bool wp_bake_scene(void)
     }
     const size_t nfaces = nidx / 3;
 
-    /* PSRAM working arrays: positions, per-vertex colors, flattened
-     * indices, per-face normals, per-face emissive flags, per-face
-     * areas (for the deterministic over-cap selection below). */
+    /* PSRAM working arrays: positions, per-vertex colors, per-vertex
+     * UVs (TEXCOORD_0, zero when untextured), flattened indices,
+     * per-face normals, per-face emissive flags, per-face texture
+     * bindings, per-face baseColorFactors (for the textured shade), and
+     * per-face areas (for the deterministic over-cap selection below). */
     float *pos = wp_alloc(nverts * 3 * sizeof(float));
     float *col = wp_alloc(nverts * 3 * sizeof(float));
+    float *uv = wp_alloc(nverts * 2 * sizeof(float));
     uint32_t *idx = wp_alloc(nidx * sizeof(uint32_t));
     float *nrm = wp_alloc(nfaces * 3 * sizeof(float));
     uint8_t *emis = wp_alloc(nfaces);
+    uint8_t *tb = wp_alloc(nfaces);
+    float *fac = wp_alloc(nfaces * 3 * sizeof(float));
     float *area = wp_alloc(nfaces * sizeof(float));
-    if (!pos || !col || !idx || !nrm || !emis || !area) {
+    if (!pos || !col || !uv || !idx || !nrm || !emis || !tb || !fac ||
+        !area) {
         ESP_LOGE(TAG, "parse arrays: no mem");
-        free(pos); free(col); free(idx); free(nrm); free(emis); free(area);
+        free(pos); free(col); free(uv); free(idx); free(nrm); free(emis);
+        free(tb); free(fac); free(area);
         free(nodes.v);
         cgltf_free(g);
         return false;
     }
 
-    /* Pass 2: read positions/colors (node world transforms applied),
-     * flatten indices. */
+    /* Pass 2: read positions/colors/UVs (node world transforms
+     * applied), flatten indices, bind textures. */
     size_t vi = 0, ii = 0, fi = 0;
-    unsigned tex_only = 0;   /* prims whose color lives in a texture */
+    unsigned tex_bound = 0, tex_failed = 0;   /* per-primitive counts */
     for (cgltf_size ni = 0; ni < nodes.n; ni++) {
         const cgltf_node *node = nodes.v[ni];
         if (!node->mesh) {
@@ -335,6 +537,8 @@ static bool wp_bake_scene(void)
                     wp_find_attr(pr, cgltf_attribute_type_position);
                 const cgltf_accessor *ca =
                     wp_find_attr(pr, cgltf_attribute_type_color);
+                const cgltf_accessor *ua =
+                    wp_find_attr(pr, cgltf_attribute_type_texcoord);
                 if (!pa) {
                     continue;
                 }
@@ -344,16 +548,26 @@ static bool wp_bake_scene(void)
                      pr->material->emissive_factor[2] > 0.01f);
                 /* Color source order: per-vertex COLOR_0, then the
                  * material's baseColorFactor (glTF default [1,1,1]),
-                 * then white. KNOWN LIMITATION: baseColorTexture is NOT
-                 * supported — a texture-only material renders as flat
-                 * white under the lambert shading (grayscale). */
+                 * then white. When the material's color lives in
+                 * baseColorTexture instead (decoded + bound below),
+                 * the rasterizer samples per-pixel texels and this
+                 * chain only provides the fallback flat color. */
                 float base[3] = {1.0f, 1.0f, 1.0f};
                 if (!ca && pr->material) {
                     base[0] = pr->material->pbr_metallic_roughness.base_color_factor[0];
                     base[1] = pr->material->pbr_metallic_roughness.base_color_factor[1];
                     base[2] = pr->material->pbr_metallic_roughness.base_color_factor[2];
-                    if (pr->material->pbr_metallic_roughness.base_color_texture.texture) {
-                        tex_only++;
+                }
+                /* glTF material -> pbrMetallicRoughness.baseColorTexture
+                 * -> texture -> source image: decode (once) + wrap
+                 * bits, or the color-chain fallback. */
+                uint8_t tbind = wp_bind_texture(g, pr, ua);
+                if (pr->material &&
+                    pr->material->pbr_metallic_roughness.base_color_texture.texture) {
+                    if (tbind == WP_TB_NONE) {
+                        tex_failed++;
+                    } else {
+                        tex_bound++;
                     }
                 }
 
@@ -373,6 +587,19 @@ static bool wp_bake_scene(void)
                     col[vi * 3 + 0] = base[0];
                     col[vi * 3 + 1] = base[1];
                     col[vi * 3 + 2] = base[2];
+                }
+                /* TEXCOORD_0 for textured prims (0 when untextured). A
+                 * bound prim with unreadable UVs is rejected with the
+                 * whole asset: positions that cannot be read already
+                 * abort, and half-textured wallpaper output would be
+                 * worse than a clean failure. */
+                if (tbind != WP_TB_NONE) {
+                    if (!ua || !cgltf_accessor_read_float(ua, v, &uv[vi * 2], 2)) {
+                        goto read_fail;
+                    }
+                } else {
+                    uv[vi * 2 + 0] = 0.0f;
+                    uv[vi * 2 + 1] = 0.0f;
                 }
                 vi++;
             }
@@ -394,7 +621,18 @@ static bool wp_bake_scene(void)
                 idx[ii++] = vbase + local;
             }
             for (size_t f = 0; f < n / 3; f++) {
-                emis[fi++] = em ? 1 : 0;
+                emis[fi] = em ? 1 : 0;
+                tb[fi] = tbind;
+                /* baseColorFactor for the textured shade, clamped to
+                 * the valid glTF range [0,1] (a malformed value must
+                 * not reach the fill loop's bit ops). */
+                for (int fc = 0; fc < 3; fc++) {
+                    float x = base[fc];
+                    if (!(x >= 0.0f)) { x = 0.0f; }   /* also NaN */
+                    if (x > 1.0f) { x = 1.0f; }
+                    fac[fi * 3 + fc] = x;
+                }
+                fi++;
             }
         }
     }
@@ -455,9 +693,18 @@ static bool wp_bake_scene(void)
             }
         }
     }
-    if (tex_only) {
-        ESP_LOGW(TAG, "%u prims have texture-only materials: flat white "
-                 "shading (no texture support in the rasterizer)", tex_only);
+    /* Texture-cache summary (the live PSRAM budget at render time is
+     * this cache + the baked s_tris/s_draw arrays + the framebuffer). */
+    if (tex_bound || tex_failed) {
+        size_t tex_bytes = 0;
+        for (int k = 0; k < s_tex_n; k++) {
+            tex_bytes += (size_t)s_tex[k].w * s_tex[k].h * sizeof(uint16_t);
+        }
+        ESP_LOGI(TAG, "textures: %u prims bound, %d decoded PNG(s), "
+                 "%u bytes RGB565 PSRAM cache%s",
+                 tex_bound, s_tex_n, (unsigned)tex_bytes,
+                 tex_failed ? "; FLAT COLOR FALLBACK for prims with "
+                              "unusable texture refs (logged above)" : "");
     }
 
     /* Pass 3: per-face normals (computed once, at parse time). The
@@ -497,8 +744,8 @@ static bool wp_bake_scene(void)
         if (!by || !sel) {
             ESP_LOGE(TAG, "cap selection: no mem");
             free(by); free(sel);
-            free(pos); free(col); free(idx); free(nrm); free(emis);
-            free(area); free(nodes.v);
+            free(pos); free(col); free(uv); free(idx); free(nrm); free(emis);
+            free(tb); free(fac); free(area); free(nodes.v);
             cgltf_free(g);
             return false;
         }
@@ -536,8 +783,8 @@ static bool wp_bake_scene(void)
         ESP_LOGE(TAG, "bake arrays: no mem");
         free(s_tris); free(s_draw);
         s_tris = NULL; s_draw = NULL;
-        free(pos); free(col); free(idx); free(nrm); free(emis);
-        free(area); free(sel); free(nodes.v);
+        free(pos); free(col); free(uv); free(idx); free(nrm); free(emis);
+        free(tb); free(fac); free(area); free(sel); free(nodes.v);
         cgltf_free(g);
         return false;
     }
@@ -549,31 +796,68 @@ static bool wp_bake_scene(void)
         memcpy(t->v, &pos[i0 * 3], 3 * sizeof(float));
         memcpy(t->v + 3, &pos[i1 * 3], 3 * sizeof(float));
         memcpy(t->v + 6, &pos[i2 * 3], 3 * sizeof(float));
+        /* Texture binding: vertex UVs + per-channel shade (lambert x
+         * baseColorFactor). A face whose bound UVs turned out to be
+         * non-finite (corrupt GLB values the accessor still parses)
+         * falls back to the flat color rather than poisoning the fill
+         * with NaN interpolation. */
+        memset(t->uv, 0, sizeof(t->uv));
+        if (tb[f] != WP_TB_NONE) {
+            float u0 = uv[i0 * 2], v0 = uv[i0 * 2 + 1];
+            float u1 = uv[i1 * 2], v1 = uv[i1 * 2 + 1];
+            float u2 = uv[i2 * 2], v2 = uv[i2 * 2 + 1];
+            if (isfinite(u0) && isfinite(v0) && isfinite(u1) &&
+                isfinite(v1) && isfinite(u2) && isfinite(v2)) {
+                t->tex = (uint16_t)(tb[f] & 0x0F);
+                t->wrap = (uint8_t)(tb[f] >> 4);
+                t->uv[0] = u0; t->uv[1] = v0;
+                t->uv[2] = u1; t->uv[3] = v1;
+                t->uv[4] = u2; t->uv[5] = v2;
+            } else {
+                t->tex = WP_TB_NONE;
+                t->wrap = 0;
+                ESP_LOGW(TAG, "face %u: non-finite UVs; flat color",
+                         (unsigned)f);
+            }
+        } else {
+            t->tex = WP_TB_NONE;
+            t->wrap = 0;
+        }
+        /* Flat color (the untextured output; the textured fallback). */
         float r = col[i0 * 3 + 0], gc = col[i0 * 3 + 1], b = col[i0 * 3 + 2];
+        float sh = 1.0f;                   /* emissive: unshaded */
         if (!emis[f]) {
             float lam = nrm[3 * f + 0] * L[0] + nrm[3 * f + 1] * L[1] +
                         nrm[3 * f + 2] * L[2];
             if (lam < 0.0f) {
                 lam = 0.0f;
             }
-            float sh = WP_AMBIENT + WP_DIFFUSE * lam;
+            sh = WP_AMBIENT + WP_DIFFUSE * lam;
             r *= sh; gc *= sh; b *= sh;
         }
         t->color = wp_rgb565(r, gc, b);
+        if (t->tex != WP_TB_NONE) {
+            /* glTF base color: texel ⊗ baseColorFactor, lambert-shaded. */
+            t->shade[0] = sh * fac[f * 3 + 0];
+            t->shade[1] = sh * fac[f * 3 + 1];
+            t->shade[2] = sh * fac[f * 3 + 2];
+        } else {
+            t->shade[0] = t->shade[1] = t->shade[2] = 1.0f;
+        }
     }
 
-    free(pos); free(col); free(idx); free(nrm); free(emis);
-    free(area); free(sel); free(nodes.v);
+    free(pos); free(col); free(uv); free(idx); free(nrm); free(emis);
+    free(tb); free(fac); free(area); free(sel); free(nodes.v);
     cgltf_free(g);
-    ESP_LOGI(TAG, "baked %d tris (%u skipped over cap %d)",
+    ESP_LOGI(TAG, "baked %d tris (%u skipped over cap %d), %d texture(s)",
              s_tri_count, (unsigned)(nfaces > WP_MAX_TRIS ? nfaces - WP_MAX_TRIS : 0),
-             WP_MAX_TRIS);
+             WP_MAX_TRIS, s_tex_n);
     return true;
 
 read_fail:
     ESP_LOGE(TAG, "accessor read failed");
-    free(pos); free(col); free(idx); free(nrm); free(emis);
-    free(area); free(nodes.v);
+    free(pos); free(col); free(uv); free(idx); free(nrm); free(emis);
+    free(tb); free(fac); free(area); free(nodes.v);
     cgltf_free(g);
     return false;
 }
@@ -625,7 +909,10 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
      * lerped along each clipped edge with the exact t used for z
      * (integer fixed-point), so the edge stays straight through the
      * divide; the color/shading is flat per triangle, so clipped
-     * fragments simply keep the whole triangle's color. Output polygon:
+     * fragments simply keep the whole triangle's color. UVs (textured
+     * tris) lerp along the same edges with the exact rational
+     * t = t_num/dz evaluated in float — the attribute is float data,
+     * so no truncation is wanted. Output polygon:
      * 0, 3 or 4 vertices -> 0, 1 or 2 rasterized triangles (fan). */
     const int64_t near_fx = (int64_t)llrintf(WP_NEAR * (float)WP_FX_ONE);
     int n = 0;
@@ -649,6 +936,7 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
          * whenever edge k -> (k+1)%3 crosses the plane. Winding order
          * of the room-facing side is preserved by construction. */
         int64_t px[4], py[4], pz[4];
+        float pu[4], pv[4];
         int cn = 0;
         for (int k = 0; k < 3; k++) {
             int k2 = (k + 1) % 3;
@@ -658,6 +946,8 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
                 px[cn] = cvx[k];
                 py[cn] = cvy[k];
                 pz[cn] = cvz[k];
+                pu[cn] = tri->uv[2 * k + 0];
+                pv[cn] = tri->uv[2 * k + 1];
                 cn++;
             }
             if (in_a != in_b) {
@@ -670,6 +960,11 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
                 px[cn] = cvx[k] + (cvx[k2] - cvx[k]) * t_num / dz;
                 py[cn] = cvy[k] + (cvy[k2] - cvy[k]) * t_num / dz;
                 pz[cn] = cvz[k] + (cvz[k2] - cvz[k]) * t_num / dz;
+                float tf = (float)t_num / (float)dz;
+                pu[cn] = tri->uv[2 * k + 0] +
+                         (tri->uv[2 * k2 + 0] - tri->uv[2 * k + 0]) * tf;
+                pv[cn] = tri->uv[2 * k + 1] +
+                         (tri->uv[2 * k2 + 1] - tri->uv[2 * k + 1]) * tf;
                 cn++;
             }
         }
@@ -727,6 +1022,13 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
             d->z = ((float)pz[vi[0]] + (float)pz[vi[1]] + (float)pz[vi[2]])
                    * (1.0f / 3.0f) * (1.0f / (float)WP_FX_ONE);
             d->color = tri->color;
+            d->tex = tri->tex == WP_TB_NONE ? -1 : (int16_t)tri->tex;
+            d->wrap = tri->wrap;
+            for (int k = 0; k < 3; k++) {
+                d->u[k] = pu[vi[k]];
+                d->v[k] = pv[vi[k]];
+                d->sh[k] = tri->shade[k];
+            }
         }
     }
     if (n == 0) {
@@ -747,9 +1049,27 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
     /* Rasterize far -> near with pure integer fixed-point edge stepping.
      * Edge function E(a,b,p) = dx*(py-ay) - dy*(px-ax); for the kept
      * winding, inside <=> all three edges <= 0 (shared edges may paint
-     * twice — opaque overdraw, no gaps). */
+     * twice — opaque overdraw, no gaps).
+     *
+     * TEXTURED triangles (d->tex >= 0): the UVs come from the SAME
+     * exact int64 edge accumulators — the three edge functions of a
+     * triangle sum to the constant doubled area S, so the barycentric
+     * weights are w0 = E12/S (vertex 0 opposite edge 1->2), w1 = E20/S,
+     * w2 = E01/S, and
+     *   u(p) = (E12*u0 + E20*u1 + E01*u2) / S,  v(p) likewise.
+     * Recomputed FRESH from the exact integers every pixel — no
+     * incremental drift (a, b, c below are e01, e12, e20). The
+     * per-pixel float work is limited to this interpolation + the
+     * texel shade multiply (see the CPU note in the README). The
+     * interpolation is AFFINE (screen-space barycentric, like the
+     * geometry itself): no perspective divide on the attribute —
+     * PSX-style mapping, warp-free enough at these triangle sizes.
+     * S == 0 only for a degenerate sub-pixel sliver that still passes
+     * the inside test (all three edges 0); it samples vertex 0's texel. */
     for (int i = 0; i < n; i++) {
         const wp_draw_t *d = &s_draw[i];
+        const wp_tex_t *tex = d->tex >= 0 ? &s_tex[d->tex] : NULL;
+        const int ws = d->wrap & 3, wt = (d->wrap >> 2) & 3;
 
         int64_t mnx = d->x[0], mxx = d->x[0];
         int64_t mny = d->y[0], mxy = d->y[0];
@@ -787,13 +1107,57 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
         int64_t e01 = dx01 * (py - d->y[0]) - dy01 * (px - d->x[0]);
         int64_t e12 = dx12 * (py - d->y[1]) - dy12 * (px - d->x[1]);
         int64_t e20 = dx20 * (py - d->y[2]) - dy20 * (px - d->x[2]);
+        /* Constant doubled signed area (== e01 + e12 + e20 at any
+         * point); < 0 for the kept winding, 0 for a sliver. */
+        const int64_t s_area = e01 + e12 + e20;
+        const float inv_s =
+            s_area != 0 ? 1.0f / (float)s_area : 0.0f;
 
         for (int y = y0; y <= y1; y++) {
             int64_t a = e01, b = e12, c = e20;
             uint16_t *row = &out[(size_t)y * w + x0];
             for (int x = x0; x <= x1; x++, row++) {
                 if (a <= 0 && b <= 0 && c <= 0) {
-                    *row = d->color;
+                    if (!tex) {
+                        *row = d->color;
+                    } else {
+                        /* u,v: barycentric from the exact accumulators
+                         * (b = E12 -> vertex 0, c = E20 -> vertex 1,
+                         * a = E01 -> vertex 2; see the block comment). */
+                        float uu, vv;
+                        if (s_area != 0) {
+                            uu = ((float)b * d->u[0] +
+                                  (float)c * d->u[1] +
+                                  (float)a * d->u[2]) * inv_s;
+                            vv = ((float)b * d->v[0] +
+                                  (float)c * d->v[1] +
+                                  (float)a * d->v[2]) * inv_s;
+                        } else {
+                            uu = d->u[0];    /* degenerate sliver */
+                            vv = d->v[0];
+                        }
+                        /* glTF sampler wrap (default REPEAT) + nearest. */
+                        int tx = wp_texel(uu, tex->w, ws);
+                        int ty = wp_texel(vv, tex->h, wt);
+                        uint16_t t16 = tex->px[(size_t)ty * tex->w + tx];
+                        /* texel (RGB565) x flat shade, quantized with
+                         * the renderer's own wp_rgb565 rounding: the
+                         * 8-bit expand matches the harness PNG decode. */
+                        int r = (t16 >> 11) & 0x1F;
+                        r = (r << 3) | (r >> 2);
+                        int g = (t16 >> 5) & 0x3F;
+                        g = (g << 2) | (g >> 4);
+                        int bl = t16 & 0x1F;
+                        bl = (bl << 3) | (bl >> 2);
+                        r = (int)((float)r * d->sh[0] + 0.5f);
+                        g = (int)((float)g * d->sh[1] + 0.5f);
+                        bl = (int)((float)bl * d->sh[2] + 0.5f);
+                        if (r > 255) { r = 255; }
+                        if (g > 255) { g = 255; }
+                        if (bl > 255) { bl = 255; }
+                        *row = (uint16_t)(((r & 0xF8) << 8) |
+                                           ((g & 0xFC) << 3) | (bl >> 3));
+                    }
                 }
                 a -= stepx01;
                 b -= stepx12;

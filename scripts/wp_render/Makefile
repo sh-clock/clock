@@ -62,13 +62,22 @@ $(GLB_O): $(GLB) | $(BUILD)
 $(BUILD) $(FRAMES):
 	mkdir -p $@
 
-# The REAL renderer + the harness driver + the linked GLB blob.
+# The REAL renderer (+ its texture decoder, the identical stb_image
+# unit the target builds) + the harness driver + the linked GLB blob.
+# gltf_tex.c defines STB_IMAGE_IMPLEMENTATION for the vendored
+# third_party/stb/stb_image.h (provenance in main/third_party/stb/
+# license.txt) — compiling it here is what makes the host harness
+# exercise the SAME decoder the on-target bake uses.
 $(BIN): wp_render_harness.c $(ROOT)/main/gltf_wallpaper.c \
-        $(ROOT)/main/include/gltf_wallpaper.h $(FAKE_H) $(GLB_O)
+        $(ROOT)/main/gltf_tex.c $(ROOT)/main/include/gltf_wallpaper.h \
+        $(ROOT)/main/private/gltf_tex.h \
+        $(ROOT)/main/third_party/stb/stb_image.h $(FAKE_H) $(GLB_O)
 	gcc -std=gnu11 -O2 -Wall -Wextra -o $@ \
 	    -include fake/sdkconfig.h $(EXTRA_CFLAGS) \
-	    -I fake -I $(ROOT)/main/include -I $(ROOT)/main/third_party/cgltf \
-	    wp_render_harness.c $(ROOT)/main/gltf_wallpaper.c $(GLB_O) -lm
+	    -I fake -I $(ROOT)/main/include -I $(ROOT)/main/private \
+	    -I $(ROOT)/main/third_party/cgltf -I $(ROOT)/main/third_party/stb \
+	    wp_render_harness.c $(ROOT)/main/gltf_wallpaper.c \
+	    $(ROOT)/main/gltf_tex.c $(GLB_O) -lm
 
 render: $(BIN) | $(FRAMES)
 	@$(BIN) $(GLB) $(FRAMES) > $(LOG) 2>&1; rc=$$?; \
@@ -78,7 +87,23 @@ render: $(BIN) | $(FRAMES)
 verify:
 	python3 verify_render.py --asset $(ASSET) --glb $(GLB) \
 	    --frames $(FRAMES) --stats $(FRAMES)/stats.json \
-	    --log $(LOG) --out $(DOWNLOAD)
+	    --log $(LOG) --out $(DOWNLOAD) \
+	    $(if $(filter su0303,$(ASSET)),--textures $(BUILD)/su0303_textures.json)
+
+# su0303: keep the download analysis.json (structure dump from
+# analyze_glb.py) and the texture inventory (extract_textures.py) that
+# verify_render.py merges into it + the README texture table.
+ifeq ($(ASSET),su0303)
+verify: tex-inventory
+.PHONY: tex-inventory
+tex-inventory:
+	python3 extract_textures.py $(GLB) --json $(BUILD)/su0303_textures.json \
+	    > /dev/null
+# keep the raw harness evidence next to the published frames (the
+# previous session's copies would otherwise go stale)
+	cp $(LOG) $(DOWNLOAD)/harness_su0303.log
+	cp $(FRAMES)/stats.json $(DOWNLOAD)/render_stats.json
+endif
 
 clean:
 	rm -rf $(BUILD)

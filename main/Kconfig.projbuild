@@ -78,14 +78,16 @@ menu "Clock configuration"
     if CLOCK_GLT_WALLPAPER
     choice CLOCK_GLT_ASSET
         prompt "glTF wallpaper asset"
-        default CLOCK_GLT_ASSET_ROOM
+        default CLOCK_GLT_ASSET_SU0303
         help
-            Which GLB is embedded as the ACTIVE-mode wallpaper. room:
+            Which GLB is embedded as the ACTIVE-mode wallpaper. su0303
+            is the DEFAULT wallpaper: the user-provided test asset
+            (1356 triangles, texture-only materials -> grayscale
+            flat-lambert render, largest-512 triangle reduction,
+            bake-time scene fit; see the asset-tolerance notes in
+            main/gltf_wallpaper.c). room.glb is the compact fallback:
             the generated 108-triangle game room (COLOR_0 vertex
-            colors, full color). su0303: the 1356-triangle test asset
-            (texture-only materials -> grayscale flat-lambert render,
-            largest-512 triangle reduction, bake-time scene fit; see
-            the asset-tolerance notes in main/gltf_wallpaper.c).
+            colors, full color), ~894 KB lighter in the app image.
 
         config CLOCK_GLT_ASSET_ROOM
             bool "room (generated game room)"

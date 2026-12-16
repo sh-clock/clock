@@ -9,10 +9,16 @@ emitted, runs the documented verification battery (files exist and are
 consecutive frames neither identical nor noise; night_standby 100%
 black; active_return == frame_0026 byte-identical; every pixel an exact
 RGB565 decode), and runs the SEMANTIC ANCHOR: an independent Python
-mirror of the bake math (per-face normals + flat lambert + the
-renderer's own RGB565 quantization, numpy float32 to match the C
-float math bit-for-bit) — every color in every frame must be one of
-the colors the mirror predicts from the GLB's own data.
+mirror of the bake math (per-face normals + flat lambert from the GLB's
+own data, numpy float32 to match the C float math bit-for-bit) — every
+color in every frame must be one of the colors the mirror predicts from
+the GLB's own data. TEXTURED prims (baseColorTexture) are mirrored too:
+the mirror decodes each PNG itself (PIL), converts to the same RGB565
+cache, and predicts {texel x (lambert shade x baseColorFactor)} — a
+pixel color the mirror cannot predict (e.g. a fallback gray leaking
+through where a texture exists) is counted per frame as a LEAK and
+fails verification (transitively this also proves the vendored stb
+decoder and PIL agree byte-for-byte on every texel the frames sampled).
 
 Then writes PNGs + README.md into the download directory.
 
@@ -20,8 +26,13 @@ Usage (normally via the Makefile):
   python3 verify_render.py --asset room --glb main/assets/room.glb \
       --frames build/frames --stats build/frames/stats.json \
       --log build/harness_room.log --out /home/z/my-project/download/gltf_wallpaper
+  python3 verify_render.py --asset su0303 --glb main/assets/su0303.glb \
+      --frames build/frames_su0303 --stats build/frames_su0303/stats.json \
+      --log build/harness_su0303.log --textures build/su0303_textures.json \
+      --out /home/z/my-project/download/gltf_wallpaper_su0303
 """
 import argparse
+import io
 import json
 import math
 import os
@@ -37,6 +48,8 @@ from analyze_glb import read_glb  # noqa: E402  (same directory)
 W, H = 200, 120
 WP_AMBIENT, WP_DIFFUSE = 0.45, 0.55
 WP_LIGHT = (0.30, 0.85, 0.42)
+
+check_noleak = None   # set in main: (frame_name -> leak count) for su0303
 
 checks = []
 
@@ -89,16 +102,69 @@ def wp_rgb565_np(r, g, b):
     return ((ri << 8) | (gi << 3) | bi).astype(np.uint16)
 
 
+def decode_texture_texels(gltf, bin_blob, image_idx):
+    """Decode image[image_idx] (embedded PNG bufferView) with PIL and
+    return (w, h, texel565 uint16 array) — the same RGB565 cache the C
+    bake builds via stb_image (wp_tex_decode)."""
+    im = gltf["images"][image_idx]
+    if "bufferView" not in im:
+        raise SystemExit(f"image {image_idx} is not embedded (no bufferView)")
+    assert im.get("mimeType", "image/png") == "image/png", im.get("mimeType")
+    bv = gltf["bufferViews"][im["bufferView"]]
+    blob = bin_blob[bv.get("byteOffset", 0): bv.get("byteOffset", 0)
+                    + bv["byteLength"]]
+    rgba = np.array(Image.open(io.BytesIO(blob)).convert("RGBA"))
+    r = rgba[:, :, 0].astype(np.uint32)
+    g = rgba[:, :, 1].astype(np.uint32)
+    b = rgba[:, :, 2].astype(np.uint32)
+    t16 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+    return rgba.shape[1], rgba.shape[0], t16.astype(np.uint16)
+
+
+def texel_shade_colors(texels, shades, factors):
+    """Predict the RGB565 colors of {texel x (shade x factor)} — the C
+    fill loop's exact math: expand the RGB565 texel to 8 bits (bit
+    replication), multiply per channel by the float32 bake shade,
+    round-half-up (+0.5 truncation), quantize back to RGB565."""
+    r5 = (texels >> 11) & 0x1F
+    g6 = (texels >> 5) & 0x3F
+    b5 = texels & 0x1F
+    r8 = np.asarray((r5 << 3) | (r5 >> 2), dtype=np.int64).ravel()
+    g8 = np.asarray((g6 << 2) | (g6 >> 4), dtype=np.int64).ravel()
+    b8 = np.asarray((b5 << 3) | (b5 >> 2), dtype=np.int64).ravel()
+    out = set()
+    f32 = np.float32
+    for sh in shades:                      # float32 lambert shades
+        sh = f32(sh)
+        shc = [f32(sh * f32(factors[0])),
+               f32(sh * f32(factors[1])),
+               f32(sh * f32(factors[2]))]
+        rr = (r8.astype(f32) * shc[0] + f32(0.5)).astype(np.int32)
+        gg = (g8.astype(f32) * shc[1] + f32(0.5)).astype(np.int32)
+        bb = (b8.astype(f32) * shc[2] + f32(0.5)).astype(np.int32)
+        rr = np.clip(rr, 0, 255)
+        gg = np.clip(gg, 0, 255)
+        bb = np.clip(bb, 0, 255)
+        px = ((rr & 0xF8) << 8) | ((gg & 0xFC) << 3) | (bb >> 3)
+        out.update(int(v) for v in np.unique(px))
+    return out
+
+
 def bake_mirror(glb_path):
     """Predict every baked triangle color straight from the GLB, with
     the renderer's own math (flat lambert, float32) but none of its
-    code. Returns the expected color set."""
+    code. Textured prims predict {texel x shade x baseColorFactor}
+    (texture REPLACES the COLOR_0/factor chain, exactly like the C
+    bake); untextured prims keep the COLOR_0 -> baseColorFactor -> white
+    chain. Returns (expected color set, face count, texture table)."""
     gltf, bin_blob = read_glb(glb_path)
     f32 = np.float32
     L = np.array(WP_LIGHT, dtype=f32)
     L = L / f32(math.sqrt(float(L[0] * L[0] + L[1] * L[1] + L[2] * L[2])))
     expected = set()
     n_faces = 0
+    tex_cache = {}          # image index -> (w, h, texels)
+    tex_table = {}          # image index -> {w,h,texels,distinct,users}
 
     def elems(acc, dtype=None):
         bv = gltf["bufferViews"][acc["bufferView"]]
@@ -123,25 +189,6 @@ def bake_mirror(glb_path):
                     idx = np.arange(len(pos) * 3, dtype=np.int64).reshape(-1, 3)
                 else:
                     idx = elems(idx_acc).astype(np.int64).reshape(-1, 3)
-                ca = attrs.get("COLOR_0")
-                if ca is not None:
-                    col = elems(gltf["accessors"][ca])
-                    if col.shape[1] >= 3:
-                        col = col[:, :3]
-                    else:
-                        col = None
-                else:
-                    col = None
-                if col is None:
-                    mat = gltf.get("materials", [None] * 99)[pr["material"]] \
-                        if pr.get("material") is not None else None
-                    if mat and mat.get("pbrMetallicRoughness", {}).get("baseColorFactor"):
-                        base = np.array(
-                            mat["pbrMetallicRoughness"]["baseColorFactor"][:3],
-                            dtype=f32)
-                    else:
-                        base = np.ones(3, dtype=f32)
-                    col = np.tile(base, (len(pos), 1))
                 mat = gltf.get("materials", [None] * 99)[pr["material"]] \
                     if pr.get("material") is not None else None
                 em = bool(mat and mat.get("emissiveFactor") and
@@ -160,16 +207,68 @@ def bake_mirror(glb_path):
                 sh = np.float32(WP_AMBIENT) + np.float32(WP_DIFFUSE) * lam
                 if em:
                     sh = np.ones(len(idx), dtype=f32)
-                cols = col[idx[:, 0]].astype(f32) * sh[:, None]
-                for cc in wp_rgb565_np(cols[:, 0], cols[:, 1], cols[:, 2]):
-                    expected.add(int(cc))
+
+                # Textured binding (mirrors wp_bind_texture): the
+                # material's baseColorTexture with TEXCOORD_0 present.
+                tv = None
+                if mat and mat.get("pbrMetallicRoughness", {}).get(
+                        "baseColorTexture"):
+                    tv = mat["pbrMetallicRoughness"]["baseColorTexture"]
+                bound = tv is not None and tv.get("index") is not None and \
+                    "TEXCOORD_0" in attrs and tv.get("texcoord", 0) == 0
+                if bound:
+                    tex_i = gltf["textures"][tv["index"]]["source"]
+                    im = gltf["images"][tex_i]
+                    bound = "bufferView" in im and \
+                        im.get("mimeType", "image/png") == "image/png"
+                if bound:
+                    if tex_i not in tex_cache:
+                        tex_cache[tex_i] = decode_texture_texels(
+                            gltf, bin_blob, tex_i)
+                        w, h, t = tex_cache[tex_i]
+                        tex_table[tex_i] = {
+                            "w": int(w), "h": int(h),
+                            "distinct_texel_colors":
+                                int(len(np.unique(t)))}
+                    factors = mat.get("pbrMetallicRoughness", {}).get(
+                        "baseColorFactor", [1, 1, 1])[:3]
+                    factors = [min(max(float(f), 0.0), 1.0) for f in factors]
+                    for sh_val in np.unique(sh):
+                        expected.update(texel_shade_colors(
+                            tex_cache[tex_i][2], [float(sh_val)], factors))
+                    tex_table[tex_i]["users"] = \
+                        tex_table[tex_i].get("users", 0) + 1
+                else:
+                    # Untextured chain: COLOR_0, else baseColorFactor,
+                    # else white (the existing mirror math).
+                    ca = attrs.get("COLOR_0")
+                    if ca is not None:
+                        col = elems(gltf["accessors"][ca])
+                        if col.shape[1] >= 3:
+                            col = col[:, :3]
+                        else:
+                            col = None
+                    else:
+                        col = None
+                    if col is None:
+                        if mat and mat.get("pbrMetallicRoughness", {}).get(
+                                "baseColorFactor"):
+                            base = np.array(
+                                mat["pbrMetallicRoughness"]
+                                ["baseColorFactor"][:3], dtype=f32)
+                        else:
+                            base = np.ones(3, dtype=f32)
+                        col = np.tile(base, (len(pos), 1))
+                    cols = col[idx[:, 0]].astype(f32) * sh[:, None]
+                    for cc in wp_rgb565_np(cols[:, 0], cols[:, 1], cols[:, 2]):
+                        expected.add(int(cc))
                 n_faces += len(idx)
         for ch in node.get("children", []):
             walk(ch)
 
     for ni in gltf["scenes"][gltf.get("scene", 0)]["nodes"]:
         walk(ni)
-    return expected, n_faces
+    return expected, n_faces, tex_table
 
 
 # ---- main ----------------------------------------------------------------
@@ -181,6 +280,10 @@ def main():
     ap.add_argument("--frames", required=True)
     ap.add_argument("--stats", required=True)
     ap.add_argument("--log", default=None)
+    ap.add_argument("--textures", default=None,
+                    help="extract_textures.py JSON inventory (su0303; "
+                         "merged into analysis.json + README texture "
+                         "table)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -231,10 +334,12 @@ def main():
         prev = n
     check(mism == 0, "C harness stats match Python recount for all frames")
 
-    # room-frame quality band. SU0303's colors live in embedded textures
-    # the rasterizer cannot sample (no texture support): every face bakes
-    # white -> flat lambert, so only a few distinct grays per view.
-    MIN_COLORS = 3 if args.asset == "su0303" else 8
+    # room-frame quality band. SU0303's four materials are texture-bound:
+    # every rendered face samples per-pixel texels x flat lambert shade,
+    # so a working texture path must show real palette variance — the
+    # old textureless render had 3-5 flat grays; >= 16 distinct colors
+    # now separates "sampling works" from "fallback grays leaked".
+    MIN_COLORS = 16 if args.asset == "su0303" else 8
     ok = True
     nbs = []
     for i in range(40):
@@ -276,8 +381,9 @@ def main():
           "active_return(t=13.0s) == frame_0026 byte-identical "
           "(orbit phase continued, not restarted)")
 
-    # semantic anchor: bake mirror
-    expected, n_faces = bake_mirror(args.glb)
+    # semantic anchor: bake mirror (texture-aware)
+    expected, n_faces, tex_table = bake_mirror(args.glb)
+    expected_arr = np.array(sorted(expected), dtype=np.uint16)
     observed = set()
     for i in range(40):
         colors = set(int(v) for v in np.unique(frames[f"frame_{i:04d}"]))
@@ -290,9 +396,22 @@ def main():
           f"({len(observed_nb)}/{len(expected)} expected colors observed "
           f"across the cycle; mirror ran over {n_faces} faces)")
     per_frame_mirror = []
+    leaks = {}
     for i in range(40):
-        fcolors = set(int(v) for v in np.unique(frames[f"frame_{i:04d}"]))
+        px = frames[f"frame_{i:04d}"].ravel()
+        fcolors = set(int(v) for v in np.unique(px))
         per_frame_mirror.append(len(fcolors & expected))
+        # textured-pixel coverage: every NON-BLACK pixel must be a
+        # texel x shade (or untextured bake) color the mirror predicts —
+        # a fallback flat gray leaking through a texture-bound prim
+        # lands outside the predicted set and is counted as a leak.
+        leak_n = int(np.count_nonzero((px != 0) &
+                                      ~np.isin(px, expected_arr)))
+        leaks[f"frame_{i:04d}"] = leak_n
+    check(all(v == 0 for v in leaks.values()),
+          "textured-pixel coverage: 0 leaked fallback pixels in all 40 "
+          f"frames (max {max(leaks.values())}; every non-black pixel is "
+          "a mirror-predicted texel x shade color)")
     if args.asset == "room":
         check(len(observed) >= 20,
               "room profile: >= 20/30 expected triangle colors observed "
@@ -349,10 +468,11 @@ def main():
         stats_py[n] = frame_stats_py(n, prev)
         prev = n
 
+    is_su = args.asset == "su0303"
     table = ["| frame | t (s) | cam angle | cam (x,z) | non-black | "
              "distinct colors | mean|d| vs prev | changed px | "
-             "bake-mirror colors |",
-             "|---|---|---|---|---|---|---|---|---|"]
+             "bake-mirror colors |" + (" leaked |" if is_su else ""),
+             "|---|---|---|---|---|---|---|---|---|" + ("---|" if is_su else "")]
     for row in st["frames"]:
         n = row["name"].replace(".ppm", "")
         i = int(row["name"][6:10]) if n.startswith("frame_") else None
@@ -375,12 +495,123 @@ def main():
         cells += [f"{nb:.1f}%", f"{dc}",
                   "n/a" if md is None else f"{md:.2f}",
                   "n/a" if cp is None else f"{cp:.1f}%", f"{bm}"]
+        if is_su:
+            # night_standby is all black, active_return == frame_0026:
+            # neither can leak (0; night has no non-black pixels at all)
+            cells += [str(leaks.get(n, 0))]
         table.append("|" + "|".join(f" {c} " if c else " " for c in cells)
                      + "|")
 
     nbs_min, nbs_max, nbs_avg = min(nbs), max(nbs), sum(nbs) / 40.0
     md_lo, md_hi = min(mds), max(mds)
     cp_lo, cp_hi = min(cps), max(cps)
+
+    # ---- su0303 texture sections (room README unchanged) --------------
+    tex_section = ""
+    if is_su:
+        inv = {}
+        if args.textures and os.path.isfile(args.textures):
+            inv = {row["source_image"]: row for row in
+                   json.load(open(args.textures))["textures"]}
+        tex_rows = ["| tex | image | size | PNG bytes | decoded RGBA | "
+                    "RGB565 cache | distinct texels | sampler | prims |",
+                    "|---|---|---|---|---|---|---|---|---|"]
+        cache_total = 0
+        for img_i in sorted(tex_table):
+            t = tex_table[img_i]
+            iv = inv.get(img_i, {})
+            png_b = iv.get("png_bytes", "?")
+            sampler = iv.get("sampler") or {}
+            ws = {10497: "REPEAT", 33071: "CLAMP", 33648: "MIRROR"}.get(
+                sampler.get("wrapS", 10497), "?")
+            wt = {10497: "REPEAT", 33071: "CLAMP", 33648: "MIRROR"}.get(
+                sampler.get("wrapT", 10497), "?")
+            flt = {9728: "NEAREST", 9729: "LINEAR"}.get(
+                sampler.get("magFilter", 9729), "?")
+            cache_b = t["w"] * t["h"] * 2
+            cache_total += cache_b
+            tex_rows.append(
+                f"| {img_i} | {img_i} | {t['w']}x{t['h']} | {png_b} | "
+                f"{t['w'] * t['h'] * 4} | {cache_b} | "
+                f"{t['distinct_texel_colors']} | {flt}, {ws}/{wt} | "
+                f"{t['users']} |")
+        live_kb = (cache_total + 40960 + 49152 + 48000) / 1024.0
+        tex_section = f"""
+## Texture cache (decoded ONCE at bake by stb_image, PSRAM RGB565)
+
+The four material PNGs are decoded once in `gltf_wallpaper_init()`
+(main/gltf_tex.c: vendored stb_image v2.34, `STBI_ONLY_PNG`,
+PSRAM-first allocations) into an RGB565 texture cache; the rasterizer
+samples them per pixel (barycentric UV from the exact int64 edge
+accumulators, REPEAT wrap, nearest texel, texel x flat lambert shade).
+
+{chr(10).join(tex_rows)}
+
+- **RAM budget (live, PSRAM-first):** texture cache **{cache_total:,}
+  bytes** + baked tris (512 x 80 B) 40,960 + draw scratch (512 x 96 B)
+  49,152 + framebuffer 48,000 = **{live_kb:.1f} KB of the 8 MB octal
+  PSRAM ({100.0 * live_kb / 8192.0:.1f}%)**, alongside the existing
+  bake arrays (all transient parse arrays are freed after the bake;
+  stb's decode buffers too). No texture exceeded the 2 MB RGBA cap —
+  none was downsampled (the cap keeps a max 256x256 integer
+  box-average if one ever does, logged at boot).
+- **CPU cost:** the untextured S15 measurement was ~2.5-6 ms/frame on
+  the S3 @ 240 MHz; the textured fill adds per covered pixel one
+  PSRAM texel read (cache-line friendly, 32 B = 16 RGB565 texels) plus
+  ~6 int64->float conversions, 3 multiplies and a RGB565 repack
+  (~15-25 cycles on the LX7). SU0303 covers ~10-13% of the 24000-pixel
+  frame (~2.4-3.1k px), so the textured overhead is roughly 2.4-3.1k
+  x (20 cycles + PSRAM miss ~50-100 ns on a miss) ≈ **2-5 ms/frame**;
+  at the wallpaper's fixed 2 fps (500 ms/frame budget) that is well
+  within budget (room.glb is untextured: 0 extra).
+- **Accuracy notes:** affine (screen-space) UV interpolation — no
+  perspective correction (PSX-style mapping, like the geometry itself);
+  nearest-neighbor sampling only (the SU0303 samplers declare NEAREST
+  anyway; no bilinear on this CPU); alpha ignored (opaque wallpaper
+  pass — materials 0/2 are glTF alphaMode BLEND and render their RGB;
+  tex_2 is 87.7% pure-transparent black texels, hence the drop in the
+  non-black ratio vs the old flat-gray render while distinct colors
+  jump 3-5 -> {min(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}"
+  f"-{max(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}).
+"""
+
+    band_line = (
+        f"- SU0303 frames: distinct colors >= {MIN_COLORS} (measured "
+        f"**{min(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}"
+        f"..{max(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}"
+        f"**, was 3-5 flat grays textureless) and non-black 5..98% "
+        f"(measured range: **{nbs_min:.1f}%..{nbs_max:.1f}% non-black, "
+        f"avg {nbs_avg:.1f}%**; covered pixels include genuinely BLACK "
+        f"texels — tex_2 is 87.7% transparent-black, tex_0 16.9%)." if is_su
+        else
+        f"- Room frames: distinct colors >= 8 and non-black 5..98% (measured\n"
+        f"  range: **{nbs_min:.1f}%..{nbs_max:.1f}% non-black, avg "
+        f"{nbs_avg:.1f}%**).")
+    # semantic-anchor bullet: the room wording is byte-stable (room
+    # README regression); su0303 documents the texture-aware mirror.
+    if is_su:
+        anchor_bullet = f"""- Semantic anchor (bake mirror): an independent Python re-computation of
+  the bake math (per-face normals + flat lambert from the GLB's own
+  data, float32 like the C code; textured prims predict texel x shade
+  x baseColorFactor colors, decoding each PNG independently with PIL —
+  so every sampled pixel also proves the vendored stb decoder and PIL
+  agree on the texel bytes) predicts {len(expected)} texel x shade /
+  triangle colors; every color in every frame is one of them, and
+  {len(observed)}/{len(expected)} of the expected colors are observed
+  somewhere in the cycle. The unobserved ones are faces never VISIBLE
+  from the orbiting camera (backface culling + painter's occlusion).
+- **Textured-pixel coverage**: every non-black pixel of every frame is
+  a MIRROR-PREDICTED texel x shade color — the "leaked" column of the
+  table counts pixels that would be fallback flat grays (0 in all 40
+  frames, machine-asserted)."""
+    else:
+        anchor_bullet = f"""- Semantic anchor (bake mirror): an independent Python re-computation of
+  the bake math (per-face normals + flat lambert from the GLB's own
+  data, float32 like the C code) predicts {len(expected)} triangle
+  colors; every color in every frame is one of them, and
+  {len(observed)}/{len(expected)} of the expected colors are observed
+  somewhere in the cycle. The unobserved ones are faces never VISIBLE
+  from the orbiting camera (backface culling + painter's occlusion)."""
 
     readme = f"""# glTF wallpaper — {args.asset} render proof (host harness)
 
@@ -390,7 +621,7 @@ painter's sort) renders `{os.path.basename(args.glb)}` — compiled
 UNMODIFIED on the host (`scripts/wp_render/`), linked against the real
 asset bytes. This directory contains the actual frames plus the machine
 verification numbers below.
-
+{tex_section}
 ## Animation behavior (from the render task, gltf_wp_task)
 
 - **fps:** 2 — the task loops `vTaskDelay(pdMS_TO_TICKS(500))` then
@@ -419,8 +650,7 @@ mode-change captures. Camera (x, z) at eye height 1.6 m:
 ## Verification numbers (all checks machine-asserted)
 
 - Every frame file: exists, > 0 bytes, exactly 200x120.
-- Room frames: distinct colors >= 8 and non-black 5..98% (measured
-  range: **{nbs_min:.1f}%..{nbs_max:.1f}% non-black, avg {nbs_avg:.1f}%**).
+{band_line}
 - Consecutive-frame motion: mean|d| {md_lo:.2f}..{md_hi:.2f}, changed
   {cp_lo:.1f}%..{cp_hi:.1f}% — frames are neither identical nor noise.
 - night_standby.png: 100% black (render task gated off, no image
@@ -430,13 +660,7 @@ mode-change captures. Camera (x, z) at eye height 1.6 m:
 - Every pixel of every frame is an EXACT RGB565 decode
   (expand(pack(px)) == px), and the C harness's independent stats match
   Python's recount for all 40 frames.
-- Semantic anchor (bake mirror): an independent Python re-computation of
-  the bake math (per-face normals + flat lambert from the GLB's own
-  data, float32 like the C code) predicts {len(expected)} triangle
-  colors; every color in every frame is one of them, and
-  {len(observed)}/{len(expected)} of the expected colors are observed
-  somewhere in the cycle. The unobserved ones are faces never VISIBLE
-  from the orbiting camera (backface culling + painter's occlusion).
+{anchor_bullet}
 - The C harness renders into a canary-guarded buffer; the guards around
   the 48000-byte framebuffer were intact after every frame (no
   out-of-range writes). Frame 0 was also rendered through
@@ -447,7 +671,9 @@ mode-change captures. Camera (x, z) at eye height 1.6 m:
 - Host render time: worst {st['timing']['worst_ms']:.2f} ms, avg
   {st['timing']['avg_ms']:.2f} ms per frame (x86-64 gcc -O2; shape
   check only — the on-target cost is dominated by the int64 edge
-  stepping, see the CPU estimate in the repo's prior documentation).
+  stepping{" + the per-pixel texel reads (see the CPU estimate in the "
+  "texture section)" if is_su else ", see the CPU estimate in the "
+  "repo's prior documentation"}).
 
 ## How to regenerate
 
@@ -487,7 +713,38 @@ asset is asserted).
                 notes)
         f.write(readme)
 
-    # copy the structural analysis next to the frames (su0303) or embed
+    # su0303: keep analysis.json (the analyze_glb.py structure dump,
+    # regenerated by the Makefile) fresh with the texture inventory the
+    # wallpaper now binds at bake time.
+    if args.asset == "su0303":
+        inv = {}
+        if args.textures and os.path.isfile(args.textures):
+            inv = {row["source_image"]: row for row in
+                   json.load(open(args.textures))["textures"]}
+        tex_json = []
+        cache_total = 0
+        for img_i in sorted(tex_table):
+            t = tex_table[img_i]
+            iv = inv.get(img_i, {})
+            cache_b = t["w"] * t["h"] * 2
+            cache_total += cache_b
+            tex_json.append({
+                "image": img_i,
+                "wxh": [t["w"], t["h"]],
+                "png_bytes": iv.get("png_bytes"),
+                "decoded_rgba_bytes": t["w"] * t["h"] * 4,
+                "rgb565_cache_bytes": cache_b,
+                "distinct_texel_colors": t["distinct_texel_colors"],
+                "sampler": iv.get("sampler"),
+                "used_by_prims": t["users"],
+                "reduced": False,
+            })
+        apath = os.path.join(args.out, "analysis.json")
+        analysis = json.load(open(apath)) if os.path.isfile(apath) else {}
+        analysis["textures"] = tex_json
+        analysis["texture_cache_rgb565_bytes"] = cache_total
+        json.dump(analysis, open(apath, "w"), indent=1)
+
     n_pass = sum(1 for ok, _ in checks if ok)
     print(f"\n{len(names)} PNGs + README -> {args.out}")
     print(f"{n_pass}/{len(checks)} verification checks passed")

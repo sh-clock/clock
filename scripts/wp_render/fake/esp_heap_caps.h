@@ -12,6 +12,7 @@
 
 #define MALLOC_CAP_SPIRAM (1 << 0)   /* host: any heap */
 #define MALLOC_CAP_INTERNAL (1 << 1)
+#define MALLOC_CAP_8BIT (1 << 2)     /* byte-addressable (PSRAM always) */
 #define MALLOC_CAP_DEFAULT MALLOC_CAP_INTERNAL
 
 /* Host accounting (implemented in wp_render_harness.c). */

@@ -909,3 +909,50 @@ WORKLOG + RECLONE.
 Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS +
 PARALLEL AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA
 WORKLOG + RECLONE.
+
+## Session 16 (2026-12-16) — SU0303 IS THE DEFAULT WALLPAPER + TEXTURE SUPPORT + first VLM visual audit
+
+1. USER'S TEST ASSET IS NOW THE WALLPAPER: Kconfig default flipped to
+   CLOCK_GLT_ASSET_SU0303 + the sdkconfig.s3/s3hw pins updated (explicit
+   pins would have silently kept room on s3). All 3 app targets rebuilt:
+   p4 2,103,744 B (50% headroom), s3hw 1,786,944 B, s3 1,815,664 B —
+   all embed su0303.glb.S, all fit the 4 MB factory. BRINGUP.md expected
+   serial block updated with the real bake/texture log lines.
+2. TEXTURE SUPPORT (the S15 gap — su0303 rendered 3-5 flat grays):
+   stb_image.h v2.34 VERBATIM (upstream commit 2186693, sha256 verified,
+   public domain/MIT, third_party/stb/), STB_IMAGE_IMPLEMENTATION in the
+   new gltf_tex.c compiled for BOTH target and host harness. Bake decodes
+   the 4 embedded PNGs (256x256 x3, 128x256) into a 458,752 B RGB565
+   PSRAM-first cache (~587 KB total of 8 MB PSRAM); rasterizer samples
+   TEXCOORD_0 nearest-neighbor with REPEAT/CLAMP/MIRROR wrap, exact
+   int64 barycentric UVs, lambert x baseColorFactor shade. Result: 18-31
+   distinct colors/frame (was 3-5), 0 leaked fallback pixels in 40 frames,
+   room.glb byte-identical regression PASS, textured CPU ~2-5 ms/frame
+   (2 fps budget = 500 ms). Frames: download/gltf_wallpaper_su0303/.
+3. FIRST VLM VISUAL AUDIT (download/visual_audit_s16/): 20 VLM calls on
+   4x upscales, every claim pixel-cross-checked (7 VLM claims refuted by
+   pixels). room.glb wallpaper PASS (0 enclosed holes — "missing walls"
+   was the VLM hallucinating; 2-wall corner set by design); UI snaps
+   current-code-correct (calendar/statusbar PNGs were stale artifacts —
+   all 6 regenerated from current PPMs this session); QR machine-decodes
+   to the exact 106-char payload; 4 composites (ACTIVE/ALARM/DAY_IDLE
+   wake/NIGHT_STANDBY) at real ui_clock_face.c positions. Note: the
+   textured su0303 room renders VERY DARK (PSX asset, max channel 57/255,
+   tex2 87.7% transparent-black) — cosmetic follow-up: brightness/boost
+   option if the real screen looks too dim.
+4. S15 AUDIT (fresh eyes on ccf5f0e): s_pub snapshot, sensor edge logs,
+   s3 barrier, ci.yml glob, Kconfig 4-combination linkage, 72.5%
+   coverage arithmetic — ALL VERIFIED-OK. One CONFIRMED defect FIXED this
+   session: wp_collect_nodes had NO cycle guard (malformed GLB = infinite
+   recursion = boot crash loop; cgltf rejects multi-parent but not
+   A->B->A) — added wp_seen() visited guard + per-bake reset; both
+   regressions still green (room 135/135, su0303 134/134). Hygiene:
+   committed .pyc removed, __pycache__ ignored.
+5. OPEN ITEMS (next session): su0303 has never executed ON-TARGET (the
+   QEMU P4 boot used the room asset — one QEMU run with the su0303
+   selection closes audit finding 4); bake-mirror in verify_render.py
+   ignores node transforms (both shipped assets are identity — latent);
+   stale duplicated comment in CMakeLists (cosmetic); alarm ramp-seconds
+   has no UI slider (S14 finding); su0303 brightness cosmetic follow-up.
+Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS + PARALLEL
+AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.

@@ -5,13 +5,16 @@
  * background per the spec).
  *
  * Data flow: the Kconfig-selected GLB (CLOCK_GLT_ASSET: the generated
- * room scene, or the SU0303 test asset with its documented grayscale /
- * triangle-cap limitations — see main/gltf_wallpaper.c) is embedded
- * into the firmware image (CMake EMBED_FILES) as _binary_<asset>_glb_*
- * and parsed once by gltf_wallpaper_init() into flat-shaded triangles in
- * PSRAM. A low-priority task software-renders the orbiting camera into a
- * 200x120 RGB565 framebuffer (gltf_wallpaper_image_dsc) at 2 fps while a
- * lv_image is attached and the clock is in CLOCK_MODE_ACTIVE.
+ * room scene, or the SU0303 test asset — see main/gltf_wallpaper.c for
+ * its documented triangle-cap limitation) is embedded into the
+ * firmware image (CMake EMBED_FILES) as _binary_<asset>_glb_* and
+ * parsed once by gltf_wallpaper_init() into flat lambert-shaded
+ * triangles in PSRAM; material baseColorTexture PNGs are decoded ONCE
+ * into an RGB565 texture cache (stb_image via main/gltf_tex.c) and
+ * sampled per pixel by the rasterizer. A low-priority task
+ * software-renders the orbiting camera into a 200x120 RGB565
+ * framebuffer (gltf_wallpaper_image_dsc) at 2 fps while an lv_image
+ * is attached and the clock is in CLOCK_MODE_ACTIVE.
  *
  * Locking: gltf_wallpaper_attach() is called from LVGL context (the UI
  * tick task / pump, both under display_lock()); the render task only
@@ -35,8 +38,9 @@ extern "C" {
  * rendered frame). */
 extern lv_image_dsc_t gltf_wallpaper_image_dsc;
 
-/* One-shot (idempotent): parse the embedded room.glb with cgltf, bake
- * flat lambert shading per triangle into PSRAM and spawn the 2 fps
+/* One-shot (idempotent): parse the embedded GLB with cgltf, decode the
+ * material baseColorTexture PNGs into the RGB565 cache, bake flat
+ * lambert shading per triangle into PSRAM and spawn the 2 fps
  * "gltf_wp" render task. Safe to call on every face rebuild. */
 void gltf_wallpaper_init(void);
 

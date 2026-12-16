@@ -73,14 +73,18 @@ extern const uint8_t wp_glb_end[]   asm("_binary_room_glb_end");
 #define WP_BYTES (WP_PX * (int)sizeof(uint16_t))
 
 /* Per-asset quality band for the frame checks: the room's 108 colored
- * triangles give >= 8 distinct RGB565 colors per frame. SU0303's colors
- * live in embedded textures the rasterizer cannot sample (documented
- * limitation): every face bakes white -> flat lambert, and the house's
- * mostly axis-aligned faces give only a handful of distinct grays per
- * view. Non-blankness is still asserted (>= WP_MIN_COLORS distinct,
- * non-black within the 5..98% band). */
+ * triangles give >= 8 distinct RGB565 colors per frame. SU0303's four
+ * materials are TEXTURE-bound (baseColorTexture, embedded PNGs decoded
+ * at bake): textured faces sample per-pixel texels x flat lambert
+ * shade, so a working texture path lifts the frames well above the
+ * 3-5 flat grays of the old textureless render — measured 21..30
+ * distinct colors per frame over the orbit. >= 16 catches a broken
+ * sampler (fallback grays) while leaving headroom for visibility
+ * variation. Non-blankness asserted (>= 16 distinct, non-black within
+ * the 5..98% band — note the covered pixels now include genuinely
+ * BLACK texels, so non-black sits below the geometry coverage). */
 #if defined(CONFIG_CLOCK_GLT_ASSET_SU0303)
-#define WP_MIN_COLORS 3
+#define WP_MIN_COLORS 16
 #else
 #define WP_MIN_COLORS 8
 #endif

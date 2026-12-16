@@ -84,6 +84,16 @@ else()
     # v5.5 §18.4: esp_https_ota dropped — the app no longer downloads
     # (the engine streams; ota_update.c uses raw esp_ota_ops + the
     # vendored Ed25519 verify only). app_update provides the OTA APIs.
+    # glTF wallpaper textures: gltf_tex.c is the ONE compilation unit
+    # defining STB_IMAGE_IMPLEMENTATION for third_party/stb/stb_image.h,
+    # vendored VERBATIM (public domain / MIT — provenance, exact upstream
+    # commit 21866938dc8288aec83f31bb02e655a0d3847cd7 and sha256 in
+    # third_party/stb/license.txt). It decodes the GLB's embedded PNGs
+    # into the PSRAM RGB565 texture cache at bake time; the host render
+    # harness (scripts/wp_render/Makefile) compiles the same .c so both
+    # builds exercise the identical decoder. App-only, like the rest of
+    # the wallpaper.
+    list(APPEND app_sources gltf_tex.c)
     # glTF wallpaper: cgltf is header-only (INCLUDE_DIRS) and the selected
     # GLB (Kconfig CLOCK_GLT_ASSET) is embedded as
     # _binary_<name>_glb_start/_end. App-only — never the C61 engine branch
@@ -99,7 +109,7 @@ else()
     idf_component_register(
         SRCS ${app_sources}
         INCLUDE_DIRS "include" "private" "third_party/cgltf"
-                    "third_party/ed25519/src"
+                    "third_party/ed25519/src" "third_party/stb"
         REQUIRES nvs_flash esp_timer
         PRIV_REQUIRES nvs_flash esp_netif esp_event driver esp_driver_mcpwm
             esp_driver_uart esp_driver_i2c esp_driver_i2s esp_driver_gpio
