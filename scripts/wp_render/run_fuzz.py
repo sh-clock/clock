@@ -9,9 +9,9 @@ timeout (any longer = HANG), classify the outcome against the expected
 behavior, and print a findings table.
 
 --stress: lifecycle stress of the real shipped assets (room.glb,
-su0303.glb): 1000x init/attach/detach (ASan, leak check), 1000x mode
-flapping, and the 3 h @ 2 fps long-run (21,600 frames, plain -O2,
-period determinism).
+su0303.glb, scfeff.glb): 1000x init/attach/detach (ASan, leak check),
+1000x mode flapping, and the 3 h @ 2 fps long-run (21,600 frames,
+plain -O2, period determinism).
 
 The j_wrap_* cases get an extra hand-computed verification: the band
 sequence of texels along the screen row must match the wrap-mode
@@ -395,10 +395,16 @@ def run_matrix(args):
 
 
 def run_stress(args):
+    # SCFEFF (the brighter test asset): the repo copy once the scfeff
+    # wiring landed it; else the /tmp copy of the pristine upload.
+    scfeff_repo = os.path.join(ROOT, "main/assets/scfeff.glb")
+    scfeff_src = scfeff_repo if os.path.isfile(scfeff_repo) \
+        else "/tmp/scfeff_work/scfeff.glb"
     assets = {
         "room": (os.path.join(ROOT, "main/assets/room.glb"), []),
         "su0303": (os.path.join(ROOT, "main/assets/su0303.glb"),
                    ["-DCONFIG_CLOCK_GLT_ASSET_SU0303"]),
+        "scfeff": (scfeff_src, ["-DCONFIG_CLOCK_GLT_ASSET_SCFEFF"]),
     }
     results = []
     for name, (glb, defines) in assets.items():

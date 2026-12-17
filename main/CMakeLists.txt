@@ -97,11 +97,14 @@ else()
     # glTF wallpaper: cgltf is header-only (INCLUDE_DIRS) and the selected
     # GLB (Kconfig CLOCK_GLT_ASSET) is embedded as
     # _binary_<name>_glb_start/_end. App-only — never the C61 engine branch
-    # above (no LVGL there). su0303.glb 902 224 B vs room.glb 8 344 B
-    # (~+894 KB app image: p4 ~1.2 -> ~2.1 MB, s3hw ~0.88 -> ~1.8 MB, both
-    # vs the 4 MB factory partition; on-target build verification is
-    # deferred to the session's all-4 build).
-    if(CONFIG_CLOCK_GLT_ASSET_SU0303)
+    # above (no LVGL there). scfeff.glb 1,175,648 B (default) vs
+    # su0303.glb 902,224 B vs room.glb 8,344 B (app image deltas ~+1.13 MB
+    # and ~+894 KB over room: verified builds with scfeff — p4 clock.bin
+    # 2,402,624 B and s3hw clock.bin 2,066,032 B, 43%/51% free in the
+    # 4 MB factory partition).
+    if(CONFIG_CLOCK_GLT_ASSET_SCFEFF)
+        set(WP_GLB "assets/scfeff.glb")
+    elseif(CONFIG_CLOCK_GLT_ASSET_SU0303)
         set(WP_GLB "assets/su0303.glb")
     else()
         set(WP_GLB "assets/room.glb")

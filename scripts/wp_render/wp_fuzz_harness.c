@@ -62,7 +62,10 @@
 #define WP_STR2(x) #x
 #define WP_STR(x) WP_STR2(x)
 
-#if defined(CONFIG_CLOCK_GLT_ASSET_SU0303)
+#if defined(CONFIG_CLOCK_GLT_ASSET_SCFEFF)
+#define WP_FUZZ_START_SYM _binary_scfeff_glb_start
+#define WP_FUZZ_END_SYM   _binary_scfeff_glb_end
+#elif defined(CONFIG_CLOCK_GLT_ASSET_SU0303)
 #define WP_FUZZ_START_SYM _binary_su0303_glb_start
 #define WP_FUZZ_END_SYM   _binary_su0303_glb_end
 #else

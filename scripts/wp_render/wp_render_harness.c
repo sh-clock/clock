@@ -55,7 +55,11 @@
 
 /* ---- the linked asset (ld -r -b binary; symbols as CMake produces) ---- */
 
-#if defined(CONFIG_CLOCK_GLT_ASSET_SU0303)
+#if defined(CONFIG_CLOCK_GLT_ASSET_SCFEFF)
+extern const uint8_t wp_glb_start[] asm("_binary_scfeff_glb_start");
+extern const uint8_t wp_glb_end[]   asm("_binary_scfeff_glb_end");
+#define WP_GLB_ASSET "scfeff"
+#elif defined(CONFIG_CLOCK_GLT_ASSET_SU0303)
 extern const uint8_t wp_glb_start[] asm("_binary_su0303_glb_start");
 extern const uint8_t wp_glb_end[]   asm("_binary_su0303_glb_end");
 #define WP_GLB_ASSET "su0303"
@@ -73,17 +77,17 @@ extern const uint8_t wp_glb_end[]   asm("_binary_room_glb_end");
 #define WP_BYTES (WP_PX * (int)sizeof(uint16_t))
 
 /* Per-asset quality band for the frame checks: the room's 108 colored
- * triangles give >= 8 distinct RGB565 colors per frame. SU0303's four
- * materials are TEXTURE-bound (baseColorTexture, embedded PNGs decoded
- * at bake): textured faces sample per-pixel texels x flat lambert
+ * triangles give >= 8 distinct RGB565 colors per frame. SU0303's and
+ * SCFEFF's materials are TEXTURE-bound (baseColorTexture, embedded PNGs
+ * decoded at bake): textured faces sample per-pixel texels x flat lambert
  * shade, so a working texture path lifts the frames well above the
  * 3-5 flat grays of the old textureless render — measured 21..30
- * distinct colors per frame over the orbit. >= 16 catches a broken
- * sampler (fallback grays) while leaving headroom for visibility
- * variation. Non-blankness asserted (>= 16 distinct, non-black within
- * the 5..98% band — note the covered pixels now include genuinely
- * BLACK texels, so non-black sits below the geometry coverage). */
-#if defined(CONFIG_CLOCK_GLT_ASSET_SU0303)
+ * distinct colors per frame over the su0303 orbit. >= 16 catches a
+ * broken sampler (fallback grays) while leaving headroom for
+ * visibility variation. Non-blankness asserted (>= 16 distinct,
+ * non-black within the 5..98% band — note the covered pixels can include
+ * genuinely BLACK texels, so non-black sits below the geometry coverage). */
+#if defined(CONFIG_CLOCK_GLT_ASSET_SCFEFF) || defined(CONFIG_CLOCK_GLT_ASSET_SU0303)
 #define WP_MIN_COLORS 16
 #else
 #define WP_MIN_COLORS 8

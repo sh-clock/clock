@@ -8,6 +8,9 @@
 #   make -C scripts/wp_render verify               # PNGs + README -> download/gltf_wallpaper/
 #   make -C scripts/wp_render ASSET=su0303      # same pipeline for SU0303
 #                                                 # -> download/gltf_wallpaper_su0303/
+#   make -C scripts/wp_render ASSET=scfeff     # same pipeline for SCFEFF
+#                                                 # (the brighter test asset)
+#                                                 # -> download/gltf_wallpaper_scfeff/
 #   make -C scripts/wp_render san [ASSET=...]   # ASan+UBSan variant of the SAME
 #                                                 # pipeline: build with
 #                                                 # -fsanitize=address,undefined
@@ -42,7 +45,21 @@ SU0303_REPO  := $(ROOT)/main/assets/su0303.glb
 SU0303_UPLOAD := /home/z/my-project/upload/SU0303.glb
 SU0303_SRC := $(shell test -f $(SU0303_REPO) && echo $(SU0303_REPO) || echo $(SU0303_UPLOAD))
 
-ifeq ($(ASSET),su0303)
+# The SCFEFF (brighter) test asset: same scheme — the repo copy once the
+# scfeff wiring (main/assets/scfeff.glb + the CONFIG_CLOCK_GLT_ASSET_SCFEFF
+# symbol branch in main/gltf_wallpaper.c) has landed; else the /tmp copy of
+# the pristine upload.
+SCFEFF_REPO  := $(ROOT)/main/assets/scfeff.glb
+SCFEFF_UPLOAD := /tmp/scfeff_work/scfeff.glb
+SCFEFF_SRC := $(shell test -f $(SCFEFF_REPO) && echo $(SCFEFF_REPO) || echo $(SCFEFF_UPLOAD))
+
+ifeq ($(ASSET),scfeff)
+GLB         := $(SCFEFF_SRC)
+GLB_BASE    := scfeff.glb
+EXTRA_CFLAGS := -DCONFIG_CLOCK_GLT_ASSET_SCFEFF
+FRAMES      := $(BUILD)/frames_scfeff
+DOWNLOAD    := /home/z/my-project/download/gltf_wallpaper_scfeff
+else ifeq ($(ASSET),su0303)
 GLB         := $(SU0303_SRC)
 GLB_BASE    := su0303.glb
 EXTRA_CFLAGS := -DCONFIG_CLOCK_GLT_ASSET_SU0303
@@ -107,21 +124,27 @@ verify:
 	python3 verify_render.py --asset $(ASSET) --glb $(GLB) \
 	    --frames $(FRAMES) --stats $(FRAMES)/stats.json \
 	    --log $(LOG) --out $(DOWNLOAD) \
-	    $(if $(filter su0303,$(ASSET)),--textures $(BUILD)/su0303_textures.json)
+	    $(if $(filter su0303 scfeff,$(ASSET)),--textures $(BUILD)/$(ASSET)_textures.json)
 
-# su0303: keep the download analysis.json (structure dump from
+# su0303 / scfeff: keep the download analysis.json (structure dump from
 # analyze_glb.py) and the texture inventory (extract_textures.py) that
 # verify_render.py merges into it + the README texture table.
-ifeq ($(ASSET),su0303)
+ifneq ($(filter su0303 scfeff,$(ASSET)),)
 verify: tex-inventory
 .PHONY: tex-inventory
 tex-inventory:
-	python3 extract_textures.py $(GLB) --json $(BUILD)/su0303_textures.json \
+	python3 extract_textures.py $(GLB) --json $(BUILD)/$(ASSET)_textures.json \
 	    > /dev/null
 # keep the raw harness evidence next to the published frames (the
 # previous session's copies would otherwise go stale)
-	cp $(LOG) $(DOWNLOAD)/harness_su0303.log
+	cp $(LOG) $(DOWNLOAD)/harness_$(ASSET).log
 	cp $(FRAMES)/stats.json $(DOWNLOAD)/render_stats.json
+# scfeff: fresh structure dump for verify_render.py's texture merge
+# (su0303 keeps its session-15 analysis.json)
+ifeq ($(ASSET),scfeff)
+	mkdir -p $(DOWNLOAD)
+	python3 analyze_glb.py $(GLB) --json $(DOWNLOAD)/analysis.json > /dev/null
+endif
 endif
 
 clean:
@@ -174,8 +197,8 @@ san: render san-render
 	 done; \
 	 if [ $$ok -eq 1 ]; then echo "san frames byte-identical to plain frames"; \
 	 else echo "san frames DIFFER from plain frames"; exit 1; fi
-	@texargs=""; test -f $(BUILD)/su0303_textures.json && \
-	   texargs="--textures $(BUILD)/su0303_textures.json"; \
+	@texargs=""; test -f $(BUILD)/$(ASSET)_textures.json && \
+	   texargs="--textures $(BUILD)/$(ASSET)_textures.json"; \
 	 python3 verify_render.py --asset $(ASSET) --glb $(GLB) \
 	    --frames $(FRAMES_SAN) --stats $(FRAMES_SAN)/stats.json \
 	    --log $(LOG_SAN) --out $(BUILD)/verify_san_$(ASSET) $$texargs
@@ -190,10 +213,11 @@ fuzz:
 	python3 gen_fuzz_glbs.py --out $(BUILD)/fuzz
 	python3 run_fuzz.py --out $(BUILD)/fuzz
 
-# `stress`: lifecycle stress of the REAL shipped assets (room + su0303):
-# 1000x init/attach/detach under ASan (leak check), 1000x mode flapping
-# ACTIVE/NIGHT_SLEEP/DAY_IDLE (fb canary-clean, night = no render), and
-# a 3 h @ 2 fps long-run (21,600 frames) with byte-exact 20 s orbit
-# periodicity verified against the period prediction.
+# `stress`: lifecycle stress of the REAL shipped assets (room + su0303
+# + scfeff): 1000x init/attach/detach under ASan (leak check), 1000x
+# mode flapping ACTIVE/NIGHT_SLEEP/DAY_IDLE (fb canary-clean, night =
+# no render), and a 3 h @ 2 fps long-run (21,600 frames) with
+# byte-exact 20 s orbit periodicity verified against the period
+# prediction.
 stress:
 	python3 run_fuzz.py --stress --out $(BUILD)/fuzz

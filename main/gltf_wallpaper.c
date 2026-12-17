@@ -103,9 +103,13 @@
 #define CGLTF_IMPLEMENTATION
 #include "cgltf.h"
 
-/* Embedded GLB (CMake EMBED_FILES assets/<asset>.glb): the room scene
- * (default) or the SU0303 test asset, per CLOCK_GLT_ASSET. */
-#if CONFIG_CLOCK_GLT_ASSET_SU0303
+/* Embedded GLB (CMake EMBED_FILES assets/<asset>.glb): the SCFEFF
+ * brighter test asset (default), the SU0303 test asset or the room
+ * scene, per CLOCK_GLT_ASSET. */
+#if CONFIG_CLOCK_GLT_ASSET_SCFEFF
+extern const uint8_t wp_glb_start[] asm("_binary_scfeff_glb_start");
+extern const uint8_t wp_glb_end[]   asm("_binary_scfeff_glb_end");
+#elif CONFIG_CLOCK_GLT_ASSET_SU0303
 extern const uint8_t wp_glb_start[] asm("_binary_su0303_glb_start");
 extern const uint8_t wp_glb_end[]   asm("_binary_su0303_glb_end");
 #else

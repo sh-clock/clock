@@ -30,6 +30,10 @@ Usage (normally via the Makefile):
       --frames build/frames_su0303 --stats build/frames_su0303/stats.json \
       --log build/harness_su0303.log --textures build/su0303_textures.json \
       --out /home/z/my-project/download/gltf_wallpaper_su0303
+  python3 verify_render.py --asset scfeff --glb main/assets/scfeff.glb \
+      --frames build/frames_scfeff --stats build/frames_scfeff/stats.json \
+      --log build/harness_scfeff.log --textures build/scfeff_textures.json \
+      --out /home/z/my-project/download/gltf_wallpaper_scfeff
 """
 import argparse
 import io
@@ -275,7 +279,8 @@ def bake_mirror(glb_path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--asset", required=True, choices=["room", "su0303"])
+    ap.add_argument("--asset", required=True,
+                    choices=["room", "su0303", "scfeff"])
     ap.add_argument("--glb", required=True)
     ap.add_argument("--frames", required=True)
     ap.add_argument("--stats", required=True)
@@ -334,12 +339,13 @@ def main():
         prev = n
     check(mism == 0, "C harness stats match Python recount for all frames")
 
-    # room-frame quality band. SU0303's four materials are texture-bound:
-    # every rendered face samples per-pixel texels x flat lambert shade,
-    # so a working texture path must show real palette variance — the
-    # old textureless render had 3-5 flat grays; >= 16 distinct colors
-    # now separates "sampling works" from "fallback grays leaked".
-    MIN_COLORS = 16 if args.asset == "su0303" else 8
+    # room-frame quality band. SU0303's and SCFEFF's materials are
+    # texture-bound: every rendered face samples per-pixel texels x flat
+    # lambert shade, so a working texture path must show real palette
+    # variance — the old textureless render had 3-5 flat grays; >= 16
+    # distinct colors now separates "sampling works" from "fallback
+    # grays leaked".
+    MIN_COLORS = 16 if args.asset in ("su0303", "scfeff") else 8
     ok = True
     nbs = []
     for i in range(40):
@@ -469,10 +475,11 @@ def main():
         prev = n
 
     is_su = args.asset == "su0303"
+    is_tex = args.asset in ("su0303", "scfeff")   # texture-bound asset
     table = ["| frame | t (s) | cam angle | cam (x,z) | non-black | "
              "distinct colors | mean|d| vs prev | changed px | "
-             "bake-mirror colors |" + (" leaked |" if is_su else ""),
-             "|---|---|---|---|---|---|---|---|---|" + ("---|" if is_su else "")]
+             "bake-mirror colors |" + (" leaked |" if is_tex else ""),
+             "|---|---|---|---|---|---|---|---|---|" + ("---|" if is_tex else "")]
     for row in st["frames"]:
         n = row["name"].replace(".ppm", "")
         i = int(row["name"][6:10]) if n.startswith("frame_") else None
@@ -495,7 +502,7 @@ def main():
         cells += [f"{nb:.1f}%", f"{dc}",
                   "n/a" if md is None else f"{md:.2f}",
                   "n/a" if cp is None else f"{cp:.1f}%", f"{bm}"]
-        if is_su:
+        if is_tex:
             # night_standby is all black, active_return == frame_0026:
             # neither can leak (0; night has no non-black pixels at all)
             cells += [str(leaks.get(n, 0))]
@@ -506,9 +513,9 @@ def main():
     md_lo, md_hi = min(mds), max(mds)
     cp_lo, cp_hi = min(cps), max(cps)
 
-    # ---- su0303 texture sections (room README unchanged) --------------
+    # ---- su0303/scfeff texture sections (room README unchanged) ------
     tex_section = ""
-    if is_su:
+    if is_tex:
         inv = {}
         if args.textures and os.path.isfile(args.textures):
             inv = {row["source_image"]: row for row in
@@ -536,7 +543,12 @@ def main():
                 f"{t['distinct_texel_colors']} | {flt}, {ws}/{wt} | "
                 f"{t['users']} |")
         live_kb = (cache_total + 40960 + 49152 + 48000) / 1024.0
-        tex_section = f"""
+        dlo = min(len(np.unique(frames[f'frame_{i:04d}']))
+                  for i in range(40))
+        dhi = max(len(np.unique(frames[f'frame_{i:04d}']))
+                  for i in range(40))
+        if is_su:
+            tex_section = f"""
 ## Texture cache (decoded ONCE at bake by stb_image, PSRAM RGB565)
 
 The four material PNGs are decoded once in `gltf_wallpaper_init()`
@@ -571,25 +583,87 @@ accumulators, REPEAT wrap, nearest texel, texel x flat lambert shade).
   pass — materials 0/2 are glTF alphaMode BLEND and render their RGB;
   tex_2 is 87.7% pure-transparent black texels, hence the drop in the
   non-black ratio vs the old flat-gray render while distinct colors
-  jump 3-5 -> {min(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}"
-  f"-{max(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}).
+  jump 3-5 -> {dlo}-{dhi}).
+"""
+        else:   # scfeff
+            live8 = 100.0 * live_kb / 8192.0
+            live32 = 100.0 * live_kb / 32768.0
+            cov_lo = nbs_min / 100.0 * 24000
+            cov_hi = nbs_max / 100.0 * 24000
+            cov_avg = nbs_avg / 100.0 * 24000
+            tex_section = f"""
+## Texture cache (decoded ONCE at bake by stb_image, PSRAM RGB565)
+
+All nine material PNGs are decoded once in `gltf_wallpaper_init()`
+(main/gltf_tex.c: vendored stb_image v2.34, `STBI_ONLY_PNG`,
+PSRAM-first allocations) into an RGB565 texture cache; the rasterizer
+samples them per pixel (barycentric UV from the exact int64 edge
+accumulators, REPEAT wrap, nearest texel, texel x flat lambert shade).
+
+{chr(10).join(tex_rows)}
+
+- **RAM budget (live, PSRAM-first):** texture cache **{cache_total:,}
+  bytes** ({live_kb:.0f} KB — 9 textures, 2.29x SU0303's 458,752 B
+  cache) + baked tris (512 x 80 B) 40,960 + draw scratch (512 x 96 B)
+  49,152 + framebuffer 48,000 = **{live_kb:.1f} KB**:
+  **{live8:.1f}% of the 8 MB octal PSRAM (s3hw N16R8)** and
+  **{live32:.1f}% of the 32 MB PSRAM (p4 N32R32)**, alongside the
+  existing bake arrays (all transient parse arrays are freed after the
+  bake; stb's decode buffers too). No texture exceeded the 2 MB RGBA
+  cap — none was downsampled (the cap keeps a max 256x256 integer
+  box-average if one ever does, logged at boot).
+- **CPU cost:** the untextured S15 measurement was ~2.5-6 ms/frame on
+  the S3 @ 240 MHz; the textured fill adds per covered pixel one
+  PSRAM texel read (cache-line friendly, 32 B = 16 RGB565 texels) plus
+  ~6 int64->float conversions, 3 multiplies and a RGB565 repack
+  (~15-25 cycles on the LX7). SCFEFF covers {nbs_min:.1f}-{nbs_max:.1f}%
+  of the 24000-pixel frame ({cov_lo / 1000:.1f}k-{cov_hi / 1000:.1f}k
+  px, avg {cov_avg / 1000:.1f}k — nearly all texture texels are opaque
+  here, unlike SU0303's 87.7%-transparent tex_2), so the textured
+  overhead at the same per-pixel cost model as SU0303's 2-5 ms at
+  2.4-3.1k px (0.8-1.6 us/px incl. worst-case PSRAM misses) is
+  roughly **{cov_lo * 0.0008:.0f}-{cov_hi * 0.0016:.0f} ms/frame**;
+  at the wallpaper's fixed 2 fps (500 ms/frame budget) that is well
+  within budget (room.glb is untextured: 0 extra).
+- **Accuracy notes:** affine (screen-space) UV interpolation — no
+  perspective correction (PSX-style mapping, like the geometry itself);
+  nearest-neighbor sampling only — the SCFEFF samplers declare LINEAR
+  (9729) magFilter, this rasterizer samples NEAREST regardless (no
+  bilinear on this CPU; documented limit); alpha ignored (opaque
+  wallpaper pass — material 2 is glTF alphaMode BLEND and renders its
+  RGB; its texture is 90.4% opaque so the non-black ratio tracks the
+  geometry coverage closely). Distinct colors run {dlo}-{dhi} per
+  frame (the old textureless render had 3-5 flat grays).
 """
 
-    band_line = (
-        f"- SU0303 frames: distinct colors >= {MIN_COLORS} (measured "
-        f"**{min(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}"
-        f"..{max(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}"
-        f"**, was 3-5 flat grays textureless) and non-black 5..98% "
-        f"(measured range: **{nbs_min:.1f}%..{nbs_max:.1f}% non-black, "
-        f"avg {nbs_avg:.1f}%**; covered pixels include genuinely BLACK "
-        f"texels — tex_2 is 87.7% transparent-black, tex_0 16.9%)." if is_su
-        else
-        f"- Room frames: distinct colors >= 8 and non-black 5..98% (measured\n"
-        f"  range: **{nbs_min:.1f}%..{nbs_max:.1f}% non-black, avg "
-        f"{nbs_avg:.1f}%**).")
-    # semantic-anchor bullet: the room wording is byte-stable (room
-    # README regression); su0303 documents the texture-aware mirror.
     if is_su:
+        band = (
+            f"- SU0303 frames: distinct colors >= {MIN_COLORS} (measured "
+            f"**{min(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}"
+            f"..{max(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}"
+            f"**, was 3-5 flat grays textureless) and non-black 5..98% "
+            f"(measured range: **{nbs_min:.1f}%..{nbs_max:.1f}% non-black, "
+            f"avg {nbs_avg:.1f}%**; covered pixels include genuinely BLACK "
+            f"texels — tex_2 is 87.7% transparent-black, tex_0 16.9%).")
+    elif args.asset == "scfeff":
+        band = (
+            f"- SCFEFF frames: distinct colors >= {MIN_COLORS} (measured "
+            f"**{min(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}"
+            f"..{max(len(np.unique(frames[f'frame_{i:04d}'])) for i in range(40))}"
+            f"**, was 3-5 flat grays textureless) and non-black 5..98% "
+            f"(measured range: **{nbs_min:.1f}%..{nbs_max:.1f}% non-black, "
+            f"avg {nbs_avg:.1f}%** — the textures are 90-100% opaque, so "
+            f"non-black tracks the geometry coverage; only tex_2 has "
+            f"9.6% black texels).")
+    else:
+        band = (
+            f"- Room frames: distinct colors >= 8 and non-black 5..98% "
+            f"(measured\n  range: **{nbs_min:.1f}%..{nbs_max:.1f}% non-black, "
+            f"avg {nbs_avg:.1f}%**).")
+    band_line = band
+    # semantic-anchor bullet: the room wording is byte-stable (room
+    # README regression); su0303/scfeff document the texture-aware mirror.
+    if is_tex:
         anchor_bullet = f"""- Semantic anchor (bake mirror): an independent Python re-computation of
   the bake math (per-face normals + flat lambert from the GLB's own
   data, float32 like the C code; textured prims predict texel x shade
@@ -679,11 +753,11 @@ mode-change captures. Camera (x, z) at eye height 1.6 m:
 
 ```bash
 cd /home/z/my-project/repos/clock
-make -C scripts/wp_render{" ASSET=su0303" if args.asset == "su0303" else ""}   # build + render + verify + publish
+make -C scripts/wp_render{" ASSET=" + args.asset if args.asset != "room" else ""}   # build + render + verify + publish
 # or step by step:
 make -C scripts/wp_render wp_render_harness   # compile only
-make -C scripts/wp_render{" ASSET=su0303 " if args.asset == "su0303" else " "}render     # frames -> build/frames/*.ppm
-make -C scripts/wp_render{" ASSET=su0303" if args.asset == "su0303" else ""} verify     # PNGs + README -> this directory
+make -C scripts/wp_render{" ASSET=" + args.asset + " " if args.asset != "room" else " "}render     # frames -> build/frames/*.ppm
+make -C scripts/wp_render{" ASSET=" + args.asset if args.asset != "room" else ""} verify     # PNGs + README -> this directory
 ```
 
 The harness compiles the REAL `main/gltf_wallpaper.c` unmodified
@@ -705,18 +779,19 @@ asset is asserted).
         readme += "```\n\n"
 
     with open(os.path.join(args.out, "README.md"), "w") as f:
-        if args.asset == "su0303":
+        if is_tex:
             notes = open(os.path.join(os.path.dirname(
-                os.path.abspath(__file__)), "su0303_notes.md")).read()
+                os.path.abspath(__file__)),
+                f"{args.asset}_notes.md")).read()
             readme = readme.replace(
-                "# glTF wallpaper — su0303 render proof (host harness)\n",
-                notes)
+                f"# glTF wallpaper — {args.asset} render proof "
+                f"(host harness)\n", notes)
         f.write(readme)
 
-    # su0303: keep analysis.json (the analyze_glb.py structure dump,
-    # regenerated by the Makefile) fresh with the texture inventory the
-    # wallpaper now binds at bake time.
-    if args.asset == "su0303":
+    # su0303/scfeff: keep analysis.json (the analyze_glb.py structure
+    # dump, regenerated by the Makefile) fresh with the texture
+    # inventory the wallpaper now binds at bake time.
+    if is_tex:
         inv = {}
         if args.textures and os.path.isfile(args.textures):
             inv = {row["source_image"]: row for row in

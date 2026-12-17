@@ -1029,3 +1029,46 @@ AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.
 6. Hygiene: host harness binary untracked (policy: sources only).
 Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS + PARALLEL
 AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.
+
+## Session 18 (2026-12-17) — SCFEFF.glb (brighter test asset) IS THE DEFAULT WALLPAPER; P4 N32R32 config corrected; snapshot_s18 PASS
+
+1. NEW TEST ASSET (user: "brighter, easier to see if written properly"):
+   upload/SCFEFF.glb (1,175,648 B; ipd2gltf Silent-Hill converter like
+   su0303) — 5 meshes/14 prims/570 tris (cap 512 → keeps 512, 97.7%
+   world-area coverage vs su0303's 72.5%, ALL 9 materials survive),
+   9 embedded PNG textures (7x256x256 + 2x128x256), LINEAR samplers
+   (rasterizer samples nearest — documented), no COLOR_0, identity
+   transforms, 58.5 m off-frame → scene-fit scale 0.26947.
+2. WIRED AS DEFAULT: Kconfig 3-way choice (room/su0303/scfeff, default
+   SCFEFF), CMake EMBED conditional, gltf_wallpaper.c symbol chain,
+   sdkconfig.s3/s3hw/p4 pins. Builds rc=0: p4 2,402,624 B (43% factory
+   headroom), s3hw 2,066,032 B (51%), s3 2,092,848 B (50%) — scfeff.glb.S
+   embed proven via map file symbol span = exactly 1,175,648 B.
+3. BRIGHTNESS QUANTIFIED (the user's claim, proven): texture palette luma
+   40.47 vs su0303's 17.27 (2.34x); rendered frames mean luma 14.21 vs
+   0.84 (16.83x = coverage 4.42x x texel brightness 3.81x); 56-68
+   distinct colors/frame; 50.7% non-black. Honest caveat (VLM agrees):
+   brighter by every measure but not daylight-bright (p95 42.8/255) —
+   asset content under the fixed lighting model, 0 leaked pixels.
+4. STRESS: fuzz 43/43 (x2), stress now 12/12 (8 prior + 4 scfeff cases:
+   1000x lifecycle ASan leak-free, 3000x flap, 5x40 timeline
+   byte-identical, 21,600-frame longrun), determinism 42/42 PPMs
+   byte-identical across independent runs (two agents, same result).
+   Regressions: room 135/135, su0303 134/134, scfeff 134/134 — all
+   independently rerun by the lead this session.
+5. SNAPSHOT (user: "so I can identify if you have succeeded"):
+   download/snapshot_s18/ — VERDICT PASS 13/13 criteria. master_snapshot
+   (before/after identical-exposure pair, no normalization), luma
+   histogram, 5 VLM verdicts all pixel-cross-checked (0 refuted; VLM
+   describes paneled walls, checkered floor, stairs), 4 UI composites.
+6. P4 N32R32 CORRECTED: flash was pinned 16MB (half the 32MB chip) — now
+   CONFIG_ESPTOOLPY_FLASHSIZE_32MB + kconfgen-derived 32-bit flash
+   addressing. PSRAM verified correct: HEX is the only+default P4 mode,
+   200M, size auto-detected at boot (no size symbol exists in IDF
+   6.1.1), ECC off, no IGNORE_NOTFOUND. Partition table unchanged:
+   15.12 MiB used of 32 MB (47.3%).
+7. Hygiene: stale header doc line fixed; verify_render.py latent bug
+   fixed (old su0303 README had f-string garbage); fuzz/stress JSONs +
+   brightness evidence in download/gltf_wallpaper_scfeff/.
+Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS + PARALLEL
+AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.

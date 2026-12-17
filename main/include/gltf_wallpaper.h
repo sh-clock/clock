@@ -5,7 +5,7 @@
  * background per the spec).
  *
  * Data flow: the Kconfig-selected GLB (CLOCK_GLT_ASSET: the generated
- * room scene, or the SU0303 test asset — see main/gltf_wallpaper.c for
+ * room scene, or the selected test asset (scfeff default) — see main/gltf_wallpaper.c for
  * its documented triangle-cap limitation) is embedded into the
  * firmware image (CMake EMBED_FILES) as _binary_<asset>_glb_* and
  * parsed once by gltf_wallpaper_init() into flat lambert-shaded
