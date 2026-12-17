@@ -6,6 +6,7 @@
  */
 
 #include <lvgl.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,6 +14,11 @@ extern "C" {
 
 void ui_clock_face_init(void);
 void ui_clock_face_tick(void);
+
+/* The wallpaper setting (local UI DISPLAY section): build_face() gates
+ * the glTF render pipeline on it. Public so the settings screen and
+ * the host harness read back the SAME value build_face() consults. */
+bool ui_clock_face_wallpaper_wanted(void);
 
 /* View switcher (GT911 touch/sim swipe driven): cycle
  * clock face -> calendar -> settings -> clock face. Callers outside

@@ -74,6 +74,10 @@ static esp_err_t boot(void)
     sensors_hw_init();
 #endif
     ESP_RETURN_ON_ERROR(display_init(), TAG, "display");
+    /* User brightness (settings restored by clock_app_init above): the
+     * panel init leaves the backlight at full; apply the saved percent
+     * now. The power paths re-apply it on every screen on/off. */
+    display_backlight_user();
     /* ui_clock_face_init() rebuilds the face screen (lv_obj_del /
      * lv_obj_create / lv_scr_load in build_face()) while the LVGL pump
      * is ALREADY running (esp_lvgl_port's task on P4 hw, the manual

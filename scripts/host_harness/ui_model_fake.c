@@ -13,6 +13,8 @@
 #include "pps_time.h"
 #include "sensor_hal.h"
 #include "ui_theme.h"
+#include "alarm_engine.h"
+#include "display.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -20,7 +22,24 @@
 
 /* ---- the app object ---- */
 
-static clock_app_t g_app;
+/* Settings seeded with the REAL defaults (clock_settings_defaults in
+ * clock_app.c, which is not compiled into the host harness): the
+ * settings screen must snap with the values a first-boot device
+ * shows (22:00 / 07:00 / 5 lx / override on / 60% / 120 s / 10 min /
+ * wallpaper on / 100%), not zeroes. */
+static clock_app_t g_app = {
+    .settings = {
+        .night_start_hh = 22, .night_start_mm = 0,
+        .day_start_hh = 7, .day_start_mm = 0,
+        .night_lux_threshold = 5,
+        .alarm_override_schedule = true,
+        .alarm_volume_max = 60,
+        .alarm_ramp_seconds = 120,
+        .absence_timeout_min = 10,
+        .wallpaper_on = true,
+        .display_brightness = 100,
+    },
+};
 
 clock_app_t *clock_app(void)
 {
@@ -101,6 +120,22 @@ void clock_settings_load(clock_settings_t *out)
 void clock_settings_store(const clock_settings_t *in)
 {
     g_app.settings = *in;
+}
+
+/* ---- display backlight stub: the harness has no LEDC PWM; record the
+ * last percent the settings screen pushed so the harness can prove the
+ * UI -> executor wiring (display.c's real path drives the LEDC duty). */
+
+static int s_backlight_pct = 100;
+
+void display_set_backlight(uint8_t pct)
+{
+    s_backlight_pct = pct;
+}
+
+int harness_backlight_pct(void)
+{
+    return s_backlight_pct;
 }
 
 /* ---- power modes ---- */
@@ -191,6 +226,89 @@ void harness_set_fake_cal(void)
     size_t n = sizeof(g_fake_cal) / sizeof(g_fake_cal[0]);
     memcpy(g_app.row_cache.cal_buckets, g_fake_cal, n * sizeof(clock_cal_bucket_t));
     g_app.row_cache.cal_bucket_count = n;
+}
+
+/* ---- fake alarm rows (what the settings per-alarm picker reads via
+ * clock_row_cache_alarms): two weekly + one require_exit once-alarm,
+ * the shape the phone app syncs. */
+
+static const clock_alarm_t g_fake_alarms[] = {
+    { .id = "alm:11111111-1111-4111-8111-111111111111",
+      .kind = CLOCK_ALARM_WEEKLY, .days = 0x1F, .hh = 7, .mm = 0,
+      .label = "Weekday wake", .enabled = true },
+    { .id = "alm:22222222-2222-4222-8222-222222222222",
+      .kind = CLOCK_ALARM_WEEKLY, .days = 0x40, .hh = 9, .mm = 30,
+      .label = "Weekend run", .enabled = true },
+    { .id = "alm:33333333-3333-4333-8333-333333333333",
+      .kind = CLOCK_ALARM_ONCE, .date_packed = (26u << 9) | (12u << 5) | 25u,
+      .hh = 6, .mm = 45, .label = "Flight", .enabled = true,
+      .require_exit = true },
+};
+
+void harness_set_fake_alarms(void)
+{
+    size_t n = sizeof(g_fake_alarms) / sizeof(g_fake_alarms[0]);
+    memcpy(g_app.row_cache.alarms, g_fake_alarms, n * sizeof(clock_alarm_t));
+    g_app.row_cache.alarm_count = n;
+}
+
+/* ---- alarm_opts fake (the REAL one persists per-alarm records in
+ * NVS, alarm_state.c; the host harness keeps them in memory — enough
+ * to prove the UI -> record wiring end-to-end on the host). ---- */
+
+#define FAKE_OPTS_MAX 16
+
+static struct {
+    char        id[48];
+    alarm_opts_t o;
+    bool        used;
+} g_opts[FAKE_OPTS_MAX];
+
+static int opts_slot(const char *id, bool create)
+{
+    int free_i = -1;
+    for (int i = 0; i < FAKE_OPTS_MAX; i++) {
+        if (g_opts[i].used && strcmp(g_opts[i].id, id) == 0) {
+            return i;
+        }
+        if (!g_opts[i].used && free_i < 0) {
+            free_i = i;
+        }
+    }
+    if (create && free_i >= 0) {
+        snprintf(g_opts[free_i].id, sizeof(g_opts[free_i].id), "%s", id);
+        g_opts[free_i].used = true;
+        return free_i;
+    }
+    return -1;
+}
+
+bool alarm_opts_load(const char *alm_id, alarm_opts_t *out)
+{
+    int i = opts_slot(alm_id, false);
+    if (i < 0 || !(g_opts[i].o.flags & ALARM_OPT_ARMED)) {
+        return false;
+    }
+    if (out) {
+        *out = g_opts[i].o;
+    }
+    return true;
+}
+
+void alarm_opts_store(const char *alm_id, const alarm_opts_t *o)
+{
+    int i = opts_slot(alm_id, true);
+    if (i >= 0) {
+        g_opts[i].o = *o;
+    }
+}
+
+void alarm_opts_clear(const char *alm_id)
+{
+    int i = opts_slot(alm_id, false);
+    if (i >= 0) {
+        g_opts[i].used = false;
+    }
 }
 
 /* ---- alarm engine stubs for the harness (ui banner binds these) ---- */

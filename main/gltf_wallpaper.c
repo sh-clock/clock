@@ -125,6 +125,14 @@ static const char *TAG = "gltf_wp";
 #define WP_CAM_R        1.25f   /* orbit radius, m */
 #define WP_CAM_Y        1.60f   /* eye height, m */
 #define WP_TGT_Y        0.62f   /* look-at height, m */
+/* Scene-fit also engages for absurd scene EXTENTS (not just when the
+ * look-at point is outside the bounds): the rasterizer's 16.16 int64
+ * products are audited safe for screen sizes up to ~9000 px; a scene
+ * half-extent > 8 m projects focal*(8 m)/0.05 m ~ 24000 px from the
+ * near plane and overflows the edge accumulators (fuzz case b6:
+ * +-1e20 vertices with the look-at INSIDE the bounds — the old d2-only
+ * trigger never fired). Post-fit the extent is 1 m, well inside. */
+#define WP_FIT_MAX_EXTENT 8.0f
 #define WP_FOV_DEG      68.0f   /* vertical FOV */
 #define WP_ORBIT_US     20000000LL   /* one revolution per 20 s */
 #define WP_AMBIENT      0.45f
@@ -212,6 +220,18 @@ static void *wp_alloc(size_t n)
 
 static uint16_t wp_rgb565(float r, float g, float b)
 {
+    /* Clamp to [0,1] first (NaN -> 0): a malformed COLOR_0 /
+     * baseColorFactor value (NaN or 1e30) would otherwise hit the
+     * (int)(x*255+0.5) cast out of int range — UB (UBSan
+     * float-cast-overflow, fuzz cases b3/b4). Value-identical for
+     * every legal input: in-range colors unchanged, >1 clamps to the
+     * same 255 the old post-cast clamp produced, negatives to 0. */
+    if (!(r >= 0.0f)) { r = 0.0f; }
+    if (!(g >= 0.0f)) { g = 0.0f; }
+    if (!(b >= 0.0f)) { b = 0.0f; }
+    if (r > 1.0f) { r = 1.0f; }
+    if (g > 1.0f) { g = 1.0f; }
+    if (b > 1.0f) { b = 1.0f; }
     int ri = (int)(r * 255.0f + 0.5f);
     int gi = (int)(g * 255.0f + 0.5f);
     int bi = (int)(b * 255.0f + 0.5f);
@@ -245,23 +265,35 @@ static const cgltf_accessor *wp_find_attr(const cgltf_primitive *pr,
  * instead of wrapping — invisible, and it can never index OOB). */
 static int wp_texel(float t, int n, int mode)
 {
-    int i;
+    /* Clamp the texel-index product into int range BEFORE the cast: a
+     * huge-but-finite UV (1e30 parses fine, isfinite passes) would hit
+     * (int)(t*n) out of int range — UB (UBSan float-cast-overflow,
+     * fuzz case b5). REPEAT/MIRROR wrap first (bounded math), then the
+     * shared product clamp; CLAMP goes straight to the clamp. The final
+     * index clamps below are unchanged. */
+    float tt;
     switch (mode) {
     case WP_WRAP_CLAMP:
-        i = (int)(t * (float)n);
+        tt = t;
         break;
     case WP_WRAP_MIRROR:
-        t = t - 2.0f * floorf(t * 0.5f);        /* -> [0, 2) */
-        if (t > 1.0f) {
-            t = 2.0f - t;                      /* -> [0, 1) */
+        tt = t - 2.0f * floorf(t * 0.5f);       /* -> [0, 2) */
+        if (tt > 1.0f) {
+            tt = 2.0f - tt;                     /* -> [0, 1] */
         }
-        i = (int)(t * (float)n);
         break;
     default:                                    /* REPEAT */
-        t = t - floorf(t);
-        i = (int)(t * (float)n);
+        tt = t - floorf(t);
         break;
     }
+    float x = tt * (float)n;
+    if (!(x >= -2147483000.0f)) {               /* NaN or very negative */
+        x = -2147483000.0f;
+    }
+    if (x > 2147483000.0f) {
+        x = 2147483000.0f;
+    }
+    int i = (int)x;
     if (i < 0) {
         i = 0;
     }
@@ -380,7 +412,17 @@ static bool wp_seen(const cgltf_node *node)
     for (int i = 0; i < s_dfs_n; i++) {
         if (s_dfs_seen[i] == node) { return true; }
     }
-    if (s_dfs_n < WP_SEEN_MAX) { s_dfs_seen[s_dfs_n++] = node; }
+    if (s_dfs_n < WP_SEEN_MAX) {
+        s_dfs_seen[s_dfs_n++] = node;
+    } else {
+        /* Past the cap the node can no longer be deduped: treat it as
+         * seen (the documented "safe stop"), NOT as new. Returning
+         * false here made the traversal continue without protection —
+         * a cycle or a re-shared subtree past the 1024th node then
+         * recursed forever (fuzz case c2: watchdog hang) or revisited
+         * nodes exponentially. */
+        return true;
+    }
     return false;
 }
 
@@ -435,6 +477,32 @@ static bool wp_bake_scene(void)
         return false;
     }
 
+    /* Hostile-asset gate (fuzz cases g1-g3, h2, l1): cgltf only hands
+     * out RAW pointers into the BIN chunk (bufferView->buffer->data +
+     * offset); nothing below cgltf_validate checks that a bufferView,
+     * accessor, or image view actually fits its buffer. Without this
+     * gate every out-of-range offset is an OOB read (ASan
+     * global-buffer-overflow). The bufferView pre-check runs BEFORE
+     * cgltf_validate because validate's sparse/index scans read
+     * bufferView CONTENTS, so the views must be proven in-buffer
+     * first. */
+    for (cgltf_size i = 0; i < g->buffer_views_count; i++) {
+        const cgltf_buffer_view *bv = &g->buffer_views[i];
+        if (bv->buffer &&
+            (bv->offset > bv->buffer->size ||
+             bv->size > bv->buffer->size - bv->offset)) {
+            ESP_LOGE(TAG, "bufferView %u out of range of its buffer",
+                     (unsigned)i);
+            cgltf_free(g);
+            return false;
+        }
+    }
+    if (cgltf_validate(g) != cgltf_result_success) {
+        ESP_LOGE(TAG, "cgltf_validate failed (malformed GLB)");
+        cgltf_free(g);
+        return false;
+    }
+
     const cgltf_scene *sc = g->scene ? g->scene
                           : (g->scenes_count ? &g->scenes[0] : NULL);
     if (!sc) {
@@ -478,11 +546,20 @@ static bool wp_bake_scene(void)
             }
             const cgltf_accessor *pa =
                 wp_find_attr(pr, cgltf_attribute_type_position);
-            if (!pa) {
+            /* glTF: POSITION is VEC3; anything else cannot be read
+             * into 3 floats (cgltf would leave components
+             * uninitialized). Skip the primitive like a missing one. */
+            if (!pa || pa->type != cgltf_type_vec3) {
                 continue;
             }
             nverts += pa->count;
-            nidx += pr->indices ? pr->indices->count : 3 * pa->count;
+            /* Non-indexed triangles: the vertex stream IS the index
+             * stream — pa->count vertices == pa->count implicit indices
+             * (0..count-1), NOT 3*count. The old 3*count over-count made
+             * the per-index bounds check below reject EVERY non-indexed
+             * primitive ("index N >= N vertices", fuzz case k512) — and
+             * before session 16 it OOB-read the arrays instead. */
+            nidx += pr->indices ? pr->indices->count : pa->count;
         }
     }
     if (nidx == 0 || nverts == 0) {
@@ -539,8 +616,20 @@ static bool wp_bake_scene(void)
                     wp_find_attr(pr, cgltf_attribute_type_color);
                 const cgltf_accessor *ua =
                     wp_find_attr(pr, cgltf_attribute_type_texcoord);
-                if (!pa) {
+                /* POSITION must be VEC3 (see pass 1); a COLOR_0 that is
+                 * not VEC3/VEC4 cannot fill 3 floats (uninitialized
+                 * channel otherwise, fuzz case l4) — use the flat
+                 * fallback; a TEXCOORD_0 that is not VEC2 likewise
+                 * (fuzz case l3) — wp_bind_texture falls back below. */
+                if (!pa || pa->type != cgltf_type_vec3) {
                     continue;
+                }
+                if (ca && ca->type != cgltf_type_vec3 &&
+                    ca->type != cgltf_type_vec4) {
+                    ca = NULL;
+                }
+                if (ua && ua->type != cgltf_type_vec2) {
+                    ua = NULL;
                 }
                 bool em = pr->material &&
                     (pr->material->emissive_factor[0] > 0.01f ||
@@ -577,6 +666,18 @@ static bool wp_bake_scene(void)
                 if (!cgltf_accessor_read_float(pa, v, p, 3)) {
                     goto read_fail;
                 }
+                /* Non-finite POSITION (NaN/Inf parses fine as float
+                 * bits): reject the asset. Downstream it poisons the
+                 * clip lerp's int64 math (llrintf(NaN) -> LLONG_MIN ->
+                 * signed overflow, UBSan, fuzz case b1/b2) and the
+                 * qsort comparator's strict weak ordering (NaN areas).
+                 * Same policy as unreadable positions: clean refusal. */
+                if (!isfinite(p[0]) || !isfinite(p[1]) ||
+                    !isfinite(p[2])) {
+                    ESP_LOGE(TAG, "corrupt GLB: non-finite POSITION at "
+                             "vertex %u", (unsigned)v);
+                    goto read_fail;
+                }
                 /* column-major world matrix (cgltf) */
                 pos[vi * 3 + 0] = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
                 pos[vi * 3 + 1] = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
@@ -604,7 +705,9 @@ static bool wp_bake_scene(void)
                 vi++;
             }
 
-            size_t n = pr->indices ? pr->indices->count : 3 * pa->count;
+            /* glTF: non-indexed = the implicit index stream 0..count-1
+             * (see the pass-1 comment). */
+            size_t n = pr->indices ? pr->indices->count : pa->count;
             for (size_t k = 0; k < n; k++) {
                 uint32_t local = pr->indices
                     ? (uint32_t)cgltf_accessor_read_index(pr->indices, k)
@@ -670,12 +773,13 @@ static bool wp_bake_scene(void)
             else if (look[a] > bmax[a]) { d = look[a] - bmax[a]; }
             d2 += d * d;
         }
-        if (d2 > WP_CAM_R * WP_CAM_R) {
-            float half = bmax[0] - bmin[0];
-            for (int a = 1; a < 3; a++) {
-                if (bmax[a] - bmin[a] > half) { half = bmax[a] - bmin[a]; }
-            }
-            half *= 0.5f;
+        /* Largest half-extent (drives both fit triggers below). */
+        float half = bmax[0] - bmin[0];
+        for (int a = 1; a < 3; a++) {
+            if (bmax[a] - bmin[a] > half) { half = bmax[a] - bmin[a]; }
+        }
+        half *= 0.5f;
+        if (d2 > WP_CAM_R * WP_CAM_R || half > WP_FIT_MAX_EXTENT) {
             if (half > 1e-9f) {
                 float s = 1.0f / half;
                 for (size_t v = 0; v < nverts; v++) {
@@ -1098,10 +1202,14 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
         int64_t dx20 = d->x[0] - d->x[2], dy20 = d->y[0] - d->y[2];
         /* Per-PIXEL steps: one pixel is WP_FX_ONE in fixed units, and the
          * edge functions are fixed^2 products, so each pixel step moves
-         * E by (delta << WP_FX_SHIFT), not by the raw fixed delta. */
-        int64_t stepx01 = dy01 << WP_FX_SHIFT, stepy01 = dx01 << WP_FX_SHIFT;
-        int64_t stepx12 = dy12 << WP_FX_SHIFT, stepy12 = dx12 << WP_FX_SHIFT;
-        int64_t stepx20 = dy20 << WP_FX_SHIFT, stepy20 = dx20 << WP_FX_SHIFT;
+         * E by (delta << WP_FX_SHIFT), not by the raw fixed delta.
+         * Written as * WP_FX_ONE, not << WP_FX_SHIFT: the deltas are
+         * signed, and a left shift of a NEGATIVE value is UB (UBSan
+         * aborts the frame on it — found by the wp_render sanitizer
+         * build on room.glb frame 0). Same value, defined behavior. */
+        int64_t stepx01 = dy01 * WP_FX_ONE, stepy01 = dx01 * WP_FX_ONE;
+        int64_t stepx12 = dy12 * WP_FX_ONE, stepy12 = dx12 * WP_FX_ONE;
+        int64_t stepx20 = dy20 * WP_FX_ONE, stepy20 = dx20 * WP_FX_ONE;
         int64_t px = (int64_t)x0 << WP_FX_SHIFT;
         int64_t py = (int64_t)y0 << WP_FX_SHIFT;
         int64_t e01 = dx01 * (py - d->y[0]) - dy01 * (px - d->x[0]);

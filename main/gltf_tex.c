@@ -72,12 +72,16 @@ static void *wp_tex_malloc(size_t n)
 }
 
 /* stb realloc semantics: keep the old block untouched and return NULL
- * on failure (stb then aborts the decode gracefully). */
+ * on failure (stb then aborts the decode gracefully). stb also uses
+ * this as its FIRST allocation (p == NULL, old_n == 0) — memcpy(NULL)
+ * is UB even for size 0 (UBSan flags it), so the copy is guarded. */
 static void *wp_tex_realloc_sized(void *p, size_t old_n, size_t new_n)
 {
     void *q = wp_tex_malloc(new_n);
     if (q) {
-        memcpy(q, p, old_n < new_n ? old_n : new_n);
+        if (old_n != 0) {
+            memcpy(q, p, old_n < new_n ? old_n : new_n);
+        }
         free(p);
     }
     return q;

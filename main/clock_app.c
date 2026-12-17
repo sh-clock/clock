@@ -48,6 +48,8 @@ void clock_settings_defaults(clock_settings_t *s)
     s->alarm_volume_max = CONFIG_CLOCK_ALARM_VOLUME_MAX;
     s->alarm_ramp_seconds = CONFIG_CLOCK_ALARM_RAMP_SECONDS;
     s->absence_timeout_min = CONFIG_CLOCK_ABSENCE_TIMEOUT_MIN;
+    s->wallpaper_on = true;
+    s->display_brightness = 100;
 }
 
 static clock_app_t g_app;

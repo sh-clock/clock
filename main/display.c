@@ -20,8 +20,29 @@
 #include "display.h"
 #include "sim_hw.h"
 #include "gt911.h"
+#include "clock_app.h"
 
 static const char *TAG = "display";
+
+/* User brightness (local UI DISPLAY section, settings NVS): the
+ * screen-on power paths re-apply the SAVED percent instead of a
+ * hardcoded 100, so a dimmed clock stays dimmed across mode changes.
+ * Zero (a corrupt/absent record) reads as full — the slider floor is
+ * 10 %, 0 never comes from the UI. */
+static uint8_t backlight_user_pct(void)
+{
+    clock_settings_t s;
+    clock_settings_load(&s);
+    return (s.display_brightness >= 10 && s.display_brightness <= 100)
+               ? s.display_brightness
+               : 100;
+}
+
+/* Re-apply the user brightness right now (boot + screen-on paths). */
+void display_backlight_user(void)
+{
+    display_set_backlight(backlight_user_pct());
+}
 
 /* LVGL is not thread-safe: every LVGL call outside the pump task itself
  * must hold display_lock(). It is the public API for the ui_tick /
@@ -115,6 +136,12 @@ void display_set_backlight(uint8_t pct)
 void display_power(bool on)
 {
     display_p4_power(on);
+    /* The .inc on-path hardcodes 100; re-apply the user brightness
+     * (DISPLAY section) on top so a dimmed clock stays dimmed across
+     * screen on/off cycles. */
+    if (on) {
+        display_backlight_user();
+    }
 }
 
 #elif CONFIG_IDF_TARGET_ESP32S3 && !CONFIG_CLOCK_SENSOR_SIM
@@ -138,6 +165,11 @@ void display_set_backlight(uint8_t pct)
 void display_power(bool on)
 {
     display_s3_power(on);
+    /* Same as the P4 path: the .inc on-path hardcodes 100; re-apply
+     * the user brightness (DISPLAY section). */
+    if (on) {
+        display_backlight_user();
+    }
 }
 
 #else

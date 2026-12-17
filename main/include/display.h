@@ -17,6 +17,11 @@ esp_err_t display_init(void);
 void display_set_backlight(uint8_t pct);
 void display_power(bool on);
 
+/* Re-apply the user brightness setting (local UI DISPLAY section) to
+ * the backlight now; called at boot (after settings restore) and by
+ * the screen-on power paths. */
+void display_backlight_user(void);
+
 #ifdef __cplusplus
 }
 #endif

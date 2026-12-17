@@ -956,3 +956,76 @@ WORKLOG + RECLONE.
    has no UI slider (S14 finding); su0303 brightness cosmetic follow-up.
 Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS + PARALLEL
 AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.
+
+## Session 17 (2026-12-17) — settings audit: ALL plan options now settable (recovered from a lost mid-flight session)
+
+1. AUDIT OF THE LOST SESSION'S UNCOMMITTED WORK (all verified from
+   scratch): new settings sections (SCHEDULE night/day sliders + value
+   labels, ALARM ramp-duration slider = S16 open item closed, PER-ALARM
+   OVERRIDES picker/Customize/5 controls), device-side alarm_opts NVS
+   record (ns "alarmopt" key o%08x, same hashed scheme as last_fired),
+   executor consumption in audio_alarm.c RING (globals + armed record:
+   vol/ramp/override/light/sound), bus ROWS_BATCH hook
+   ui_settings_alarms_refresh, harness page-walk/almpick/almcustom/nav
+   proofs. Defects found: none remaining (nav gesture attached at
+   ui_settings.c end; NVS capacity ~3.4 KB of 36 KB partition; no
+   CONFIG_* constants left in any executor path; host fake in sync).
+2. MISSING PLAN OPTIONS IMPLEMENTED (user's "add sections which you
+   haven't added"): DISPLAY section — Wallpaper on/off (wallpaper_on;
+   ui_clock_face build_face gates the whole glTF pipeline incl. init/
+   bake/2fps task; <=1 s live apply via tick, deferred to next show
+   while another view is up) and Brightness 10..100% (display_brightness;
+   slider -> display_set_backlight LEDC duty; display.c power paths
+   re-apply the saved percent instead of hardcoded 100; boot applies it
+   after settings restore in app_main).
+3. HOST VERIFICATION: harness rebuilt + run; all proofs green
+   (picker/record round-trips, QR unclipped, nav cycle, wallpaper
+   ON->OFF, brightness setting=40 executor=40). 13 PNGs in
+   download/settings_s17/. 6-call VLM audit: all text read back
+   exactly; its defect claims pixel-cross-checked (thumb-clip and
+   switch-state claims REFUTED; "lavender headers" is the by-design M3
+   primary #ACB3F2).
+4. NOTE: clock_settings_t grew (wallpaper_on, display_brightness) — the
+   NVS blob len check means a first boot after upgrade restores
+   defaults (documented). Target builds p4/s3hw: see session report.
+
+## Session 17 (2026-12-17) — rigorous GLB stress suite (43/43), missing settings sections (wallpaper/brightness), SNAPSHOT deliverable, QEMU P4 su0303 on-target proof
+
+1. RECOVERY: recycle destroyed the unpushed S17 commits + artifacts; the
+   in-flight SOURCE survived uncommitted (this wave audited every line of
+   it — verdict: complete and correct, zero dangling edits).
+2. GLB STRESS SUITE (user demand: rigorous stress test): 43-case hostile
+   corpus (cyclic nodes, NaN/Inf positions, 1e30 UVs, zero-dim textures,
+   truncated bufferViews, huge node counts, degenerate cameras) run
+   through the REAL renderer under ASan+UBSan with canary framebuffer:
+   43/43 PASS, no crash/hang/OOB, deterministic x2, every refusal has an
+   ESP_LOGE proof. Stress 8/8: 1000x attach/detach + mode flapping, 5x40
+   timeline byte-identical with flat PSRAM, 21,600-frame long run.
+   Six hardening fixes verified in context (incl. wp_seen cap overflow
+   TRUE, bufferView gate BEFORE cgltf_validate, negative-shift UB).
+   Regressions: room 135/135, su0303 134/134. Artifacts:
+   download/gltf_wallpaper_stress_*.{json,log,md}.
+3. MISSING SETTINGS SECTIONS added: wallpaper on/off + brightness
+   (display section, LEDC); spec inventory now COMPLETE (night/day
+   thresholds, lux, absence timeout, override-schedule, per-alarm
+   light/sound, volume, ramp) — all consumed by real executor code
+   (audio_alarm.c clock_settings_load + alarm_opts_load; ramp now 5%->
+   target per spec). 13 honest screenshots: download/settings_s17/.
+   P4 + S3HW builds rc=0 (49%/57% free).
+4. SNAPSHOT DELIVERABLE (user: "so I can identify if you have
+   succeeded"): download/snapshot_s17/ — 20 files, verdict PASS. Before
+   (ccf5f0e textureless) vs after (4a5488d textured) via pinned
+   worktrees: 3-5 flat grays -> 18-31 texel-sampled colors, 0 leaked
+   fallback pixels, master_snapshot.png composite (before/after + orbit
+   strip + 4 UI composites), 6 VLM verdicts (all confirm; 1 claim
+   pixel-refuted), pixel_checks.json with SUCCESS CRITERIA all met.
+5. QEMU P4 SU0303 ON-TARGET (audit finding 4 closed): boots to banner
+   "SH-clock up (sim=1)" with su0303 verifiably embedded (cgltf_parse
+   902224-byte line — impossible with room asset). QEMU P4 has no PSRAM
+   so the wallpaper DEGRADES GRACEFULLY (parse needs 2.34 MB vs 440 KB
+   heap — documented; room asset fits internal SRAM, su0303 needs real
+   PSRAM: exactly why the s3hw N16R8 target exists). Artifacts:
+   download/qemu_p4_su0303/.
+6. Hygiene: host harness binary untracked (policy: sources only).
+Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS + PARALLEL
+AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.

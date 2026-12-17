@@ -8,6 +8,25 @@
 #   make -C scripts/wp_render verify               # PNGs + README -> download/gltf_wallpaper/
 #   make -C scripts/wp_render ASSET=su0303      # same pipeline for SU0303
 #                                                 # -> download/gltf_wallpaper_su0303/
+#   make -C scripts/wp_render san [ASSET=...]   # ASan+UBSan variant of the SAME
+#                                                 # pipeline: build with
+#                                                 # -fsanitize=address,undefined
+#                                                 # -fno-sanitize-recover=all,
+#                                                 # render -> build/frames*_san/,
+#                                                 # byte-compare vs the plain frames,
+#                                                 # full Python verify on the san
+#                                                 # frames. Default targets unchanged.
+#   make -C scripts/wp_render fuzz              # hostile-asset matrix (see
+#                                                 # gen_fuzz_glbs.py / wp_fuzz_harness.c
+#                                                 # / run_fuzz.py): crafted GLBs
+#                                                 # through the REAL bake+render
+#                                                 # under ASan+UBSan, canary fb,
+#                                                 # 10 s timeout per case.
+#   make -C scripts/wp_render stress            # lifecycle stress on the real
+#                                                 # assets: 1000x init/attach/
+#                                                 # detach (ASan leak check),
+#                                                 # 1000x mode flapping, 3 h @ 2 fps
+#                                                 # determinism (21,600 frames).
 #
 # gcc host build only — no ESP-IDF needed.
 #
@@ -45,7 +64,7 @@ FAKE_H := fake/sdkconfig.h fake/esp_timer.h fake/esp_heap_caps.h \
           fake/esp_log.h fake/esp_err.h fake/lvgl.h \
           fake/freertos/FreeRTOS.h fake/freertos/task.h
 
-.PHONY: all wp_render_harness render verify clean
+.PHONY: all wp_render_harness render verify clean san san-render fuzz stress
 
 all: render verify
 
@@ -107,3 +126,74 @@ endif
 
 clean:
 	rm -rf $(BUILD)
+
+# ---- ASan + UBSan variant of the SAME pipeline ---------------------------
+# The default rules above are UNCHANGED. This variant compiles the exact
+# same sources (real main/gltf_wallpaper.c + main/gltf_tex.c + the linked
+# GLB blob) with -fsanitize=address,undefined -fno-sanitize-recover=all
+# and runs the same regression timeline into a separate frames dir. Any
+# ASan finding (heap overflow, UAF, leak at exit) or UBSan finding (float
+# cast overflow, signed overflow, bad shift...) aborts the run
+# non-recoverably -> non-zero rc -> `san-render` fails. The san frames
+# must also be BYTE-IDENTICAL to the plain -O2 frames (sanitizers must
+# not change results), and verify_render.py re-checks them end-to-end.
+SAN_BIN     := $(BUILD)/wp_render_harness_$(ASSET)_san
+FRAMES_SAN  := $(FRAMES)_san
+LOG_SAN     := $(BUILD)/harness_$(ASSET)_san.log
+
+$(SAN_BIN): wp_render_harness.c $(ROOT)/main/gltf_wallpaper.c \
+        $(ROOT)/main/gltf_tex.c $(ROOT)/main/include/gltf_wallpaper.h \
+        $(ROOT)/main/private/gltf_tex.h \
+        $(ROOT)/main/third_party/stb/stb_image.h $(FAKE_H) $(GLB_O)
+	gcc -std=gnu11 -O1 -g -Wall -Wextra \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -fno-omit-frame-pointer -o $@ \
+	    -include fake/sdkconfig.h $(EXTRA_CFLAGS) \
+	    -I fake -I $(ROOT)/main/include -I $(ROOT)/main/private \
+	    -I $(ROOT)/main/third_party/cgltf -I $(ROOT)/main/third_party/stb \
+	    wp_render_harness.c $(ROOT)/main/gltf_wallpaper.c \
+	    $(ROOT)/main/gltf_tex.c $(GLB_O) -lm
+
+$(FRAMES_SAN):
+	mkdir -p $@
+
+# Renders the regression timeline under the sanitizers; LeakSanitizer
+# (ASan at exit) must also come back clean or this fails.
+san-render: $(SAN_BIN) | $(FRAMES_SAN)
+	@$(SAN_BIN) $(GLB) $(FRAMES_SAN) > $(LOG_SAN) 2>&1; rc=$$?; \
+	 cat $(LOG_SAN); \
+	 if [ $$rc -ne 0 ]; then echo "san render FAILED (rc=$$rc)"; exit 1; fi
+
+# Full sanitizer regression: plain render (reference frames) + sanitized
+# render + byte-identity between the two + the independent Python
+# verification on the sanitizer-produced frames.
+san: render san-render
+	@ok=1; for f in $(FRAMES)/*.ppm; do \
+	   cmp -s "$$f" "$(FRAMES_SAN)/$$(basename $$f)" || \
+	     { echo "SAN DIFFERS: $$f"; ok=0; }; \
+	 done; \
+	 if [ $$ok -eq 1 ]; then echo "san frames byte-identical to plain frames"; \
+	 else echo "san frames DIFFER from plain frames"; exit 1; fi
+	@texargs=""; test -f $(BUILD)/su0303_textures.json && \
+	   texargs="--textures $(BUILD)/su0303_textures.json"; \
+	 python3 verify_render.py --asset $(ASSET) --glb $(GLB) \
+	    --frames $(FRAMES_SAN) --stats $(FRAMES_SAN)/stats.json \
+	    --log $(LOG_SAN) --out $(BUILD)/verify_san_$(ASSET) $$texargs
+
+# ---- hostile-asset + lifecycle stress (see run_fuzz.py) ------------------
+# `fuzz`:  script-generated hostile GLBs (cyclic/self-loop hierarchies,
+# NaN/Inf data, >1024 nodes, corrupt/truncated PNGs, OOR indices, wrap
+# boundaries, cap boundaries, wrong accessor shapes...) built into the
+# REAL renderer under ASan+UBSan and driven through bake + render with
+# a canary-guarded framebuffer; 10 s timeout per case (any longer = hang).
+fuzz:
+	python3 gen_fuzz_glbs.py --out $(BUILD)/fuzz
+	python3 run_fuzz.py --out $(BUILD)/fuzz
+
+# `stress`: lifecycle stress of the REAL shipped assets (room + su0303):
+# 1000x init/attach/detach under ASan (leak check), 1000x mode flapping
+# ACTIVE/NIGHT_SLEEP/DAY_IDLE (fb canary-clean, night = no render), and
+# a 3 h @ 2 fps long-run (21,600 frames) with byte-exact 20 s orbit
+# periodicity verified against the period prediction.
+stress:
+	python3 run_fuzz.py --stress --out $(BUILD)/fuzz

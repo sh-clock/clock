@@ -37,6 +37,37 @@ static char chip_texts[4][32];
  * — refreshing only the value would drop the icon prefix. */
 static const char *const chip_icons[4] = {"CO2", "HR", "TMP", "HUM"};
 
+/* ---- wallpaper setting (local UI DISPLAY section) ---------------------
+ * build_face() gates the glTF attach on it; the 1 Hz tick applies a
+ * change with <=1 s latency — immediately when the clock view is the
+ * active screen, otherwise deferred to the next ui_clock_face_show()
+ * (never rebuild+lv_scr_load out from under another view). */
+static bool s_wp_attached;    /* last decision build_face() applied */
+static bool s_face_dirty;     /* pending rebuild while another view is up */
+
+/* The wallpaper setting itself (settings switch + host harness read
+ * this back through the same accessor build_face() consults). */
+bool ui_clock_face_wallpaper_wanted(void)
+{
+    clock_settings_t s;
+    clock_settings_load(&s);
+    return s.wallpaper_on;
+}
+
+/* Wallpaper visibility decision: renderer compiled in AND user-on AND
+ * ACTIVE mode (every other mode is pure black per the spec). With the
+ * renderer compiled out (sim harness builds) the answer is always
+ * false — no spurious face rebuilds. */
+static bool wallpaper_visible_wanted(void)
+{
+#if CONFIG_CLOCK_GLT_WALLPAPER
+    return ui_clock_face_wallpaper_wanted() &&
+           power_modes_get() == CLOCK_MODE_ACTIVE;
+#else
+    return false;
+#endif
+}
+
 /* ---- ALARM banner (M3 style): "ALARM - tap to silence / hold to
  * snooze" with SILENCE / SNOOZE buttons, wired to the alarm engine
  * user API. Shown only while an alarm actually rings. The callbacks
@@ -144,7 +175,14 @@ static void build_face(void);
 void ui_clock_face_show(void)
 {
     if (scr) {
-        lv_scr_load(scr);
+        if (s_face_dirty) {
+            /* A settings change (wallpaper toggle) landed while another
+             * view was up: the face was left dirty — rebuild now that
+             * showing it is exactly what the user asked for. */
+            build_face();
+        } else {
+            lv_scr_load(scr);
+        }
     } else {
         build_face();
     }
@@ -207,6 +245,7 @@ static void time_label_set_now(lv_obj_t *label)
 
 static void build_face(void)
 {
+    s_face_dirty = false;
 #if CONFIG_CLOCK_GLT_WALLPAPER
     /* Detach the renderer BEFORE lv_obj_del() frees the screen its
      * lv_image lives in — build_face runs under display_lock() (UI tick
@@ -228,28 +267,33 @@ static void build_face(void)
     lv_obj_set_style_border_width(wallpaper, 0, 0);
     lv_obj_center(wallpaper);
 
+    s_wp_attached = false;
 #if CONFIG_CLOCK_GLT_WALLPAPER
     /* glTF wallpaper: parse the embedded room.glb once (idempotent) and
      * spawn the 2 fps render task. In ACTIVE a 200x120 lv_image child is
      * scaled to exactly fill the wallpaper obj — the scale is derived
      * from the actual display resolution, so it fills the 800x480 panel
-     * as well as any smaller sim canvas (240x160 small-screen sim). */
-    gltf_wallpaper_init();
-    if (power_modes_get() == CLOCK_MODE_ACTIVE) {
-        lv_obj_t *wp = lv_image_create(wallpaper);
-        lv_image_set_src(wp, &gltf_wallpaper_image_dsc);
-        lv_image_set_antialias(wp, false);
-        lv_obj_center(wp);
-        lv_display_t *disp = lv_display_get_default();
-        int32_t dw = lv_display_get_horizontal_resolution(disp);
-        int32_t dh = lv_display_get_vertical_resolution(disp);
-        /* 256 = LV_ZOOM_IMAGE_NONE: scale up 200->disp_w / 120->disp_h
-         * around the image center pivot (lv_image default). */
-        lv_image_set_scale_x(wp, (uint32_t)dw * 256u / 200u);
-        lv_image_set_scale_y(wp, (uint32_t)dh * 256u / 120u);
-        gltf_wallpaper_attach(wp);
-    } else {
-        gltf_wallpaper_attach(NULL);
+     * as well as any smaller sim canvas (240x160 small-screen sim).
+     * The user's wallpaper setting (DISPLAY section) gates the whole
+     * pipeline: off = no init parse, no PSRAM bake, no render task
+     * output and a pure black surface. */
+    if (ui_clock_face_wallpaper_wanted()) {
+        gltf_wallpaper_init();
+        if (power_modes_get() == CLOCK_MODE_ACTIVE) {
+            lv_obj_t *wp = lv_image_create(wallpaper);
+            lv_image_set_src(wp, &gltf_wallpaper_image_dsc);
+            lv_image_set_antialias(wp, false);
+            lv_obj_center(wp);
+            lv_display_t *disp = lv_display_get_default();
+            int32_t dw = lv_display_get_horizontal_resolution(disp);
+            int32_t dh = lv_display_get_vertical_resolution(disp);
+            /* 256 = LV_ZOOM_IMAGE_NONE: scale up 200->disp_w / 120->disp_h
+             * around the image center pivot (lv_image default). */
+            lv_image_set_scale_x(wp, (uint32_t)dw * 256u / 200u);
+            lv_image_set_scale_y(wp, (uint32_t)dh * 256u / 120u);
+            gltf_wallpaper_attach(wp);
+            s_wp_attached = true;
+        }
     }
 #endif
 
@@ -337,12 +381,22 @@ void ui_clock_face_tick(void)
      * recreates the ALARM banner hidden, so the banner-visibility block
      * below must run AFTER the rebuild — otherwise the fresh banner
      * stays hidden until the next 1 Hz tick (verified via the visual
-     * harness: alarm banner absent from the alarm snapshot). */
+     * harness: alarm banner absent from the alarm snapshot).
+     * The wallpaper setting joins the same rebuild condition: a toggle
+     * applies within 1 s. While ANOTHER view is active the rebuild is
+     * deferred (s_face_dirty) instead of lv_scr_load-ing the face out
+     * from under the user; ui_clock_face_show() applies it on return. */
     static clock_mode_t last_mode;
     clock_mode_t m = power_modes_get();
-    if (m != last_mode || !alarm_banner) {
-        last_mode = m;
-        build_face();
+    bool wp_want = wallpaper_visible_wanted();
+    if (m != last_mode || !alarm_banner || wp_want != s_wp_attached) {
+        if (wp_want != s_wp_attached && scr && lv_screen_active() != scr) {
+            s_wp_attached = wp_want;
+            s_face_dirty = true;
+        } else {
+            last_mode = m;
+            build_face();
+        }
     }
 
     /* ALARM banner: visible only while an alarm actually rings (the

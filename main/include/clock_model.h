@@ -134,6 +134,9 @@ typedef struct {
     uint16_t alarm_ramp_seconds;
     /* Absence timeout */
     uint16_t absence_timeout_min;               // ACTIVE -> DAY_IDLE
+    /* Display (local UI DISPLAY section) */
+    bool     wallpaper_on;                      // ACTIVE wallpaper render
+    uint8_t  display_brightness;                 // backlight percent 10..100
     /* WiFi/AP credentials are NOT here: they live in the engine's NVS */
 } clock_settings_t;
 

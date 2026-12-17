@@ -112,14 +112,17 @@ static void handle_frame(const bus_frame_t *f)
     }
     case BUS_T_ROWS_BATCH:
         rows_batch_apply(f->body, f->len);
-        /* Calendar view refreshes from the row cache (its contract:
-         * "called after a ROWS_BATCH lands"). Bus RX task -> LVGL lock. */
+        /* Calendar + per-alarm settings refresh from the row cache
+         * (their contract: "called after a ROWS_BATCH lands"). Bus RX
+         * task -> LVGL lock. */
         {
             extern void ui_calendar_refresh(void);
+            extern void ui_settings_alarms_refresh(void);
             extern void display_lock(void);
             extern void display_unlock(void);
             display_lock();
             ui_calendar_refresh();
+            ui_settings_alarms_refresh();
             display_unlock();
         }
         break;

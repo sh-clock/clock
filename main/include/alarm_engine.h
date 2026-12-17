@@ -51,6 +51,34 @@ void alarm_engine_ring_seen(const clock_alarm_event_t *ev);
 void alarm_state_save(const char *alm_id, const char *date);
 void alarm_state_load_all(void);
 
+/* ---- per-alarm option overrides (local UI; plan: "the user has the
+ * option to set ALL options") ------------------------------------------
+ *
+ * Device-side NVS record keyed by the alarm id (same hashed-key scheme
+ * as last_fired — the phone-owned row payload §11 has no per-alarm
+ * option fields, so overrides live on the device only, exactly like
+ * last_fired). Absent record = the global clock_settings_t values
+ * drive the ring; the RING executor (audio_alarm.c) applies an armed
+ * record over them. */
+typedef struct {
+    uint8_t  volume;    /* percent 0..100 (ramp target) */
+    uint8_t  flags;     /* ALARM_OPT_* bits */
+    uint16_t ramp_s;    /* ramp seconds 0..3600 */
+} alarm_opts_t;
+
+#define ALARM_OPT_ARMED     0x01   /* record applies (armed) */
+#define ALARM_OPT_OVERRIDE  0x02   /* may cross the night/day boundary */
+#define ALARM_OPT_LIGHT     0x04   /* LED flash on ring */
+#define ALARM_OPT_SOUND     0x08   /* audio ramp on ring */
+
+/* Returns true and fills *out when an ARMED record exists for the id
+ * (a record with ALARM_OPT_ARMED clear reads as absent). */
+bool alarm_opts_load(const char *alm_id, alarm_opts_t *out);
+/* Stores the record for alm_id (upsert). */
+void alarm_opts_store(const char *alm_id, const alarm_opts_t *o);
+/* Deletes the record: the alarm falls back to the global settings. */
+void alarm_opts_clear(const char *alm_id);
+
 #ifdef __cplusplus
 }
 #endif

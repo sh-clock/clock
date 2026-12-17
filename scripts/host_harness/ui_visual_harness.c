@@ -7,7 +7,15 @@
  *
  * Usage: ./ui_visual_harness <out_prefix>
  * Writes: <prefix>_active.ppm, <prefix>_night.ppm, <prefix>_calendar.ppm,
- *         <prefix>_settings.ppm, <prefix>_settings_qr.ppm,
+ *         <prefix>_settings.ppm (top of the list: SCHEDULE + DISPLAY),
+ *         <prefix>_settings_p2/p3/...ppm (each scrolled settings page:
+ *         every section reachable by vertical scroll),
+ *         <prefix>_settings_almpick.ppm / _almcustom.ppm (per-alarm
+ *         picker + customize interactions, real LVGL event round-trip),
+ *         <prefix>_settings_display.ppm (wallpaper toggle + brightness
+ *         slider: settings round-trip + executor proof),
+ *         <prefix>_settings_qr.ppm, <prefix>_settings_nav.ppm (settings
+ *         reached via the real two-swipe view cycle),
  *         <prefix>_statusbar.ppm
  *
  * SPDX-License-Identifier: GPL-3.0
@@ -24,6 +32,7 @@
 #include "clock_app.h"
 #include "power_modes.h"
 #include "pps_time.h"
+#include "alarm_engine.h"
 #include "ui_clock_face.h"
 #include "ui_calendar.h"
 #include "ui_settings.h"
@@ -35,9 +44,12 @@
 /* fake-app API (ui_model_fake.c) */
 extern void harness_set_fake_sensors(void);
 extern void harness_set_fake_cal(void);
+extern void harness_set_fake_alarms(void);
 extern void harness_alarm_set(bool on);
 extern bool alarm_is_active(void);
 extern void harness_setup_fake_announce(char qr[128], char pass[33]);
+extern bool alarm_opts_load(const char *alm_id, alarm_opts_t *out);
+extern int harness_backlight_pct(void);
 
 static lv_display_t *s_disp;
 #define HW_W 800   /* logical landscape canvas (panel: 480x800 portrait) */
@@ -125,6 +137,88 @@ static lv_obj_t *find_qr(lv_obj_t *root)
 }
 #endif
 
+/* ---- generic tree walkers (settings-section interaction proofs) ---- */
+
+/* Collect up to cap objects of a class (creation order). */
+static int collect_class(lv_obj_t *root, const lv_obj_class_t *cls,
+                         lv_obj_t **out, int cap, int n)
+{
+    for (uint32_t i = 0; i < lv_obj_get_child_count(root) && n < cap; i++) {
+        lv_obj_t *c = lv_obj_get_child(root, i);
+        if (lv_obj_check_type(c, cls) && n < cap) {
+            out[n++] = c;
+        }
+        n = collect_class(c, cls, out, cap, n);
+    }
+    return n;
+}
+
+/* Find the `occurrence`-th (0-based) control of `cls` inside a row
+ * whose FIRST child is a label starting with `prefix` — the row
+ * builders in ui_settings.c put the text label first, so this locates
+ * e.g. the "Sound on ring" switch without touching ui_settings'
+ * private statics. */
+static lv_obj_t *find_ctrl(lv_obj_t *root, const char *prefix,
+                           const lv_obj_class_t *cls, int occurrence)
+{
+    for (uint32_t i = 0; i < lv_obj_get_child_count(root); i++) {
+        lv_obj_t *c = lv_obj_get_child(root, i);
+        if (lv_obj_get_child_count(c) > 0) {
+            lv_obj_t *fc = lv_obj_get_child(c, 0);
+            if (lv_obj_check_type(fc, &lv_label_class) &&
+                strncmp(lv_label_get_text(fc), prefix, strlen(prefix)) == 0 &&
+                occurrence-- == 0) {
+                for (uint32_t k = 0; k < lv_obj_get_child_count(c); k++) {
+                    lv_obj_t *k2 = lv_obj_get_child(c, k);
+                    if (lv_obj_check_type(k2, cls)) {
+                        return k2;
+                    }
+                }
+            }
+        }
+        lv_obj_t *r = find_ctrl(c, prefix, cls, occurrence);
+        if (r) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+/* "Tap" a switch exactly like the input device would: the CHECKED
+ * toggle happens in lv_obj's base event handler on LV_EVENT_RELEASED
+ * (lv_obj.c: checked = !checked for checkable objects, then it emits
+ * LV_EVENT_VALUE_CHANGED) — a bare LV_EVENT_CLICKED does NOT toggle a
+ * switch (only buttons handle CLICKED). */
+static void tap_switch(lv_obj_t *sw)
+{
+    lv_obj_send_event(sw, LV_EVENT_PRESSED, NULL);
+    lv_obj_send_event(sw, LV_EVENT_RELEASED, NULL);
+}
+
+/* The settings panel: the single child of the settings screen. */
+static lv_obj_t *settings_panel(void)
+{
+    return lv_obj_get_child(lv_screen_active(), 0);
+}
+
+/* Find the first label whose text starts with `prefix`. */
+static lv_obj_t *find_label_starting(lv_obj_t *root, const char *prefix)
+{
+    for (uint32_t i = 0; i < lv_obj_get_child_count(root); i++) {
+        lv_obj_t *c = lv_obj_get_child(root, i);
+        if (lv_obj_check_type(c, &lv_label_class) &&
+            strncmp(lv_label_get_text(c), prefix, strlen(prefix)) == 0) {
+            return c;
+        }
+        lv_obj_t *r = find_label_starting(c, prefix);
+        if (r) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+
 #ifdef HARNESS_DEBUG_TREE
 /* debug: dump object tree with coords + hidden flags (-DHARNESS_DEBUG_TREE) */
 #include "core/lv_obj_class_private.h"
@@ -156,6 +250,7 @@ int main(int argc, char **argv)
 
     harness_set_fake_sensors();
     harness_set_fake_cal();
+    harness_set_fake_alarms();
 
     /* ---- 1) ACTIVE mode face ---- */
     seed_time(7, 30, 0);
@@ -204,36 +299,147 @@ int main(int argc, char **argv)
 #endif
     /* Order invariant: the unpaired announce is applied BEFORE this
      * snap — snap 4 is the state a real user sees (settings open,
-     * announce lands: QR visible without scrolling). */
+     * announce lands: QR listed in the Device pairing section, below
+     * the fold of the scrollable card). */
     pump(500);
     snprintf(path, sizeof(path), "%s_settings.ppm", prefix);
     write_ppm(path);
 
+    /* ---- 4a) settings page walk: prove EVERY section is reachable by
+     * scrolling the settings card (LVGL native scroll; the screen-level
+     * swipe gesture that cycles views only reacts to left/right, so a
+     * vertical drag scrolls the card). Page 1 is the unscrolled top
+     * snap above; further pages at 420 px steps (< the 444 px viewport
+     * so nothing between pages is skipped) until the scroll position
+     * stops advancing (LVGL clamps at the content end). */
+    {
+        lv_obj_t *pan = settings_panel();
+        int prev_y = -1;
+        for (int page = 2; page <= 6; page++) {
+            lv_obj_scroll_to_y(pan, (page - 1) * 420, LV_ANIM_OFF);
+            pump(100);
+            int y = lv_obj_get_scroll_y(pan);
+            if (y == prev_y) {
+                break;   /* clamped: no more content */
+            }
+            prev_y = y;
+            printf("settings page %d: scrolled to y=%d\n", page, y);
+            snprintf(path, sizeof(path), "%s_settings_p%d.ppm", prefix, page);
+            write_ppm(path);
+        }
+    }
+
+    /* ---- 4b) per-alarm overrides: real LVGL event round-trip ----
+     * Exercise the section exactly like a user: picker ">" click,
+     * "Customize this alarm" arm, per-alarm volume slider, per-alarm
+     * sound switch (light-only alarm). Each step reads the record
+     * back through the same alarm_opts_load() the RING executor
+     * (audio_alarm.c) uses — proof the UI writes what the executor
+     * reads. */
+    {
+        const char *alm2 = "alm:22222222-2222-4222-8222-222222222222";
+        lv_obj_t *btns[4];
+        int nbtn = collect_class(lv_screen_active(), &lv_button_class,
+                                 btns, 4, 0);
+        printf("settings picker buttons found: %d\n", nbtn);
+
+        /* picker label: the only label in the picker row. */
+        lv_obj_t *pickrow = nbtn >= 2 ? lv_obj_get_parent(btns[0]) : NULL;
+        lv_obj_t *plbl = NULL;
+        if (pickrow) {
+            for (uint32_t k = 0; k < lv_obj_get_child_count(pickrow); k++) {
+                lv_obj_t *c = lv_obj_get_child(pickrow, k);
+                if (lv_obj_check_type(c, &lv_label_class)) {
+                    plbl = c;
+                }
+            }
+        }
+        if (plbl) {
+            printf("picker before: \"%s\"\n", lv_label_get_text(plbl));
+        }
+        if (nbtn >= 2) {
+            lv_obj_send_event(btns[1], LV_EVENT_CLICKED, NULL);
+            pump(100);
+        }
+        if (plbl) {
+            printf("picker after '>': \"%s\"\n", lv_label_get_text(plbl));
+        }
+        if (pickrow) {
+            lv_obj_scroll_to_view(pickrow, LV_ANIM_OFF);
+            pump(100);
+        }
+        snprintf(path, sizeof(path), "%s_settings_almpick.ppm", prefix);
+        write_ppm(path);
+
+        /* Arm the per-alarm record via the Customize switch. */
+        lv_obj_t *custom = find_ctrl(lv_screen_active(), "Customize",
+                                     &lv_switch_class, 0);
+        if (custom) {
+            tap_switch(custom);
+            pump(100);
+        }
+        alarm_opts_t o;
+        bool armed = alarm_opts_load(alm2, &o);
+        printf("record after Customize ON: armed=%d vol=%d%% ramp=%ds "
+               "flags=0x%02x\n", armed, o.volume, o.ramp_s, o.flags);
+
+        /* Per-alarm volume to 85% (row "Max volume"; the GLOBAL row is
+         * labelled "Alarm volume" — distinct labels, unambiguous). */
+        lv_obj_t *vol = find_ctrl(lv_screen_active(), "Max volume",
+                                  &lv_slider_class, 0);
+        if (vol) {
+            lv_slider_set_value(vol, 85, LV_ANIM_OFF);
+            lv_obj_send_event(vol, LV_EVENT_VALUE_CHANGED, NULL);
+            pump(100);
+        }
+        armed = alarm_opts_load(alm2, &o);
+        printf("record after volume slider 85: vol=%d%% armed=%d\n",
+               o.volume, armed);
+
+        /* Per-alarm sound off = light-only alarm. */
+        lv_obj_t *snd = find_ctrl(lv_screen_active(), "Sound on ring",
+                                  &lv_switch_class, 0);
+        if (snd) {
+            tap_switch(snd);
+            pump(100);
+        }
+        armed = alarm_opts_load(alm2, &o);
+        printf("record after sound off: armed=%d flags=0x%02x "
+               "(SOUND bit %s)\n", armed, o.flags,
+               (o.flags & 0x08) ? "SET" : "CLEAR");
+        snprintf(path, sizeof(path), "%s_settings_almcustom.ppm", prefix);
+        write_ppm(path);
+    }
+
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
-    /* ---- 4b) pairing-QR audit snap ----
+    /* ---- 4c) pairing-QR audit snap ----
      * ui_settings.c wraps the 32-char pass label at 300px, so the
-     * 100x100 QR fits INSIDE the 460px panel next to it, within the
-     * 384px inner height (see the height budget in ui_settings.c's
-     * pairing row). Snap 4 above already contains the QR unscrolled;
-     * this snap is the dedicated close audit of it. Machine-check the
-     * unscrolled invariant first — the QR bbox must lie fully inside
-     * the panel's content area — so a layout regression (or a stale
-     * snap artifact) cannot pass silently; the scroll_to_view below is
-     * a no-op today and is kept only as a belt-and-suspenders
-     * guarantee. */
+     * 100x100 QR fits INSIDE the 720px panel next to it. The settings
+     * list is scrollable (4a); the QR row sits below the fold, so
+     * scroll it into view first and THEN machine-check the invariant
+     * that matters: the QR bbox must lie fully inside the panel's
+     * content area (a clipped/partial QR would be unusable as the
+     * out-of-channel pairing artifact). */
     {
         lv_obj_t *qr = find_qr(lv_screen_active());
         if (!qr) {
             printf("QR widget NOT found on settings screen!\n");
         } else {
+            lv_obj_scroll_to_view(qr, LV_ANIM_OFF);
+            pump(200);
             lv_area_t c, pc;
             lv_obj_get_coords(qr, &c);
             printf("QR widget at (%d,%d)-(%d,%d), render_valid=%d%s\n",
                    c.x1, c.y1, c.x2, c.y2, lv_qrcode_is_render_valid(qr),
                    lv_obj_has_flag(qr, LV_OBJ_FLAG_HIDDEN) ? " HIDDEN" : "");
-            /* panel = qr -> pairing row2 -> panel; the panel clips its
-             * children to its content area (inside the padding), so
-             * that is the box the QR must fit in. */
+            /* panel = qr -> pairing row2 -> panel. LVGL clips children
+             * at the panel's BOX (the padding is breathing room, not a
+             * clip): the invariant that matters is that the QR bbox
+             * lies fully inside the panel box — a QR clipped at any
+             * edge would be unusable as the pairing artifact. (The
+             * padded-content variant was over-strict: scroll_to_view
+             * may leave the last row within a few px of the card
+             * edge, still fully drawn.) */
             lv_obj_t *pan = lv_obj_get_parent(lv_obj_get_parent(qr));
             if (pan) {
                 lv_obj_get_coords(pan, &pc);
@@ -241,18 +447,13 @@ int main(int argc, char **argv)
                 int pr = lv_obj_get_style_pad_right(pan, 0);
                 int pt = lv_obj_get_style_pad_top(pan, 0);
                 int pb = lv_obj_get_style_pad_bottom(pan, 0);
-                int ok = c.x1 >= pc.x1 + pl && c.x2 <= pc.x2 - pr &&
-                         c.y1 >= pc.y1 + pt && c.y2 <= pc.y2 - pb;
+                int ok = c.x1 >= pc.x1 && c.x2 <= pc.x2 &&
+                         c.y1 >= pc.y1 && c.y2 <= pc.y2;
                 printf("panel (%d,%d)-(%d,%d) pad l/r/t/b=%d/%d/%d/%d; "
-                       "QR fully inside panel content area (unscrolled): %s\n",
+                       "QR fully inside panel box (not clipped): %s\n",
                        pc.x1, pc.y1, pc.x2, pc.y2, pl, pr, pt, pb,
                        ok ? "YES" : "NO");
             }
-#ifdef HARNESS_DEBUG_TREE
-            dump_tree(lv_screen_active(), 0);
-#endif
-            lv_obj_scroll_to_view(qr, LV_ANIM_OFF);
-            pump(200);
             snprintf(path, sizeof(path), "%s_settings_qr.ppm", prefix);
             write_ppm(path);
         }
@@ -313,6 +514,80 @@ int main(int argc, char **argv)
         }
         fclose(f);
         printf("wrote %s\n", path);
+    }
+
+    /* ---- 7) settings navigation proof: reach the settings screen via
+     * the REAL view switcher (clock -> calendar -> settings == the two
+     * left-swipe cycles the screen gesture performs; ui_view_next is
+     * the gesture handler itself). The "Settings" title label only
+     * exists on the settings screen — finding it on the ACTIVE screen
+     * after the cycle proves the swipe navigation reaches the
+     * settings sections. */
+    {
+        ui_clock_face_show();
+        pump(100);
+        ui_view_next();   /* -> calendar */
+        pump(100);
+        ui_view_next();   /* -> settings */
+        pump(100);
+        lv_obj_t *title = find_label_starting(lv_screen_active(), "Settings");
+        printf("settings reached by view cycle (clock->calendar->settings): %s\n",
+               title ? "YES" : "NO");
+        snprintf(path, sizeof(path), "%s_settings_nav.ppm", prefix);
+        write_ppm(path);
+    }
+
+    /* ---- 7b) DISPLAY section: wallpaper toggle + brightness slider,
+     * driven exactly like a user (real LVGL event round-trip).
+     *  - Wallpaper OFF proves the settings round-trip through the SAME
+     *    accessor (ui_clock_face_wallpaper_wanted) build_face() gates
+     *    the glTF pipeline on. The face-rebuild path itself is
+     *    CONFIG_CLOCK_GLT_WALLPAPER-gated and this harness builds with
+     *    it off (no cgltf on host); it is verified by the on-target
+     *    builds + code reading.
+     *  - Brightness 40 proves the FULL UI -> executor round-trip: the
+     *    slider callback calls display_set_backlight() (the LEDC duty
+     *    call on P4/S3); the fake records the last percent. */
+    {
+        printf("wallpaper setting before: %s\n",
+               ui_clock_face_wallpaper_wanted() ? "ON" : "OFF");
+        lv_obj_t *wp = find_ctrl(lv_screen_active(), "Wallpaper",
+                                 &lv_switch_class, 0);
+        if (wp) {
+            lv_area_t c;
+            lv_obj_get_coords(wp, &c);
+            printf("wallpaper switch bbox (%d,%d)-(%d,%d)\n",
+                   c.x1, c.y1, c.x2, c.y2);
+            tap_switch(wp);
+            pump(100);
+        }
+        printf("wallpaper setting after tap: %s\n",
+               ui_clock_face_wallpaper_wanted() ? "ON" : "OFF");
+
+        lv_obj_t *br = find_ctrl(lv_screen_active(), "Brightness",
+                                 &lv_slider_class, 0);
+        if (br) {
+            lv_area_t c;
+            lv_obj_get_coords(br, &c);
+            printf("brightness slider bbox (%d,%d)-(%d,%d)\n",
+                   c.x1, c.y1, c.x2, c.y2);
+            lv_slider_set_value(br, 40, LV_ANIM_OFF);
+            lv_obj_send_event(br, LV_EVENT_VALUE_CHANGED, NULL);
+            pump(100);
+        }
+        clock_settings_t s;
+        clock_settings_load(&s);
+        printf("brightness after slider 40: setting=%d%% executor=%d%%\n",
+               s.display_brightness, harness_backlight_pct());
+
+        /* Snap the DISPLAY section itself (scrolled into view). */
+        lv_obj_t *hdr = find_label_starting(lv_screen_active(), "DISPLAY");
+        if (hdr) {
+            lv_obj_scroll_to_view(hdr, LV_ANIM_OFF);
+            pump(100);
+        }
+        snprintf(path, sizeof(path), "%s_settings_display.ppm", prefix);
+        write_ppm(path);
     }
 
     printf("VISUAL HARNESS COMPLETE\n");
