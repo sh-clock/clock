@@ -154,10 +154,18 @@ void sensor_task(void *arg)
         sensor_hal_poll_all();
         /* Relay the LD2450 verdict to the alarm engine: during ALARM it
          * is the primary presence sensor (the LD6003 is powered down);
-         * "nobody in the room for N seconds" ends a ringing alarm. */
+         * "nobody in the room for N seconds" ends a ringing alarm.
+         * Honest feed: only a POWERED, CONNECTED radar yields a verdict
+         * — the night modes cut the LD2450, and no-data is NOT "nobody
+         * in the room" (else a night alarm reads hours of powered-off
+         * silence as absence and silences itself in its first tick). */
         clock_sensors_t sn;
         clock_sensors_load(&sn);
-        alarm_engine_set_presence(sn.ld2450_present);
+        if (power_modes_ld2450_powered() && sn.ld2450_connected) {
+            alarm_engine_set_presence(sn.ld2450_present);
+        } else {
+            alarm_engine_presence_unknown();
+        }
         power_modes_tick();
         vTaskDelay(pdMS_TO_TICKS(1000));
     }

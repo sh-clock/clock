@@ -299,6 +299,8 @@ static SemaphoreHandle_t s_lock;
 static char s_ring[RING_SLOTS][48];     /* alarm ids currently ringing */
 static int s_ring_n;
 static bool s_person_present = true;
+static bool s_presence_known = true;    /* false = radar off/disconnected
+                                         * (no data — NOT "nobody home") */
 static uint32_t s_absent_since;          /* epoch the LD2450 said "gone" */
 static bool s_absent_latched;            /* N s of absence => person left */
 
@@ -423,6 +425,15 @@ void alarm_user_snooze(uint16_t minutes)
     xSemaphoreGive(s_lock);
 }
 
+/* ---- presence feed (tri-state at the source) -----------------------
+ * A POWERED, CONNECTED LD2450 reports present/absent. An off (night
+ * modes) or disconnected radar reports nothing — and no-data is NOT
+ * absence (honest-sensor principle): absence must accrue only while
+ * the radar can actually see the room. Else a night alarm reads hours
+ * of powered-off silence as "nobody home" and silences itself in the
+ * first tick (the alarm_override_schedule ring would never be
+ * audible). The caller (sensor task) feeds verdicts only while the
+ * radar is up; unknown otherwise. */
 void alarm_engine_set_presence(bool person_present)
 {
     if (!s_lock) {
@@ -434,13 +445,38 @@ void alarm_engine_set_presence(bool person_present)
             ESP_LOGI(TAG, "LD2450: person present again");
         }
         s_person_present = true;
+        s_presence_known = true;
         s_absent_since = 0;
         s_absent_latched = false;
-    } else if (s_person_present) {
+    } else if (s_person_present || !s_presence_known) {
+        /* present->absent edge, or the FIRST verdict after a no-data
+         * gap (the radar was just powered on, e.g. ALARM mode entry):
+         * the absence clock starts NOW — never from a stale pre-gap
+         * stamp. */
         s_person_present = false;
+        s_presence_known = true;
         s_absent_since = (uint32_t)clock_time_epoch();
         ESP_LOGI(TAG, "LD2450: nobody in the room");
     }
+    xSemaphoreGive(s_lock);
+}
+
+/* No-data feed (radar powered off or disconnected): hold absence
+ * accrual — stamp cleared, nothing latched, nothing marked present.
+ * The next set_presence() verdict starts from a fresh state, so
+ * absence cannot age across a powered-off gap. */
+void alarm_engine_presence_unknown(void)
+{
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_presence_known) {
+        ESP_LOGI(TAG, "LD2450: no data (off/disconnected) — presence unknown");
+    }
+    s_presence_known = false;
+    s_absent_since = 0;
+    s_absent_latched = false;
     xSemaphoreGive(s_lock);
 }
 
@@ -450,7 +486,8 @@ void alarm_engine_set_presence(bool person_present)
  * records the verdict. */
 static void presence_tick(void)
 {
-    if (s_ring_n == 0 || s_person_present || s_absent_latched) {
+    if (s_ring_n == 0 || !s_presence_known || s_person_present ||
+        s_absent_latched) {
         return;
     }
     uint32_t now = (uint32_t)clock_time_epoch();

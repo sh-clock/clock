@@ -1161,3 +1161,27 @@ re-wakes 1 s later - no moving-target gate); (2) night alarms
 self-silence: radar-off feeds presence=false, absence age accrues from
 sleep entry, first ring tick latches SILENCED for ALL alarms (see
 alarm_engine.c:432-491) - defeats require_exit + override_schedule.
+
+## Session 21 (2026-12-18) — BOTH stress-wave defects FIXED + proven; S20 committed 4cc1387
+
+1. Static-target wake (defect 1): LD2450 speed (mm/s, offset 8) now exposed
+   as ld2450_moving (>= 30 mm/s, 1-frame hold) in the snapshot; DAY_IDLE
+   wake gate requires motion. Staticwake proof: DAY_IDLE held 180/180 s
+   with a stationary tracked target (pre-fix: woke in 1 s), moving target
+   wakes <= 2 s.
+2. Night-alarm self-silence (defect 2): presence tri-state at the source
+   (s_presence_known; alarm_engine_presence_unknown() when radar
+   off/disconnected per the honest-sensor principle); callers gated on
+   power_modes_ld2450_powered() && ld2450_connected; absence re-stamps
+   on the first verdict after a no-data gap. Nightalarm proof: 06:30 ring
+   inside NIGHT_SLEEP keeps RINGING (no auto-SILENCED) until manual
+   silence; empty-room ring ends via S11 only after 31 s of REAL radar-on
+   absence. Longrun: 67 transitions == schedule, honest DAY_IDLE morning.
+3. Originals stay 95/95 (plain + ASan/UBSan); golden gate 13/13
+   byte-identical (UI untouched); new proofs in download/stress_s20/
+   (fix_master.png, fix_staticwake.png, fix_nightalarm.png + logs).
+4. S20 pushed as 4cc1387 (fuzz 51/51 x2, stress 12/12 x2, regressions
+   136/135/135 x2, mutation battery both-detected, 16-bit harness,
+   CI host-test job, stress wave 95/95 + 6 VLM).
+Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS + PARALLEL
+AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.

@@ -49,6 +49,7 @@ typedef struct {
     bool     hr_valid;
     /* LD2450 */
     bool     ld2450_present;  // someone in the room (gated, light rule)
+    bool     ld2450_moving;   // any target above the wake-speed threshold
     int16_t  ld2450_x_mm;     // last target position
     int16_t  ld2450_y_mm;
     /* VEML7700 */

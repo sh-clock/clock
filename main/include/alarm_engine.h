@@ -40,8 +40,17 @@ void alarm_user_snooze(uint16_t minutes);
 /* LD2450 verdict, fed by the sensor task (LD2450 is the PRIMARY
  * presence sensor during ALARM — the LD6003 is powered down then).
  * "Nobody in the room for CLOCK_ALARM_EXIT_ABSENCE_SECONDS" ends a
- * ringing require_exit alarm: exit proof + SILENCED + bus frame. */
+ * ringing require_exit alarm: exit proof + SILENCED + bus frame.
+ * Feed a verdict ONLY while the radar is powered AND connected. */
 void alarm_engine_set_presence(bool person_present);
+
+/* No-data feed (radar powered off by the night modes, or
+ * disconnected): honest-sensor principle — no-data is NOT "nobody in
+ * the room". Absence accrual is HELD (stamp cleared, nothing latched,
+ * nothing marked present); the next set_presence() verdict starts the
+ * absence clock fresh, so powered-off silence can never age into the
+ * §11 exit rule. */
+void alarm_engine_presence_unknown(void);
 
 /* Called by the event pump when a ring event is observed (opens the
  * escalation slot for require_exit alarms). */

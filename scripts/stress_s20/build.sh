@@ -1,12 +1,15 @@
 #!/bin/bash
 # build.sh — S20 stress harness build (host gcc).
-# Compiles the REAL app sources from the PINNED tree /tmp/stress20/wt
-# (git archive a6fbe81) + REAL LVGL, with the stress_s20 fake IDF.
-# Variant: ./build.sh [asan]
+# Compiles the REAL app sources from the REPO working tree
+# (/home/z/my-project/repos/clock/main) + REAL LVGL, with the
+# stress_s20 fake IDF. (The S20 pin /tmp/stress20/wt=a6fbe81 existed to
+# shield the run from in-flight session-20 edits; that session is
+# committed as 4cc1387, and the defect-fix proof must compile the FIXED
+# working tree.) Variant: ./build.sh [asan]
 set -e
 cd "$(dirname "$0")"            # scripts/stress_s20 (sources live here)
 S="$PWD"
-WT=/tmp/stress20/wt             # pinned tree a6fbe81 (git archive)
+WT=/home/z/my-project/repos/clock
 OUT=/tmp/stress20/build
 mkdir -p "$OUT"
 

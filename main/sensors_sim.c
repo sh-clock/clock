@@ -119,6 +119,7 @@ static void sim_radars(clock_sensors_t *sn)
      * gate": presence needs 2 consecutive frames (implemented in the
      * driver) — sim just exposes the ground truth. */
     sn->ld2450_present = present;
+    sn->ld2450_moving = present;    /* scripted occupant walks about */
     sn->ld2450_x_mm = (int16_t)(800 * cosf((float)t / 5.0f));
     sn->ld2450_y_mm = (int16_t)(600 * sinf((float)t / 7.0f));
     sn->ld2450_connected = true;
@@ -131,8 +132,14 @@ static void sim_radars(clock_sensors_t *sn)
     }
     /* Feed the exit-proof verdict (LD2450 is the primary presence sensor
      * during ALARM; the engine ends a ringing alarm after
-     * CLOCK_ALARM_EXIT_ABSENCE_SECONDS of "nobody in the room"). */
-    alarm_engine_set_presence(sn->ld2450_present);
+     * CLOCK_ALARM_EXIT_ABSENCE_SECONDS of "nobody in the room").
+     * Honest feed, same gate as app_main.c's sensor task: only a
+     * powered, connected radar yields a verdict. */
+    if (power_modes_ld2450_powered() && sn->ld2450_connected) {
+        alarm_engine_set_presence(sn->ld2450_present);
+    } else {
+        alarm_engine_presence_unknown();
+    }
 }
 
 static void sim_veml7700(clock_sensors_t *sn)

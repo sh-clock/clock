@@ -7,7 +7,9 @@
  *  NIGHT_SLEEP: ALL off except SCD30, GNSS, LD6003 (only if it can
  *    detect heart rate — the EN pin gate below). Radios off.
  *  DAY_IDLE: LD6003 off + screen off; LD2450 gates presence; walk-in
- *    -> ACTIVE. Gate is light (avoid false negatives).
+ *    (a MOVING target — a person, not the furniture the radar keeps
+ *    tracking) -> ACTIVE. Gate is light (avoid false negatives: any
+ *    genuine motion wakes).
  *  ACTIVE: everything on, glTF rendering on.
  *  ALARM: LD6003 off (brownout risk); LD2450 on; LEDs+audio ramp.
  *
@@ -267,9 +269,13 @@ void power_modes_tick(void)
         }
         break;
     case CLOCK_MODE_DAY_IDLE:
-        /* Walk-in: LD2450 presence -> ACTIVE. Reset the absence clock
-         * so the just-repowered LD6003 gets its grace period. */
-        if (sn.ld2450_present) {
+        /* Walk-in: a MOVING LD2450 target -> ACTIVE. A static tracked
+         * object (furniture the radar never drops) must not defeat the
+         * absence timeout — ld2450.c flags targets above a small
+         * conservative speed threshold, so any genuine walk-in motion
+         * wakes (the gate stays light). Reset the absence clock so the
+         * just-repowered LD6003 gets its grace period. */
+        if (sn.ld2450_moving) {
             apply_mode(CLOCK_MODE_ACTIVE);
             g_p.last_presence_us = now_us;
         } else if (!sn.ld2450_connected) {
@@ -321,6 +327,19 @@ bool power_modes_radios_off(void)
 {
     return g_p.mode == CLOCK_MODE_NIGHT_STANDBY ||
            g_p.mode == CLOCK_MODE_NIGHT_SLEEP;
+}
+
+/* Is the LD2450 powered in the current mode? Mirrors the apply_mode
+ * table (ACTIVE / DAY_IDLE / ALARM on, night modes off). The sensor
+ * task gates the alarm engine's presence feed on this: a powered-off
+ * radar reports NOTHING, and no-data is not "nobody in the room"
+ * (honest-sensor principle — else a night alarm reads hours of
+ * powered-off silence as absence and silences itself). */
+bool power_modes_ld2450_powered(void)
+{
+    return g_p.mode == CLOCK_MODE_ACTIVE ||
+           g_p.mode == CLOCK_MODE_DAY_IDLE ||
+           g_p.mode == CLOCK_MODE_ALARM;
 }
 
 /* The alarm_override_schedule setting: while set, a firing alarm is

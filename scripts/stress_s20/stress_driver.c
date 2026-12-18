@@ -44,6 +44,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "lvgl.h"
@@ -248,6 +249,7 @@ struct {
     bool hr_valid;
     uint8_t hr_bpm;
     bool ld2450_target;       /* LD2450 tracking a target (person or object) */
+    bool ld2450_moving;       /* the tracked target MOVES (walk-in) vs static */
     float lux;
     float co2, temp, hum;
     bool co2_valid;
@@ -259,6 +261,7 @@ struct {
 } g_world = {
     .person_present = true, .hr_valid = true, .hr_bpm = 62,
     .ld2450_target = true,
+    .ld2450_moving = true,
     .lux = 137.0f,
     .co2 = 815.0f, .temp = 22.5f, .hum = 45.0f, .co2_valid = true,
     .scd30_connected = true, .ld6003_connected = true,
@@ -291,6 +294,7 @@ static void apply_world(void)
     /* LD2450: same EN/MOSFET semantics */
     sn.ld2450_connected = g_world.ld2450_connected && ld2_on;
     sn.ld2450_present = sn.ld2450_connected && g_world.ld2450_target;
+    sn.ld2450_moving = sn.ld2450_present && g_world.ld2450_moving;
 
     /* SCD30 / VEML7700 / GPS stay as scripted (no power gating) */
     sn.scd30_connected = g_world.scd30_connected;
@@ -524,7 +528,14 @@ static void tick_second(int do_render)
 
     clock_sensors_t sn;
     clock_sensors_load(&sn);
-    alarm_engine_set_presence(sn.ld2450_present);
+    /* mirrors app_main.c sensor_task (the honest presence gate): only
+     * a POWERED, CONNECTED LD2450 yields a verdict — radar-off/
+     * disconnected feeds "unknown" (no-data is NOT absence) */
+    if (power_modes_ld2450_powered() && sn.ld2450_connected) {
+        alarm_engine_set_presence(sn.ld2450_present);
+    } else {
+        alarm_engine_presence_unknown();
+    }
     power_modes_tick();
     track_mode("power");
 
@@ -908,6 +919,7 @@ static void scenario_timeline(void)
     g_world.person_present = false;
     g_world.hr_valid = false;
     g_world.ld2450_target = true;
+    g_world.ld2450_moving = false;   /* the tracked object is STATIC */
     {
         int waited = 0;
         while (power_modes_get() == CLOCK_MODE_ACTIVE && waited < 660) {
@@ -921,20 +933,17 @@ static void scenario_timeline(void)
                    "not the both-absent fast path)",
                    clock_mode_name(power_modes_get()), waited);
     }
-    /* REAL APP DEFECT, faithfully recorded: one second later the still-
-     * tracked static LD2450 target wakes DAY_IDLE right back to ACTIVE
-     * (power_modes.c DAY_IDLE branch: any ld2450_present -> ACTIVE,
-     * unconditionally). The absence timeout therefore cannot PERSIST
-     * while the LD2450 tracks any object — the clock loops
-     * ACTIVE (10 min) -> DAY_IDLE (1 s) -> ACTIVE forever and the
-     * screen is off for ~0.2% of the time. Not papered over: counted
-     * as DEFECT and reported. */
+    /* DEFECT 1 FIXED (S20 finding #1): the DAY_IDLE wake gate requires
+     * a MOVING target now (ld2450_moving; power_modes.c), so the still-
+     * tracked STATIC object no longer defeats the absence timeout —
+     * DAY_IDLE persists. (Pre-fix this second woke the clock straight
+     * back to ACTIVE: EVT DEFECT absence_timeout_defeated_by_static_
+     * target, ACTIVE 10 min -> DAY_IDLE 1 s -> ACTIVE forever.) */
     tick_second(1);
-    if (power_modes_get() == CLOCK_MODE_ACTIVE) {
-        printf("EVT DEFECT name=absence_timeout_defeated_by_static_target "
-               "detail=\"DAY_IDLE woke back to ACTIVE after 1 s: the LD2450 "
-               "still tracked the static object (power_modes.c DAY_IDLE "
-               "wake-on-target has no static-object rejection)\"\n");
+    if (power_modes_get() == CLOCK_MODE_DAY_IDLE) {
+        printf("EVT FIX name=static_target_no_wake "
+               "detail=\"DAY_IDLE held with the static LD2450 target "
+               "still tracked (moving-target walk-in gate)\"\n");
     }
     /* Now the object stops being tracked (motion-only tracker drops
      * motionless clutter) and the person is gone: the both-absent fast
@@ -958,6 +967,7 @@ static void scenario_timeline(void)
     /* ---- LD2450 walk-in -> ACTIVE ----------------------------------- */
     skip_until(2026, 12, 18, 8, 20);
     g_world.ld2450_target = true;
+    g_world.ld2450_moving = true;    /* a person WALKS in */
     g_world.person_present = true;
     g_world.hr_valid = true;
     tick_second(1);
@@ -1380,6 +1390,7 @@ static void walk_cycles(int day, int h0, int m0, int step_min, int gap_min,
         g_world.person_present = false;
         g_world.hr_valid = false;
         g_world.ld2450_target = false;
+        g_world.ld2450_moving = false;
         tick_second(0);
         if (power_modes_get() != CLOCK_MODE_DAY_IDLE) {
             assert_log("lr_walkout_cycle", 0,
@@ -1392,6 +1403,7 @@ static void walk_cycles(int day, int h0, int m0, int step_min, int gap_min,
         g_world.person_present = true;
         g_world.hr_valid = true;
         g_world.ld2450_target = true;
+        g_world.ld2450_moving = true;   /* walk-in motion wakes DAY_IDLE */
         tick_second(0);
         if (power_modes_get() != CLOCK_MODE_ACTIVE) {
             assert_log("lr_walkin_cycle", 0,
@@ -1422,53 +1434,46 @@ static void scenario_longrun(void)
                "mode=%s at 06:00 (night + dark)", clock_mode_name(power_modes_get()));
 
     /* ---- alarm #1: 06:30 rings in the dark bedroom ------------------
-     * REAL APP DEFECT (S20 finding #2), asserted honestly: the §11
-     * rule "LD2450 absence >= 30 s ends a ringing alarm" measures the
-     * absence AGE from sleep entry — NIGHT_SLEEP cuts the LD2450
-     * (the engine's ONLY presence source: app_main.c sensor_task ->
-     * alarm_engine_set_presence(sn.ld2450_present)) — so by morning
-     * the age is hours old and presence_tick() silences the wake
-     * alarm in the SAME 1 Hz body iteration that rang it
-     * (schedule_tick -> ring, then presence_tick -> end_one(SILENCED);
-     * alarm_engine.c:498-510). The alarm_override_schedule setting
-     * ("alarm crosses the night boundary") is defeated by this: a
-     * night wake alarm never survives its first tick. */
+     * DEFECT 2 FIXED (S20 finding #2): NIGHT_SLEEP cuts the LD2450, so
+     * the presence feed holds UNKNOWN (no-data is not "nobody home") —
+     * hours of radar-off night can no longer read as absence. ALARM
+     * mode powers the radar back on; the first verdict after the gap
+     * starts the absence clock FRESH (alarm_engine.c), and the sleeper
+     * is tracked => present => the ring is AUDIBLE until the user taps
+     * SILENCE (alarm_override_schedule works across the night boundary). */
     skip_until(2026, 12, 18, 6, 29);
     run_seconds(60, 0);          /* 06:29:01 .. 06:30:00 — fire #1 */
-    exp_trans += 2;              /* drain: NIGHT_SLEEP->ALARM->ACTIVE,
-                                  * next tick: night+dark -> NIGHT_SLEEP */
-    assert_log("lr_alarm1_night_self_silenced",
+    exp_trans++;                 /* NIGHT_SLEEP -> ALARM (ring drain) */
+    assert_log("lr_alarm1_night_rings_audibly",
                g_tap_ring_count == 1 &&
-               power_modes_get() == CLOCK_MODE_ACTIVE &&
-               sim_hw_audio_volume() == 0,
-               "RING #%d fired at 06:30 inside NIGHT_SLEEP and ended "
-               "within the same scheduler tick (released to %s, "
-               "volume=%d%%, never audible)",
+               power_modes_get() == CLOCK_MODE_ALARM &&
+               sim_hw_audio_volume() == 5,
+               "RING #%d at 06:30 inside NIGHT_SLEEP: mode=%s, volume=%d%% "
+               "(ramp started — no same-tick self-silence)",
                g_tap_ring_count, clock_mode_name(power_modes_get()),
                sim_hw_audio_volume());
-    tick_second(0);
-    assert_log("lr_alarm1_back_to_sleep",
-               power_modes_get() == CLOCK_MODE_NIGHT_SLEEP,
-               "mode=%s one tick after the self-silenced ring "
-               "(night + dark demotes the released ACTIVE)",
-               clock_mode_name(power_modes_get()));
-    printf("EVT DEFECT name=night_wake_alarm_self_silence "
-           "detail=\"06:30 wake alarm silenced itself in the same 1 Hz "
-           "tick it fired: NIGHT_SLEEP cuts the LD2450, so the S11 "
-           "absence age equals the whole night (alarm_engine.c "
-           "presence_tick vs power_modes.c NIGHT_SLEEP ld2450 off)\"\n");
-    capture("lr_00_alarm1_night_selfsilenced");
-    /* the user still taps SILENCE 25 s later (real reflex) — no-op on
-     * an already-ended ring; the clock stays asleep (night + dark). */
-    run_seconds(25, 0);
+    /* 20 s into the ring: still ALARM, ramp climbing, one RING, no
+     * auto-SILENCED (pre-fix: presence_tick ended it within 1 s). */
+    run_seconds(20, 0);
+    assert_log("lr_alarm1_keeps_ringing",
+               power_modes_get() == CLOCK_MODE_ALARM &&
+               g_tap_ring_count == 1 && sim_hw_audio_volume() > 5,
+               "after 20 s: mode=%s, RINGs=%d, volume=%d%% (ramp "
+               "continues; radar-off hours accrue no absence)",
+               clock_mode_name(power_modes_get()), g_tap_ring_count,
+               sim_hw_audio_volume());
+    /* the user wakes and taps SILENCE; night+dark returns to sleep */
     tap_button("SILENCE");
     audio_drain();
     tick_second(0);
-    assert_log("lr_alarm1_silenced",
-               power_modes_get() == CLOCK_MODE_NIGHT_SLEEP,
-               "mode=%s after the (already ended) ring: night + dark",
-               clock_mode_name(power_modes_get()));
-    capture("lr_01_alarm1_after_tap");
+    exp_trans += 2;              /* ALARM -> ACTIVE (tap), -> NIGHT_SLEEP */
+    assert_log("lr_alarm1_silenced_back_to_sleep",
+               power_modes_get() == CLOCK_MODE_NIGHT_SLEEP &&
+               sim_hw_audio_volume() == 0,
+               "mode=%s, volume=%d%% after the SILENCE tap (the ring was "
+               "audible to be silenced; night+dark demotes the release)",
+               clock_mode_name(power_modes_get()), sim_hw_audio_volume());
+    capture("lr_00_alarm1_night_rings");
 
     /* ---- morning ---------------------------------------------------- */
     skip_until(2026, 12, 18, 7, 0);
@@ -1561,30 +1566,46 @@ static void scenario_longrun(void)
         exp_trans++;
     }
 
-    /* ---- day 2: the weekly "Wake" fires again at 06:30 in an EMPTY
-     * room (the night cycles left person/target false at 04:45).
-     * Same REAL §11 behavior as the day-1 night ring: the absence
-     * age is hours old, so this 4th ring self-cancels inside the
-     * same second it fires (RING then SILENCED at the same epoch, no
-     * user tap — evidence in the EVT ALARM lines of the run log).
-     * The alarm mode is entered and released inside one drain, then
-     * the night+dark tick returns the clock to NIGHT_SLEEP. */
-    exp_trans += 2;              /* NIGHT_SLEEP->ACTIVE (drain), then
-                                  * ACTIVE->NIGHT_SLEEP (night+dark) */
+    /* the room empties for the night's end (the sleeper left): the
+     * day-2 06:30 ring must meet a REAL empty room — radar-tracked
+     * target gone — so §11's exit rule fires on fresh absence. */
+    g_world.ld2450_target = false;
+    g_world.ld2450_moving = false;
 
-    /* ---- day 2: 07:00 -> ACTIVE ------------------------------------- */
+    /* ---- day 2: the weekly "Wake" fires again at 06:30 in an EMPTY
+     * room. §11 on REAL absence (kept by the defect-2 fix): ALARM mode
+     * powers the radar on, the empty room's first verdict is a FRESH
+     * absence stamp, and 30 s of REAL (radar-on) absence auto-end the
+     * ring via the exit path — the alarm is released to ACTIVE and
+     * the night+dark tick returns the clock to NIGHT_SLEEP. (Pre-fix:
+     * the same ring read hours of radar-off night as absence and
+     * silenced itself inside the firing tick.) */
+    exp_trans += 3;              /* NIGHT_SLEEP->ALARM (ring), ALARM->ACTIVE
+                                  * (30 s real absence), -> NIGHT_SLEEP */
+
+    /* ---- day 2: 07:00 -> the empty house idles ---------------------- */
     skip_until(2026, 12, 19, 6, 59);
     g_world.lux = 200.0f;
     tick_second(0);
     run_seconds(65, 1);
-    exp_trans++;                 /* NIGHT_SLEEP -> ACTIVE at day start */
-    assert_log("lr_morning2", power_modes_get() == CLOCK_MODE_ACTIVE,
-               "mode=%s at 07:00 day 2", clock_mode_name(power_modes_get()));
+    exp_trans += 2;              /* NIGHT_SLEEP -> ACTIVE at day start,
+                                   * then ACTIVE -> DAY_IDLE: the room is
+                                   * EMPTY (the person left before the
+                                   * 06:30 ring) and the radar is on —
+                                   * the honest fast path idles the
+                                   * screen in an empty home */
+    assert_log("lr_morning2", power_modes_get() == CLOCK_MODE_DAY_IDLE,
+               "mode=%s at 07:00 day 2 (day window lifts NIGHT_SLEEP to "
+               "ACTIVE; the on-radar empty room then idles the screen — "
+               "honest, the person really left)",
+               clock_mode_name(power_modes_get()));
     assert_log("lr_day2_absence_silence",
-               g_tap_ring_count == 4 && power_modes_get() == CLOCK_MODE_ACTIVE,
-               "day-2 06:30 ring count=%d, ended without a tap (§11 "
-               "LD2450-absence auto-silence), clock back to %s",
-               g_tap_ring_count, clock_mode_name(power_modes_get()));
+               g_tap_ring_count == 4 && power_modes_get() == CLOCK_MODE_DAY_IDLE,
+               "day-2 06:30 ring count=%d, ended by the §11 auto-silence "
+               "30 s after the ring (REAL radar-on absence — the exit "
+               "rule fires on fresh absence, not the radar-off night); "
+               "clock idles in the empty house",
+               g_tap_ring_count);
     capture("lr_07_morning2");
 
     /* ---- the numbers ------------------------------------------------- */
@@ -1609,12 +1630,208 @@ static void scenario_longrun(void)
                g_skipped);
 }
 
+/* ---- 5. STATIC-TARGET WAKE GATE (defect 1 proof) ------------------- */
+
+static void scenario_staticwake(void)
+{
+    seed_alarms(0);
+    seed_local(2026, 12, 18, 8, 0, 0);
+    apply_world();
+    run_seconds(5, 1);
+    assert_log("sw_boot_active", power_modes_get() == CLOCK_MODE_ACTIVE,
+               "mode=%s (boot)", clock_mode_name(power_modes_get()));
+
+    /* the person leaves 08:05; the radar KEEPS tracking a static object
+     * (chair/bag the LD2450 never drops) — and it does NOT move. */
+    skip_until(2026, 12, 18, 8, 5);
+    g_world.person_present = false;
+    g_world.hr_valid = false;
+    g_world.ld2450_target = true;
+    g_world.ld2450_moving = false;      /* the tracked object is STATIC */
+    {
+        int waited = 0;
+        while (power_modes_get() == CLOCK_MODE_ACTIVE && waited < 660) {
+            tick_second(1);
+            waited++;
+        }
+        assert_log("sw_timeout_to_idle",
+                   power_modes_get() == CLOCK_MODE_DAY_IDLE && waited >= 595,
+                   "mode=%s after %d s (the 10 min absence-timeout path, "
+                   "LD6003-based)", clock_mode_name(power_modes_get()),
+                   waited);
+    }
+    /* the FULL test window with the static target still tracked:
+     * DAY_IDLE must hold — pre-fix the clock woke after 1 s and looped
+     * ACTIVE (10 min) -> DAY_IDLE (1 s) -> ACTIVE forever. */
+    {
+        int held = 0, escapes = 0;
+        for (int i = 0; i < 180; i++) {
+            tick_second(0);
+            if (power_modes_get() == CLOCK_MODE_DAY_IDLE) {
+                held++;
+            } else {
+                escapes++;
+            }
+        }
+        assert_log("sw_static_no_wake", held == 180,
+                   "%d/180 s held in DAY_IDLE with a STATIC LD2450 target "
+                   "tracked (%d escapes; pre-fix: woke after 1 s)",
+                   held, escapes);
+    }
+    capture("sw_01_static_held");
+    assert_log("sw_static_screen_off", g_pwr.screen == 0,
+               "screen=%d", g_pwr.screen);
+    assert_log("sw_static_radar_on", g_pwr.ld2450 == 1,
+               "ld2450_en=%d (DAY_IDLE keeps the radar on — it gates the "
+               "wake)", g_pwr.ld2450);
+
+    /* motion: a person walks in -> wakes within 2 s */
+    g_world.ld2450_moving = true;
+    tick_second(1);
+    if (power_modes_get() != CLOCK_MODE_ACTIVE) {
+        tick_second(1);
+    }
+    assert_log("sw_moving_wakes", power_modes_get() == CLOCK_MODE_ACTIVE,
+               "mode=%s within 2 s of the target starting to move",
+               clock_mode_name(power_modes_get()));
+    capture("sw_02_moving_wakes");
+    assert_log("sw_moving_screen_on", g_pwr.screen == 1, "screen=%d",
+               g_pwr.screen);
+    assert_log("sw_moving_wallpaper", wp_nonblack_pct() > 8.0,
+               "wallpaper resumed: %.1f%% nonblack", wp_nonblack_pct());
+    printf("EVT RENDER phase=staticwake ticks=%d rendered=%d skipped=%d\n",
+           g_render_ticks, g_rendered, g_skipped);
+}
+
+/* ---- 6. NIGHT-ALARM AUDIBILITY (defect 2 proof) -------------------- */
+
+static void scenario_nightalarm(void)
+{
+    /* weekly 06:30 "Wake" (sleeper present) + 06:50 "Empty" (empty room) */
+    clock_alarm_t a[2];
+    memset(a, 0, sizeof(a));
+    snprintf(a[0].id, sizeof(a[0].id),
+             "alm:22222222-2222-4222-8222-222222222222");
+    a[0].kind = CLOCK_ALARM_WEEKLY;
+    a[0].days = 0x7F; a[0].hh = 6; a[0].mm = 30;
+    snprintf(a[0].label, sizeof(a[0].label), "Wake");
+    a[0].enabled = true;
+    snprintf(a[1].id, sizeof(a[1].id),
+             "alm:33333333-3333-4333-8333-333333333333");
+    a[1].kind = CLOCK_ALARM_WEEKLY;
+    a[1].days = 0x7F; a[1].hh = 6; a[1].mm = 50;
+    snprintf(a[1].label, sizeof(a[1].label), "Empty");
+    a[1].enabled = true;
+    clock_row_cache_replace(a, 2);
+
+    seed_local(2026, 12, 18, 6, 0, 0);   /* night window, dark bedroom */
+    g_world.lux = 2.0f;
+    g_world.person_present = true;
+    g_world.hr_valid = true;
+    g_world.ld2450_target = true;        /* the sleeper (radar is OFF) */
+    g_world.ld2450_moving = false;       /* asleep: static, mmWave tracks */
+    apply_world();
+    tick_second(0);
+    assert_log("na_start_sleep", power_modes_get() == CLOCK_MODE_NIGHT_SLEEP,
+               "mode=%s at 06:00 (night + dark)",
+               clock_mode_name(power_modes_get()));
+    assert_log("na_sleep_radar_off", g_pwr.ld2450 == 0,
+               "ld2450_en=%d (NIGHT_SLEEP cuts the radar — the no-data "
+               "precondition of the defect)", g_pwr.ld2450);
+
+    /* 06:30:00 — the wake alarm rings INSIDE NIGHT_SLEEP */
+    skip_until(2026, 12, 18, 6, 29);
+    run_seconds(60, 0);
+    assert_log("na_ring_enters_alarm",
+               g_tap_ring_count == 1 &&
+               power_modes_get() == CLOCK_MODE_ALARM,
+               "RING #%d, mode=%s (alarm_override_schedule crosses the "
+               "night boundary)", g_tap_ring_count,
+               clock_mode_name(power_modes_get()));
+    assert_log("na_ring_volume5", sim_hw_audio_volume() == 5,
+               "volume=%d%% at t=0 (audible start)",
+               sim_hw_audio_volume());
+    assert_log("na_alarm_radar_on", g_pwr.ld2450 == 1,
+               "ld2450_en=%d (ALARM powers the radar for exit detection)",
+               g_pwr.ld2450);
+
+    /* 20 s in: STILL ringing — ramp climbing, one RING, no auto-end.
+     * (Pre-fix: presence_tick read the radar-off night as hours of
+     * absence and SILENCED every ring in the first 1 Hz body.) */
+    run_seconds(20, 0);
+    {
+        int pink, lav;
+        banner_px(&pink, &lav);
+        assert_log("na_keeps_ringing",
+                   power_modes_get() == CLOCK_MODE_ALARM &&
+                   g_tap_ring_count == 1 && sim_hw_audio_volume() > 5,
+                   "after 20 s: mode=%s, RINGs=%d, volume=%d%% (ramp "
+                   "continues, no auto-SILENCED: radar-off hours are "
+                   "unknown, not absence)",
+                   clock_mode_name(power_modes_get()), g_tap_ring_count,
+                   sim_hw_audio_volume());
+        capture("na_00_ringing_t20");
+        assert_log("na_banner_still_up", pink > 1000 && lav > 1000,
+                   "SILENCE %d / SNOOZE %d px (the alarm face persists)",
+                   pink, lav);
+    }
+
+    /* manual SILENCE ends it; night+dark returns to NIGHT_SLEEP */
+    tap_button("SILENCE");
+    audio_drain();
+    tick_second(0);
+    assert_log("na_manual_silence",
+               power_modes_get() == CLOCK_MODE_NIGHT_SLEEP &&
+               sim_hw_audio_volume() == 0,
+               "mode=%s, volume=%d%% after the tap (the ring was audible "
+               "to be silenced)",
+               clock_mode_name(power_modes_get()), sim_hw_audio_volume());
+    capture("na_01_silenced");
+
+    /* 06:50 — the "Empty" alarm rings with NOBODY in the room: ALARM
+     * powers the radar on, the first verdict after the gap is a FRESH
+     * absence, and §11 ends the ring only after >= 30 s of REAL
+     * (radar-on) absence — not in the first tick. */
+    g_world.ld2450_target = false;       /* empty room now */
+    skip_until(2026, 12, 18, 6, 49);
+    run_seconds(60, 0);                  /* 06:50:00 — fire #2 */
+    assert_log("na_ring2_enters_alarm",
+               g_tap_ring_count == 2 &&
+               power_modes_get() == CLOCK_MODE_ALARM,
+               "RING #%d, mode=%s (the empty-room ring still starts)",
+               g_tap_ring_count, clock_mode_name(power_modes_get()));
+    {
+        int waited = 0;
+        while (power_modes_get() == CLOCK_MODE_ALARM && waited < 60) {
+            tick_second(0);
+            waited++;
+        }
+        tick_second(0);
+        assert_log("na_real_absence_wait",
+                   waited >= 30 && power_modes_get() != CLOCK_MODE_ALARM,
+                   "the ring survived %d s before the §11 auto-end "
+                   "(>= 30 s of REAL radar-on absence; pre-fix: ended "
+                   "inside the firing tick)", waited);
+        assert_log("na_real_absence_auto_silenced",
+                   power_modes_get() == CLOCK_MODE_NIGHT_SLEEP &&
+                   sim_hw_audio_volume() == 0 && g_tap_ring_count == 2,
+                   "mode=%s, volume=%d%%, RINGs=%d (§11 'person left => "
+                   "alarm ends' KEPT — on real absence only)",
+                   clock_mode_name(power_modes_get()),
+                   sim_hw_audio_volume(), g_tap_ring_count);
+        capture("na_02_absence_ended");
+    }
+    printf("EVT RENDER phase=nightalarm ticks=%d rendered=%d skipped=%d\n",
+           g_render_ticks, g_rendered, g_skipped);
+}
+
 /* ================= main ============================================== */
 
 int main(int argc, char **argv)
 {
     const char *scn = argc > 1 ? argv[1] : "timeline";
     g_out = argc > 2 ? argv[2] : "/tmp/stress20/run";
+    mkdir(g_out, 0755);    /* captures write PPMs there */
     seed_wall0();
 
     printf("EVT SCENARIO name=%s out=%s\n", scn, g_out);
@@ -1628,6 +1845,10 @@ int main(int argc, char **argv)
         scenario_dropouts();
     } else if (strcmp(scn, "longrun") == 0) {
         scenario_longrun();
+    } else if (strcmp(scn, "staticwake") == 0) {
+        scenario_staticwake();
+    } else if (strcmp(scn, "nightalarm") == 0) {
+        scenario_nightalarm();
     } else {
         fprintf(stderr, "unknown scenario %s\n", scn);
         return 2;

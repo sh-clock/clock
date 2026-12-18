@@ -17,6 +17,11 @@
  * ANY of the two consecutive frames counts as present — i.e. leaving is
  * only declared after 2 empty frames, entering on the first sighting.
  *
+ * Moving gate (walk-in wake, same light rule): a target whose speed is
+ * at least LD2450_WAKE_MOVE_MM_S counts as moving — a person walking is
+ * 0.5-1.5 m/s, furniture the radar keeps tracking sits at ~0, so a few
+ * cm/s separate the two. Debounced like presence (1-frame hold).
+ *
  * SPDX-License-Identifier: GPL-3.0 (frame logic ported from ESPHome
  * Apache-2.0 ld2450.cpp — GPL-compatible as a port with attribution).
  */
@@ -44,7 +49,14 @@ static const char *TAG = "ld2450";
 #define TGT_RES_OFF  10
 #define TGT_STRIDE   8
 
+/* Walk-in wake threshold (mm/s): above this a target is "moving" (a
+ * person walking in); below it the tracked object is static clutter
+ * (furniture) that must not wake the DAY_IDLE clock. A few cm/s keeps
+ * the wake gate light — genuine motion always wakes. */
+#define LD2450_WAKE_MOVE_MM_S 30
+
 static bool s_prev_present;
+static bool s_prev_moving;         /* same 1-frame hold as presence */
 static int64_t s_last_frame_us;   /* esp_timer time of last valid frame */
 static bool s_was_connected;      /* prev-frame connected state: edge-triggers
                                    * the disconnect ESP_LOGW below (gps_nmea.c
@@ -93,21 +105,47 @@ static bool any_target(const uint8_t *f)
     return false;
 }
 
+/* Any RESOLVED target moving at least LD2450_WAKE_MOVE_MM_S => a
+ * walk-in (a person), not static clutter the radar keeps tracking. */
+static bool any_moving_target(const uint8_t *f)
+{
+    for (int i = 0; i < 3; i++) {
+        int16_t x = decode_coordinate(f[TGT_X_OFF + i * TGT_STRIDE],
+                                      f[TGT_X_OFF + i * TGT_STRIDE + 1]);
+        int16_t y = decode_coordinate(f[TGT_Y_OFF + i * TGT_STRIDE],
+                                      f[TGT_Y_OFF + i * TGT_STRIDE + 1]);
+        int32_t dist_sq = (int32_t)x * x + (int32_t)y * y;
+        if (dist_sq == 0) {
+            continue;    /* unresolved slot (ESPHome target_count rule) */
+        }
+        int16_t v = decode_speed(f[TGT_SPEED_OFF + i * TGT_STRIDE],
+                                 f[TGT_SPEED_OFF + i * TGT_STRIDE + 1]);
+        if (v >= LD2450_WAKE_MOVE_MM_S || v <= -LD2450_WAKE_MOVE_MM_S) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void parse_frame(const uint8_t *f, clock_sensors_t *sn)
 {
     if (!frame_valid(f)) {
         return;
     }
     bool raw_present = any_target(f);
+    bool raw_moving = raw_present && any_moving_target(f);
 
     /* Target 1 position for the UI/tracking. */
     sn->ld2450_x_mm = decode_coordinate(f[TGT_X_OFF], f[TGT_X_OFF + 1]);
     sn->ld2450_y_mm = decode_coordinate(f[TGT_Y_OFF], f[TGT_Y_OFF + 1]);
 
     /* "Light gate": enter on first sighting; leave only after 2
-     * consecutive empty frames (false-negative averse per user plan). */
+     * consecutive empty frames (false-negative averse per user plan).
+     * Same hold for the moving flag (one frame of motion persists). */
     sn->ld2450_present = raw_present || s_prev_present;
     s_prev_present = raw_present;
+    sn->ld2450_moving = raw_moving || s_prev_moving;
+    s_prev_moving = raw_moving;
     sn->ld2450_connected = true;
     s_was_connected = true;
 }
@@ -143,7 +181,9 @@ void ld2450_poll(clock_sensors_t *sn)
         s_was_connected = false;
         sn->ld2450_connected = false;
         sn->ld2450_present = false;
+        sn->ld2450_moving = false;
         s_prev_present = false;
+        s_prev_moving = false;
     }
 
     /* 512 B sizing: the LD2450 streams 30-byte frames ~10x/s =
