@@ -578,6 +578,7 @@ int main(int argc, char **argv)
 
     fprintf(g_json, "],\n");
     fprintf(g_json, "\"psram_total_bytes\": %zu,\n", wp_host_psram_total());
+    fprintf(g_json, "\"psram_peak_bytes\": %zu,\n", wp_host_psram_peak());
     fprintf(g_json, "\"non_black_pct\": {\"min\": %.3f, \"max\": %.3f, "
             "\"avg\": %.3f},\n", nb_min, nb_max, nb_sum / 40.0);
     fprintf(g_json, "\"timing\": {\"worst_ms\": %.3f, \"avg_ms\": %.3f},\n",

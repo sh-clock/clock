@@ -53,6 +53,29 @@ link in). Every case is a deliberately malformed glTF 2.0 GLB:
          behind the near plane: clip path)
   n2     one triangle edge exactly ON the near plane (view z ==
          WP_NEAR: the t == 0 clip-lerp boundary)
+  n3     textured quad straddling the near plane at t=0 (verts V1/V2 at
+         view depth 0.936, V3/V4 at -0.0085 < WP_NEAR): the clip must
+         keep the in-front part as a screen band (run_fuzz.py predicts
+         its width) — the m5 mutation class ("drop the whole triangle
+         at the near plane", the historical black-holes bug) empties it
+  p1     valid 524289x1 PNG texture (>2MB decoded RGBA, extreme
+         aspect — the D1 crash probe): the downsample factor must clamp
+         to the short side so no output side is 0; texture served as a
+         1-pixel-tall cache, textured fill in the predicted color
+  p2     the transposed D1 variant: valid 1x524289 PNG
+  p3     valid 1024x1024 PNG (normal aspect): f=4 box downsample to
+         256x256 — locks the cap's intended path (the clamp must not
+         over-reduce ordinary aspects)
+  j_wrap_t_repeat/j_wrap_t_clamp/j_wrap_t_mirror
+         v-axis wrap-boundary quads (REPEAT / CLAMP_TO_EDGE /
+         MIRRORED_REPEAT) with a 1x4 texture and v sweeping 0.9..2.1
+         along y — the v-axis twin of the j_wrap u-axis cases (band
+         edges predicted column-wise by run_fuzz.py)
+  j_wrap_st_mix
+         wrapS=MIRRORED_REPEAT + wrapT=CLAMP_TO_EDGE on a 4x4 texture
+         with BOTH u and v swept 0.9..2.1 — mixed wrapS/wrapT bit
+         packing, row+column predictions (a swapped ws/wt bit flips
+         both)
 
 Hand-computed wrap expectations (used by run_fuzz.py):
   quad x=0.4, y 0.42..0.86, z -0.25..0.25, u linear in z from 0.9
@@ -65,6 +88,12 @@ Hand-computed wrap expectations (used by run_fuzz.py):
   CLAMP   : texel(u) = clamped map        -> single band 3
   (u grows towards +z; screen x for each boundary is predicted by the
   independent pinhole projection in run_fuzz.py.)
+
+The v-axis twins (j_wrap_t_*, 1x4 texture, v swept 0.9..2.1 along
+world y 0.34..0.96, u = 0.5) predict the same band arithmetic down the
+screen COLUMN: REPEAT 3,0,1,2,3,0 / MIRROR 3,2,1,0 / CLAMP single band 3
+(v grows towards screen-UP). j_wrap_st_mix predicts both axes at once
+through the 4x4 texel table.
 
 SPDX-License-Identifier: GPL-3.0
 """
@@ -113,6 +142,21 @@ def png_ihdr_only(png):
     return png[:8 + 8 + 13 + 4]
 
 
+def png_bytes_const(w, h, rgb):
+    """Constant-color RGB PNG of ARBITRARY size — w*h*4 may exceed the
+    renderer's 2 MB decoded-RGBA cap (the D1 probes). zlib handles the
+    constant rows, so even a 524289-texel side stays a few KB."""
+    raw = (b"\x00" + bytes(rgb) * w) * h
+
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)  # 8-bit RGB
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) +
+            chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
 # ---- GLB writer ----------------------------------------------------------
 
 def glb(json_obj, bin_data):
@@ -139,6 +183,25 @@ def u16(seq):
 # 4 distinct texels for the wrap tests: red, green, blue, yellow
 WRAP_TEXELS = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]
 WRAP_PNG = png_bytes(4, 1, WRAP_TEXELS)
+# v-axis twin: 1x4 strip (texel row i = WRAP_TEXELS[i], sampled by v)
+WRAP_PNG_V = png_bytes(1, 4, WRAP_TEXELS)
+# mixed-mode 4x4: MIX_TEXELS[x][y] — the row reveals wrapS (x), the
+# column wrapT (y); 16 distinct RGB565 colors after the shade multiply
+MIX_TEXELS = [[(255 * x // 3, 255 * y // 3, 0) for y in range(4)]
+             for x in range(4)]
+MIX_PNG = png_bytes(4, 4, [MIX_TEXELS[x][y] for y in range(4)
+                           for x in range(4)])
+# D1 probes: constant-color textures whose DECODED RGBA exceeds the
+# renderer's 2 MB cap (2097152 bytes). 524289*1*4 = 2097156 > cap; the
+# transposed twin shares the arithmetic. 1024x1024 (4 MB) is the
+# normal-aspect cap hit: f=4 -> 256x256.
+BIG_TEXEL = (255, 136, 0)
+P1_PNG = png_bytes_const(524289, 1, BIG_TEXEL)
+P2_PNG = png_bytes_const(1, 524289, BIG_TEXEL)
+P3_PNG = png_bytes_const(1024, 1024, BIG_TEXEL)
+# near-straddle case: constant-color square (the fill samples texels
+# but the color stays uniform, so the prediction stays exact)
+N3_PNG = png_bytes_const(4, 4, BIG_TEXEL)
 
 # glTF sampler wrap modes
 REPEAT = 10497
@@ -227,6 +290,38 @@ def wrap_quad(u0, u1):
     return f32(verts), f32(uvs)
 
 
+# v-swept quad frame: taller on screen (~33 rows) than the u-quad's y
+# range so every v band is >= 2 px (the 1-px sliver trim in run_fuzz.py
+# must not eat a real band at either end of the sweep).
+VQ_Y0, VQ_Y1 = 0.34, 0.96
+
+
+def wrap_quad_v(v0, v1):
+    """6 verts (non-indexed), v swept v0..v1 along y VQ_Y0..VQ_Y1,
+    u = 0.5 — the wrap_quad geometry with the sweep axis swapped (the
+    two triangles keep the u-quad's CCW-from-+X winding)."""
+    verts, uvs = [], []
+    zs = [-0.25, -0.25, 0.25, -0.25, 0.25, 0.25]
+    ys = [VQ_Y0, VQ_Y1, VQ_Y1, VQ_Y0, VQ_Y1, VQ_Y0]
+    for z, y in zip(zs, ys):
+        verts += [0.40, y, z]
+        uvs += [0.5, v0 + (v1 - v0) * ((y - VQ_Y0) / (VQ_Y1 - VQ_Y0))]
+    return f32(verts), f32(uvs)
+
+
+def wrap_quad_uv(u0, u1, v0, v1):
+    """6 verts (non-indexed), u swept along z AND v swept along y (the
+    mixed wrapS/wrapT quad: both wrap modes visible in one render)."""
+    verts, uvs = [], []
+    zs = [-0.25, -0.25, 0.25, -0.25, 0.25, 0.25]
+    ys = [VQ_Y0, VQ_Y1, VQ_Y1, VQ_Y0, VQ_Y1, VQ_Y0]
+    for z, y in zip(zs, ys):
+        verts += [0.40, y, z]
+        uvs += [u0 + (u1 - u0) * ((z + 0.25) / 0.5),
+                v0 + (v1 - v0) * ((y - VQ_Y0) / (VQ_Y1 - VQ_Y0))]
+    return f32(verts), f32(uvs)
+
+
 def tri_soup(n):
     """n small triangles scattered on the x=0.4 wall (all near-frame)."""
     pos = []
@@ -244,11 +339,13 @@ def base_doc():
 
 
 def textured_quad_glb(u0=0.1, u1=0.9, wrap_s=REPEAT, wrap_t=REPEAT,
-                      tex=WRAP_PNG, mutate=None):
-    """One textured quad (POSITION + TEXCOORD_0 + material/texture)."""
+                      tex=WRAP_PNG, mutate=None, geom=None):
+    """One textured quad (POSITION + TEXCOORD_0 + material/texture).
+    geom=(pos_bytes, uv_bytes) overrides the default u-swept quad
+    geometry (the v-swept / both-swept / near-straddle variants)."""
     b = B()
     doc = base_doc()
-    pos, uvd = wrap_quad(u0, u1)
+    pos, uvd = geom if geom is not None else wrap_quad(u0, u1)
     pa = acc(b, pos, 5126, 6, "VEC3")
     ua = acc(b, uvd, 5126, 6, "VEC2")
     off, ln = b.add(tex if isinstance(tex, bytes) else WRAP_PNG)
@@ -700,6 +797,51 @@ def build_wrap_case(u0, u1, wrap_s, wrap_t):
     return textured_quad_glb(u0, u1, wrap_s, wrap_t)
 
 
+def build_wrap_t_case(v0, v1, wrap_s, wrap_t):
+    """v-axis wrap quad (u = 0.5 const, v swept along y)."""
+    return textured_quad_glb(wrap_s=wrap_s, wrap_t=wrap_t, tex=WRAP_PNG_V,
+                             geom=wrap_quad_v(v0, v1))
+
+
+def build_st_mix():
+    """Mixed wrapS=MIRROR / wrapT=CLAMP on the 4x4 texture, both u and
+    v swept 0.9..2.1 — exercises the wrap-bit packing with DIFFERENT
+    modes per axis (a swapped ws/wt bit flips both predictions)."""
+    return textured_quad_glb(wrap_s=MIRRORED_REPEAT, wrap_t=CLAMP_TO_EDGE,
+                            tex=MIX_PNG,
+                            geom=wrap_quad_uv(0.9, 2.1, 0.9, 2.1))
+
+
+def build_p1():  # D1 probe: 524289x1 valid PNG, >2MB decoded RGBA
+    return textured_quad_glb(tex=P1_PNG)
+
+
+def build_p2():  # D1 probe, transposed: 1x524289
+    return textured_quad_glb(tex=P2_PNG)
+
+
+def build_p3():  # normal-aspect cap hit: 1024x1024 -> 256x256 (f=4)
+    return textured_quad_glb(tex=P3_PNG)
+
+
+def build_n3():  # near-plane straddle: part of the quad MUST stay visible
+    # V1/V2 sit ~0.936 m in front of the t=0 eye, V3/V4 at view depth
+    # -0.0085 (behind WP_NEAR=0.05). The near clip must keep the
+    # in-front part; the m5 mutation class (drop the whole triangle at
+    # the near plane — the historical black-holes bug) empties the
+    # frame. run_fuzz.py predicts the visible band width at rows 30/80
+    # from an independent Sutherland-Hodgman clip of the same quad.
+    v = [(0.10, 1.55, -0.05), (0.10, 1.55, 0.05),
+         (1.30, 1.55, 0.05), (1.30, 1.55, -0.05)]
+    uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    pos, uvs = [], []
+    for tri in ((0, 1, 2), (0, 2, 3)):
+        for k in tri:
+            pos += list(v[k])
+            uvs += list(uv[k])
+    return textured_quad_glb(tex=N3_PNG, geom=(f32(pos), f32(uvs)))
+
+
 def build_n1():  # one vertex exactly at the t=0 eye position
     # Tri 1: A=(eye) B,C on the far wall; tri 2: A=(eye) C,D. The eye
     # vertex has view-space z == 0 (behind the near plane) at frame 0 —
@@ -781,6 +923,21 @@ CASES = {
     "m3_corrupt_json": build_m3,
     "n1_eye_vertex": build_n1,
     "n2_on_near_plane": build_n2,
+    # case 51 (near-plane regression detector, see build_n3)
+    "n3_near_straddle": build_n3,
+    # cases 44/45/50: the D1 >2MB-RGBA cap probes (extreme aspect wide
+    # / extreme aspect tall / normal-aspect f=4 downsample)
+    "p1_d1_wide": build_p1,
+    "p2_d1_tall": build_p2,
+    "p3_norm_downsample": build_p3,
+    # cases 46-48: the v-axis wrap twins (1x4 texture, v 0.9..2.1)
+    "j_wrap_t_repeat": lambda: build_wrap_t_case(0.9, 2.1, REPEAT, REPEAT),
+    "j_wrap_t_clamp": lambda: build_wrap_t_case(0.9, 2.1, REPEAT,
+                                                CLAMP_TO_EDGE),
+    "j_wrap_t_mirror": lambda: build_wrap_t_case(0.9, 2.1, REPEAT,
+                                                 MIRRORED_REPEAT),
+    # case 49: mixed wrapS/wrapT combo (4x4 texture, both axes swept)
+    "j_wrap_st_mix": build_st_mix,
 }
 
 

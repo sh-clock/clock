@@ -43,3 +43,70 @@ jobs:
             build-${{ matrix.idf }}-${{ matrix.cfg }}/**/bootloader/*.bin
             build-${{ matrix.idf }}-${{ matrix.cfg }}/**/partition_table/*.bin
           retention-days: 7
+
+  # Host-side test gate (session 20). The S19 mutation audit proved a
+  # green build CI coexists with a broken renderer: every injected
+  # renderer bug passed `idf.py build`. This job runs the host test
+  # chain on the same triggers as the build matrix (push/PR), with host
+  # gcc + python3 only — no ESP-IDF toolchain, no IDF clone:
+  #   1. hostile-GLB fuzz matrix (ASan/UBSan) + lifecycle stress
+  #   2. the three render regressions: room / su0303 / scfeff
+  #   3. the host UI-harness golden-snapshot gate
+  # Any case/check failing exits non-zero and fails the job. Artifacts
+  # are deliberately NOT uploaded (billing constraint); the per-case
+  # findings tables print into the job log.
+  host-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install host deps (gcc, make, python3 + pillow/numpy)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc binutils make python3 python3-pip python3-venv
+          python3 -m venv "$HOME/.ht-venv"
+          "$HOME/.ht-venv/bin/pip" install --upgrade pip
+          "$HOME/.ht-venv/bin/pip" install pillow numpy
+          # make the harness scripts' plain `python3` resolve to the
+          # venv (numpy + pillow) in every following step
+          echo "$HOME/.ht-venv/bin" >> "$GITHUB_PATH"
+      # The wp_render harness publishes its PNG/README analysis to a
+      # hardcoded /home/z/my-project/download/... path (the developer
+      # sandbox layout). The DOWNLOAD= overrides below redirect it into
+      # the workspace; keep the default path creatable too so the job
+      # survives a Makefile that stops honoring DOWNLOAD.
+      - name: Prepare harness publish dirs
+        run: |
+          sudo mkdir -p /home/z/my-project/download
+          sudo chown "$(id -un):$(id -gn)" /home/z/my-project/download
+      - name: Fuzz matrix (hostile GLBs through the real renderer, ASan/UBSan)
+        run: |
+          mkdir -p ci-out/wp-fuzz
+          make -C scripts/wp_render fuzz OUT="$PWD/ci-out/wp-fuzz"
+      - name: Lifecycle stress (room / su0303 / scfeff)
+        run: |
+          mkdir -p ci-out/wp-stress
+          make -C scripts/wp_render stress OUT="$PWD/ci-out/wp-stress"
+      - name: Render regression (room)
+        run: |
+          mkdir -p ci-out/wp-room
+          make -C scripts/wp_render render verify DOWNLOAD="$PWD/ci-out/wp-room"
+      - name: Render regression (su0303)
+        run: |
+          mkdir -p ci-out/wp-su0303
+          make -C scripts/wp_render ASSET=su0303 render verify \
+            DOWNLOAD="$PWD/ci-out/wp-su0303"
+      - name: Render regression (scfeff)
+        run: |
+          mkdir -p ci-out/wp-scfeff
+          make -C scripts/wp_render ASSET=scfeff render verify \
+            DOWNLOAD="$PWD/ci-out/wp-scfeff"
+      # Golden-snapshot gate for the host UI harness (S19-A "no golden
+      # UI snapshot gate" / S19-C "no committed golden reference").
+      # TARGET NAME NOTE: assumed `verify-snapshots` unless the
+      # host_harness Makefile lands with a different gate target.
+      - name: Host UI-harness golden-snapshot gate
+        run: make -C scripts/host_harness verify-snapshots

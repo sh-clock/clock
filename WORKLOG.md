@@ -1072,3 +1072,92 @@ AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.
    brightness evidence in download/gltf_wallpaper_scfeff/.
 Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS + PARALLEL
 AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.
+
+## Session 19 (2026-12-18) — testing-chain audit wave (harness fidelity / QEMU / mutation) + findings register
+
+Read-only testing-chain audit wave (three parallel agents at a6fbe81),
+recorded verbatim. Live per-finding status tracking lives in
+download/audit_findings_s20/README.md (the S20 findings register).
+
+### [S19-A] Host harness audit (agent B)
+
+CONFIRMED:
+- host lv_conf LV_COLOR_DEPTH 24 vs target 16
+  (sdkconfig.s3hw:4101/p4:4498)
+- host unbounded malloc vs target 64 KB TLSF (LV_MEM_SIZE 65536,
+  s3hw:3987/4015)
+- psram_peak computed but never reported/asserted
+  (wp_render_harness.c:124)
+- no golden UI snapshot gate; ui_visual_harness performs no comparison
+  (ui_visual_harness.c:98-109)
+
+CONCERNS:
+- wp_task_tick is a hand-copied replica of gltf_wp_task's loop (already
+  drifted once — stale comment citing gltf_wallpaper.c:604-622 vs real
+  1288-1310)
+- fake heap_caps MALLOC_CAP values differ from real IDF (SPIRAM 1<<10,
+  DEFAULT 8BIT|INTERNAL)
+- bake_mirror reads local-space positions (all 3 shipped assets
+  identity-transform, 0 fuzz cases have transforms — latent)
+- PSRAM accounting counts failed allocs (wp_render_harness.c:126-134)
+
+VERIFIED-OK: real sources compiled unmodified in both harnesses; LVGL
+9.6.0 parity; canaries both sides; rasterizer in-bounds by
+construction; seeds realistic/unit-correct; host 800x480 matches
+sim/P4 canvas.
+
+### [S19-B] QEMU emulator audit (agent C)
+
+- recipes provenance verified (espressif official, sha256)
+- fresh 160 s boots of a6fbe81 on both emulators: clean single boot,
+  scfeff executes on-target via graceful no-PSRAM degrade
+  (cgltf_parse failed (1175648 bytes) = exact scfeff size), full mode
+  cycle to NIGHT_STANDBY, no panics
+- s3 flash fidelity 16MB = N16R8
+- CONFIRMED QEMU esp32p4 cannot emulate 32MB flash (unsupported size,
+  source-verified 2/4/8/16MB only) so N32R32 flash geometry is
+  un-emulatable
+- s3 QEMU PSRAM octal probe fails against its SSI device (IDF 6.1.1
+  log: "PSRAM chip is not connected, or wrong PSRAM line mode")
+- capability matrix + on-target-instead list published in
+  download/qemu_audit_s19 (WIPED by recycle — mark as lost-with-recycle,
+  findings live here)
+- QEMU binaries were restored to /home/z/qemu + /home/z/qemu_p4 then
+  wiped by the next recycle
+
+### [S19-C] Mutation/coverage audit (agent D)
+
+- CONFIRMED D1 crash: extreme-aspect >2MB-RGBA texture (524289x1) →
+  gltf_tex.c:127-139 f = max(ceil(w/256), ceil(h/256)) integer division
+  → oh==0 → 0-byte cache → gltf_wallpaper.c:304-306 i=n-1=-1 for n==0
+  → OOB read at :1254 (ASan-proven both variants)
+- Fuzz corpus coverage matrix built (15/43 textured); gaps: >2MB
+  downsample path (D1 hides there), wrapT/mixed-wrap, PNG palette/gray/
+  16-bit variants, >16-texture cap, near-plane textured clip, cap ties
+- Mutation battery: m1 lambert CAUGHT, m2 wrap-swap MISSED by both
+  regressions (fuzz-only), m3 painter-sort room-only (scfeff 134/134
+  PASSED with inverted sort — no occlusion sensitivity), m4 cull CAUGHT,
+  m5 near-plane-drop MISSED BY EVERYTHING (black-holes bug invisible to
+  the whole chain)
+- CI runs only idf.py build — all mutations pass CI
+- Baselines: no committed golden reference; anchors are run-vs-run
+- Probes p1-p9b all reproduced in /tmp (lost with recycle except D1
+  evidence quoted here)
+
+## Session 20 (2026-12-18)
+
+The fixes for D1 (gltf_tex extreme-aspect OOB), the extended fuzz cases, the 16-bit host harness, the golden gates, and the stress-screenshot wave are in flight this session.
+D1 fixed+proven (fuzz 51/51 x2, regressions 136/135/135 x2, 3x42 PPMs
+sha256-identical to published, mutation battery: D1-revert -> p1/p2
+ASan-detect, m5 drop-triangle -> n3_near_straddle CLIP-FAIL);
+harness 16-bit/64KB TLSF (no OOM, 12KB headroom, 13 golden snapshots
+gated); CI host-test job (fuzz+stress+3 regressions+golden gate);
+STRESS WAVE download/stress_s20: 95/95 asserts (timeline 40, ramp 16 -
+125/125 volume samples match 5+(60-5)*t/120 exactly, dropouts 18,
+longrun 21 - 64 transitions/24h in 10.3s ASan clean), 6 VLM calls
+(2 misreads refuted by measurement). TWO REAL DEFECTS FOUND, OPEN:
+(1) static LD2450 target defeats the absence timeout (DAY_IDLE
+re-wakes 1 s later - no moving-target gate); (2) night alarms
+self-silence: radar-off feeds presence=false, absence age accrues from
+sleep entry, first ring tick latches SILENCED for ALL alarms (see
+alarm_engine.c:432-491) - defeats require_exit + override_schedule.

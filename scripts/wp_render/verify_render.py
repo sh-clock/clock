@@ -294,6 +294,17 @@ def main():
 
     st = json.load(open(args.stats))
 
+    # psram_peak (audit A2.2): the harness's peak live heap_caps_malloc
+    # (bake's transient stb decode buffers + parse arrays + texture
+    # cache + framebuffer) must stay under the 8 MB octal-PSRAM budget
+    # of the smallest target (s3hw N16R8); the p4 N32R32 target has 4x
+    # headroom by construction.
+    PEAK_LIMIT = 8 * 1024 * 1024
+    peak = st.get("psram_peak_bytes", 0)
+    check(0 < peak < PEAK_LIMIT,
+          f"psram peak {peak:,} bytes < {PEAK_LIMIT:,} (8 MB s3hw budget; "
+          f"p4 32 MB PSRAM has 4x headroom by construction)")
+
     names = [f"frame_{i:04d}" for i in range(40)] + \
             ["night_standby", "active_return"]
     frames = {}

@@ -5,10 +5,34 @@
 set -e
 cd "$(dirname "$0")/../.."   # repo root
 
-# LVGL source: the component cache copy (stable path across clean builds;
-# falls back to managed_components when present).
+# LVGL source, in priority order:
+#  1. $LVGL_SRC (explicit override: pinned builds, experiments)
+#  2. the Espressif ComponentManager cache copy (dev sandbox)
+#  3. managed_components/lvgl__lvgl (present after any idf.py build)
+#  4. pinned upstream LVGL v9.6.0 tarball, sha256-verified, extracted
+#     into scripts/host_harness/build/ (a fresh CI checkout has
+#     neither the cache nor the untracked managed_components — the
+#     build used to break there; this closes the "source glob depends
+#     on an untracked component cache" defect)
+# Verified S20: a build from (4) renders PPMs byte-identical to (3):
+# the trees differ only in src/draw/espressif/ppa/lv_draw_ppa_buf.c
+# (IDF version guards, dead code on host), so golden snapshots hold
+# for either source path.
 LVGL=${LVGL_SRC:-$(ls -d /home/z/.cache/Espressif/ComponentManager/service_*/lvgl__lvgl_9.6.0* 2>/dev/null | head -1)}
 if [ -z "$LVGL" ] || [ ! -d "$LVGL/src" ]; then LVGL=managed_components/lvgl__lvgl; fi
+if [ ! -d "$LVGL/src" ]; then
+    LVGL_URL=https://github.com/lvgl/lvgl/archive/refs/tags/v9.6.0.tar.gz
+    LVGL_SHA256=b20ee3acc1bba13c62d854f9ebd62e4c51e0b443b1e0225892e86442defa84df
+    LVGL=scripts/host_harness/build/lvgl-9.6.0
+    if [ ! -d "$LVGL/src" ]; then
+        echo "no LVGL source (no cache, no managed_components) — fetching pinned v9.6.0 tarball"
+        mkdir -p scripts/host_harness/build
+        curl -sSL -o scripts/host_harness/build/lvgl-9.6.0.tar.gz "$LVGL_URL" || exit 1
+        echo "$LVGL_SHA256  scripts/host_harness/build/lvgl-9.6.0.tar.gz" | sha256sum -c - || exit 1
+        tar xzf scripts/host_harness/build/lvgl-9.6.0.tar.gz -C scripts/host_harness/build \
+            --wildcards "lvgl-9.6.0/src/*" "lvgl-9.6.0/include/*" || exit 1
+    fi
+fi
 OUT=scripts/host_harness/ui_visual_harness
 
 # libs/ stays excluded EXCEPT src/libs/qrcode/: lv_qrcode.c

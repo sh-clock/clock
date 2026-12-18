@@ -25,7 +25,10 @@
  * (alpha read but ignored — opaque pass), converted once to RGB565 with
  * the renderer's own quantization ((r&0xF8)<<8 | (g&0xFC)<<3 | b>>3), and
  * textures whose decoded RGBA would exceed 2 MB are box-averaged down by
- * an integer factor to <= 256 per side, with the reduction logged.
+ * an integer factor to <= 256 per side, with the reduction logged. The
+ * factor is clamped to the SHORTER side (an extreme-aspect cap hit is
+ * served with its long side at natural size instead of a zero-side
+ * cache), and a degenerate zero-side result is refused outright.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -132,11 +135,41 @@ int wp_tex_decode(const uint8_t *data, size_t len, wp_tex_t *out)
                 f = fh;
             }
         }
+        /* D1 (mutation-audit crash class): an extreme-aspect cap hit
+         * (e.g. a valid 524289x1 PNG — 2097156 bytes RGBA) drives f
+         * past the SHORT side; w/f or h/f then integer-divides to 0,
+         * the cache allocates ZERO bytes, the decode still reports
+         * success, and the fill's wp_texel() hands back n-1 = -1 for
+         * the zero side -> tex->px reads far out of bounds (ASan
+         * heap-buffer-overflow). A reduction factor can never exceed
+         * the shorter side: box-averaging by more would fold that side
+         * below one texel. Clamp so BOTH output sides stay >= 1; the
+         * long side then keeps its natural size (the 524289x1 cap hit
+         * is served as a 1-pixel-tall cache). No-op for every
+         * non-extreme aspect (f <= min(w,h) there already). */
+        if (f > w) {
+            f = w;
+        }
+        if (f > h) {
+            f = h;
+        }
         ESP_LOGW(TAG, "texture %dx%d exceeds the %u-byte RGBA cap: "
                  "box-averaging down by %dx%d -> %dx%d",
                  w, h, WP_TEX_MAX_RGBA, f, f, w / f, h / f);
     }
     const int ow = w / f, oh = h / f;
+
+    /* D1 belt-and-suspenders: with the clamp above, ow and oh are both
+     * >= 1 for any w,h >= 1 — but a degenerate zero-side cache must
+     * never reach the renderer. Refuse the texture (the caller falls
+     * back to the flat color chain), same style as the decode failure
+     * above. */
+    if (ow <= 0 || oh <= 0) {
+        ESP_LOGE(TAG, "texture %dx%d reduces to a degenerate %dx%d "
+                 "cache; refusing", w, h, ow, oh);
+        STBI_FREE(rgba);
+        return -1;
+    }
 
     out->px = wp_tex_malloc((size_t)ow * (size_t)oh * sizeof(uint16_t));
     if (!out->px) {

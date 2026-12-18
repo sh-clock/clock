@@ -269,6 +269,15 @@ static const cgltf_accessor *wp_find_attr(const cgltf_primitive *pr,
  * instead of wrapping — invisible, and it can never index OOB). */
 static int wp_texel(float t, int n, int mode)
 {
+    /* Degenerate side (n <= 0): the caller guards the fill against
+     * zero-side cache entries (see the rasterizer's tex check — decode
+     * refuses them), but this function's contract is that the returned
+     * index can NEVER be out of range; with n == 0 the i = n - 1 clamp
+     * below would hand back -1 (D1's crash path). Index 0 keeps the
+     * contract for any caller. */
+    if (n <= 0) {
+        return 0;
+    }
     /* Clamp the texel-index product into int range BEFORE the cast: a
      * huge-but-finite UV (1e30 parses fine, isfinite passes) would hit
      * (int)(t*n) out of int range — UB (UBSan float-cast-overflow,
@@ -1177,6 +1186,14 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
     for (int i = 0; i < n; i++) {
         const wp_draw_t *d = &s_draw[i];
         const wp_tex_t *tex = d->tex >= 0 ? &s_tex[d->tex] : NULL;
+        /* D1 belt-and-suspenders: a zero-side or empty cache entry
+         * cannot be sampled — wp_tex_decode refuses to produce one,
+         * but if a bug ever let one through, degrade to the triangle's
+         * flat color (the documented fallback color) instead of
+         * reading tex->px out of bounds. */
+        if (tex && (tex->w <= 0 || tex->h <= 0 || !tex->px)) {
+            tex = NULL;
+        }
         const int ws = d->wrap & 3, wt = (d->wrap >> 2) & 3;
 
         int64_t mnx = d->x[0], mxx = d->x[0];

@@ -16,7 +16,17 @@ plain -O2, period determinism).
 The j_wrap_* cases get an extra hand-computed verification: the band
 sequence of texels along the screen row must match the wrap-mode
 arithmetic, and the band boundaries must sit at the screen x predicted
-by an independent from-scratch pinhole projection of the quad.
+by an independent from-scratch pinhole projection of the quad. The
+j_wrap_t_* twins do the same down the screen COLUMN (v-axis), and
+j_wrap_st_mix predicts BOTH axes through a 4x4 texel table (a swapped
+wrapS/wrapT bit flips both predictions). The p1/p2/p3 D1 probes
+(>2MB-RGBA cap textures) must be SERVED: every non-black pixel in the
+exact predicted texel x shade color, plus the reduction logged. The
+n3_near_straddle case (textured quad straddling z=near at t=0) is the
+near-plane regression detector: an independent Sutherland-Hodgman clip
+of the same quad predicts the visible band width at two probe rows —
+the m5 mutation class ("drop the whole triangle at the near plane",
+the historical black-holes bug) empties the frame and fails it.
 
 SPDX-License-Identifier: GPL-3.0
 """
@@ -84,6 +94,19 @@ EXPECTED = {
     "m3_corrupt_json": ("refused", "corrupt JSON refused"),
     "n1_eye_vertex": ("ok", "vertex exactly at the eye: near-plane clip"),
     "n2_on_near_plane": ("ok", "edge exactly on the near plane (t=0 lerp)"),
+    "n3_near_straddle": ("ok", "near-plane clip keeps the visible band "
+                            "(m5 detector: band width predicted)"),
+    "p1_d1_wide": ("ok", "524289x1 cap hit: factor clamped, texture "
+                         "served (1-pixel-tall), textured fill"),
+    "p2_d1_tall": ("ok", "1x524289 cap hit: factor clamped, texture "
+                         "served, textured fill"),
+    "p3_norm_downsample": ("ok", "1024x1024 -> 256x256 box downsample, "
+                                 "textured fill"),
+    "j_wrap_t_repeat": ("ok", "v-axis REPEAT bands 3,0,1,2,3,0 @ v=1.0..2.0"),
+    "j_wrap_t_clamp": ("ok", "v-axis CLAMP single band 3"),
+    "j_wrap_t_mirror": ("ok", "v-axis MIRROR bands 3,2,1,0 @ v=1.25..1.75"),
+    "j_wrap_st_mix": ("ok", "wrapS=MIRROR u bands + wrapT=CLAMP "
+                              "(4x4 texel, row + column predicted)"),
 }
 
 
@@ -238,13 +261,29 @@ def texel_index(u, mode):
 def shaded_color(t, s):
     """texel x shade -> the RGB565 the renderer writes, round-tripped
     through write_ppm's 5->8-bit expand and read_ppm's masked re-pack."""
-    rgb = [min(255, max(0, int(WRAP_TEXELS[t][c] * s + 0.5)))
-           for c in range(3)]
+    return shaded_color_rgb(WRAP_TEXELS[t], s)
+
+
+def shaded_color_rgb(rgb, s):
+    """(r,g,b) 8-bit texel x shade -> the renderer's EXACT fill math:
+    the texel is quantized to RGB565 when the bake builds the cache,
+    expanded back to 8 bits in the fill loop, multiplied by the flat
+    shade (round-half-up), clamped, re-quantized — then round-tripped
+    through the PPM write/read (pack(expand(p)) == p, kept explicit).
+    The classic 4 wrap texels are 0/255 per channel, so this is
+    value-identical to the original shaded_color for them."""
     p = ((rgb[0] & 0xF8) << 8) | ((rgb[1] & 0xFC) << 3) | (rgb[2] >> 3)
     r5, g6, b5 = (p >> 11) & 31, (p >> 5) & 63, p & 31
-    rgb = [(r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4),
-           (b5 << 3) | (b5 >> 2)]
-    return ((rgb[0] & 0xF8) << 8) | ((rgb[1] & 0xFC) << 3) | (rgb[2] >> 3)
+    e = [(r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4),
+         (b5 << 3) | (b5 >> 2)]
+    r = min(255, max(0, int(e[0] * s + 0.5)))
+    g = min(255, max(0, int(e[1] * s + 0.5)))
+    b = min(255, max(0, int(e[2] * s + 0.5)))
+    q = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+    r5, g6, b5 = (q >> 11) & 31, (q >> 5) & 63, q & 31
+    e = [(r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4),
+         (b5 << 3) | (b5 >> 2)]
+    return ((e[0] & 0xF8) << 8) | ((e[1] & 0xFC) << 3) | (e[2] >> 3)
 
 
 def bary_u(vs, px_, py_):
@@ -261,6 +300,103 @@ def bary_u(vs, px_, py_):
     if w0 < -1e-9 or w1 < -1e-9 or w2 < -1e-9:
         return None
     return w0 * u0 + w1 * u1 + w2 * u2
+
+
+def bary_uv(vs, px_, py_):
+    """Affine (screen-space barycentric) (u, v) at pixel center, or None
+    when outside — the 2-attribute twin of bary_u (vs entries carry
+    (sx, sy, u, v))."""
+    (x0, y0, u0, v0), (x1, y1, u1, v1), (x2, y2, u2, v2) = vs
+    d = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+    if d == 0:
+        return None
+    w1 = ((px_ - x0) * (y2 - y0) - (x2 - x0) * (py_ - y0)) / d
+    w2 = ((x1 - x0) * (py_ - y0) - (px_ - x0) * (y1 - y0)) / d
+    w0 = 1.0 - w1 - w2
+    if w0 < -1e-9 or w1 < -1e-9 or w2 < -1e-9:
+        return None
+    return (w0 * u0 + w1 * u1 + w2 * u2, w0 * v0 + w1 * v1 + w2 * v2)
+
+
+# The v-swept quad in world space (gen_fuzz_glbs.wrap_quad_v(0.9, 2.1)):
+# x=0.4 plane, y VQ_Y0..VQ_Y1, z -0.25..0.25, v linear in y, u = 0.5.
+VQ_Y0, VQ_Y1 = 0.34, 0.96
+VQ_TRI_W = [
+    [(0.40, VQ_Y0, -0.25), (0.40, VQ_Y1, -0.25), (0.40, VQ_Y1, 0.25)],
+    [(0.40, VQ_Y0, -0.25), (0.40, VQ_Y1, 0.25), (0.40, VQ_Y0, 0.25)],
+]
+
+
+def v_of(y):
+    return 0.9 + (y - VQ_Y0) / (VQ_Y1 - VQ_Y0) * 1.2
+
+
+def expected_col(col_x, mode):
+    """Independent from-scratch prediction of one screen COLUMN for the
+    v-swept quad: pinhole-project, walk the pixel centers down the
+    column, affine-barycentric v, wrap arithmetic, lambert shade,
+    RGB565 quantization (the vertical twin of expected_row)."""
+    col = [0] * H
+    for tri in VQ_TRI_W:
+        vs = [project(v[0], v[1], v[2]) + (0.5, v_of(v[1])) for v in tri]
+        s = tri_shade(tri)
+        xsc = col_x + 0.5
+        if not (min(v[0] for v in vs) - 0.5 <= xsc <=
+                max(v[0] for v in vs) + 0.5):
+            continue
+        for y in range(H):
+            uv = bary_uv(vs, xsc, y + 0.5)
+            if uv is None:
+                continue
+            col[y] = shaded_color(texel_index(uv[1], mode), s)
+    return col
+
+
+# The mixed quad uses the same VQ_TRI_W geometry with BOTH attributes
+# swept (gen_fuzz_glbs.wrap_quad_uv(0.9, 2.1, 0.9, 2.1)); the 4x4 texel
+# table MIX_TEXELS[x][y] mirrors gen_fuzz_glbs (x from wrapS, y wrapT).
+MIX_TEXELS = [[(255 * x // 3, 255 * y // 3, 0) for y in range(4)]
+             for x in range(4)]
+
+
+def expected_mixed_row(row_y, mode_s, mode_t):
+    row = [0] * W
+    for tri in VQ_TRI_W:
+        vs = [project(v[0], v[1], v[2]) + (u_of(v[2]), v_of(v[1]))
+              for v in tri]
+        s = tri_shade(tri)
+        ysc = row_y + 0.5
+        if not (min(v[1] for v in vs) - 0.5 <= ysc <=
+                max(v[1] for v in vs) + 0.5):
+            continue
+        for x in range(W):
+            uv = bary_uv(vs, x + 0.5, ysc)
+            if uv is None:
+                continue
+            t = MIX_TEXELS[texel_index(uv[0], mode_s)][
+                texel_index(uv[1], mode_t)]
+            row[x] = shaded_color_rgb(t, s)
+    return row
+
+
+def expected_mixed_col(col_x, mode_s, mode_t):
+    col = [0] * H
+    for tri in VQ_TRI_W:
+        vs = [project(v[0], v[1], v[2]) + (u_of(v[2]), v_of(v[1]))
+              for v in tri]
+        s = tri_shade(tri)
+        xsc = col_x + 0.5
+        if not (min(v[0] for v in vs) - 0.5 <= xsc <=
+                max(v[0] for v in vs) + 0.5):
+            continue
+        for y in range(H):
+            uv = bary_uv(vs, xsc, y + 0.5)
+            if uv is None:
+                continue
+            t = MIX_TEXELS[texel_index(uv[0], mode_s)][
+                texel_index(uv[1], mode_t)]
+            col[y] = shaded_color_rgb(t, s)
+    return col
 
 
 def expected_row(row_y, mode):
@@ -348,6 +484,223 @@ WRAP_EXPECT = {
     "j_wrap_clamp": ([3], []),
 }
 
+# v-axis twins (band sequence in ASCENDING v; the screen column reads
+# it top-down = descending v, mirrored — expected_col predicts it).
+WRAP_EXPECT_V = {
+    "j_wrap_t_repeat": ([3, 0, 1, 2, 3, 0], [1.0, 1.25, 1.5, 1.75, 2.0]),
+    "j_wrap_t_mirror": ([3, 2, 1, 0], [1.25, 1.5, 1.75]),
+    "j_wrap_t_clamp": ([3], []),
+}
+
+# The >2MB-RGBA cap probes: the reduction the bake must log (exact
+# downsampled size — pins the clamp semantics per case).
+D1_LOG = {
+    "p1_d1_wide": "-> 524289x1",
+    "p2_d1_tall": "-> 1x524289",
+    "p3_norm_downsample": "-> 256x256",
+}
+
+# The constant color of the big/near textures (gen_fuzz_glbs.BIG_TEXEL).
+BIG_TEXEL = (255, 136, 0)
+
+
+def _cmp_runs(obs, exp, what, idx):
+    """Shared run comparison (sequence + edges within 1.25 px)."""
+    ocols = [c for c, _, _ in obs]
+    ecols = [c for c, _, _ in exp]
+    if ocols != ecols:
+        return False, ("band sequence [%s] != predicted [%s] (%s %d)" %
+                       (" ".join(format(c, "04x") for c in ocols),
+                        " ".join(format(c, "04x") for c in ecols), what, idx))
+    oedges = [(obs[i][2] + obs[i + 1][1] + 1) / 2.0
+              for i in range(len(obs) - 1)]
+    eedges = [(exp[i][2] + exp[i + 1][1] + 1) / 2.0
+              for i in range(len(exp) - 1)]
+    if len(oedges) != len(eedges):
+        return False, ("%s %d: %d band edges, predicted %d" %
+                       (what, idx, len(oedges), len(eedges)))
+    for o, e in zip(oedges, eedges):
+        if abs(o - e) > 1.25:
+            return False, ("%s %d: band edge at %.1f, predicted %.1f" %
+                          (what, idx, o, e))
+    return True, ("%s %d: %d bands, %d edges within 1.25 px of the "
+                  "independent affine prediction"
+                  % (what, idx, len(set(ocols)), len(oedges)))
+
+
+def band_check_col(case, out_dir, bands, boundaries):
+    """v-axis twin of band_check: the rendered wrap bands down the best
+    screen COLUMN must match the independent column prediction (same
+    color-run sequence, band edges within 1.25 px)."""
+    ppm = os.path.join(out_dir, "frame_0000.ppm")
+    if not os.path.exists(ppm):
+        return False, "no frame_0000.ppm (nothing rendered?)"
+    px = read_ppm(ppm)
+    cov = [sum(1 for y in range(H) if px[y * W + x] != 0) for x in range(W)]
+    best = max(range(W), key=lambda x: cov[x])
+    if cov[best] < 20:
+        return False, "quad not visible in frame_0000"
+    mode = case.rsplit("_", 1)[1]          # repeat | clamp | mirror
+    obs = trim_runs(runs_of_row([px[y * W + best] for y in range(H)]))
+    exp = trim_runs(runs_of_row(expected_col(best, mode)))
+    if not obs or not exp:
+        return False, "no colored band in column %d" % best
+    return _cmp_runs(obs, exp, "column", best)
+
+
+def d1_check(case, out_dir):
+    """>2MB-RGBA cap probes (p1/p2/p3): the texture must be SERVED —
+    every non-black pixel in the exact predicted texel x shade color.
+    A flat-color fallback (refused decode or a failed bind) paints
+    WHITE x shade and fails; a degenerate zero-side cache (the D1
+    crash class) aborts under ASan before this runs."""
+    ppm = os.path.join(out_dir, "frame_0000.ppm")
+    if not os.path.exists(ppm):
+        return False, "no frame_0000.ppm (nothing rendered?)"
+    px = read_ppm(ppm)
+    cov = [sum(1 for x in range(W) if px[y * W + x] != 0) for y in range(H)]
+    best = max(range(H), key=lambda y: cov[y])
+    if cov[best] < 25:
+        return False, "quad not visible in frame_0000"
+    s = tri_shade(WRAP_TRI_W[0])
+    want = shaded_color_rgb(BIG_TEXEL, s)
+    fb = shaded_color_rgb((255, 255, 255), s)   # flat fallback color
+    if want == fb:
+        return False, "vacuous: fallback color == texel color"
+    bad = sum(1 for p in px if p != 0 and p != want)
+    if bad:
+        return False, ("%d non-black pixels are not the predicted texel "
+                       "x shade color %04x (fallback?)" % (bad, want))
+    return True, ("all covered pixels are the exact texel x shade "
+                   "color %04x (fallback %04x distinct)" % (want, fb))
+
+
+def mixed_check(case, out_dir):
+    """j_wrap_st_mix (wrapS=MIRROR, wrapT=CLAMP, 4x4 texture, both axes
+    swept): the best ROW must show the u-driven MIRROR bands and the
+    best COLUMN must match the 2D prediction — a swapped ws/wt wrap bit
+    flips both (and the case asserts the swap actually differs, so it
+    is never vacuous)."""
+    ppm = os.path.join(out_dir, "frame_0000.ppm")
+    if not os.path.exists(ppm):
+        return False, "no frame_0000.ppm (nothing rendered?)"
+    px = read_ppm(ppm)
+    covr = [sum(1 for x in range(W) if px[y * W + x] != 0) for y in range(H)]
+    br = max(range(H), key=lambda y: covr[y])
+    covc = [sum(1 for y in range(H) if px[y * W + x] != 0) for x in range(W)]
+    bc = max(range(W), key=lambda x: covc[x])
+    if covr[br] < 20 or covc[bc] < 20:
+        return False, "quad not visible in frame_0000"
+    obs_r = trim_runs(runs_of_row([px[br * W + x] for x in range(W)]))
+    exp_r = trim_runs(runs_of_row(expected_mixed_row(br, "mirror", "clamp")))
+    if not obs_r or not exp_r:
+        return False, "no colored band in row %d" % br
+    ok, det = _cmp_runs(obs_r, exp_r, "row", br)
+    if not ok:
+        return ok, det
+    obs_c = trim_runs(runs_of_row([px[y * W + bc] for y in range(H)]))
+    exp_c = trim_runs(runs_of_row(expected_mixed_col(bc, "mirror", "clamp")))
+    if not obs_c or not exp_c:
+        return False, "no colored band in column %d" % bc
+    ok, det2 = _cmp_runs(obs_c, exp_c, "column", bc)
+    if not ok:
+        return ok, det2
+    # vacuity: swapped wrapS/wrapT bits must predict a DIFFERENT row
+    sw = trim_runs(runs_of_row(expected_mixed_row(br, "clamp", "mirror")))
+    if [c for c, _, _ in sw] == [c for c, _, _ in exp_r]:
+        return False, "vacuous: swapped wrap bits predict the same row"
+    return True, det + "; " + det2 + "; swap-sensitive"
+
+
+# The near-straddle quad in world space (gen_fuzz_glbs.build_n3):
+# V1/V2 ~0.936 m in front of the t=0 eye, V3/V4 at view depth -0.0085
+# (behind WP_NEAR=0.05) — both triangles straddle the near plane.
+NEAR = 0.05
+N3_TRI_W = [
+    [(0.10, 1.55, -0.05), (0.10, 1.55, 0.05), (1.30, 1.55, 0.05)],
+    [(0.10, 1.55, -0.05), (1.30, 1.55, 0.05), (1.30, 1.55, -0.05)],
+]
+
+
+def _t0_camera():
+    """Eye + view basis at t=0 (the same look-at math as project())."""
+    ex, ey, ez = CAM_R * math.cos(0.0), CAM_Y, CAM_R * math.sin(0.0)
+    fwd = [-ex, TGT_Y - ey, -ez]
+    fl = math.sqrt(sum(v * v for v in fwd))
+    fwd = [v / fl for v in fwd]
+    rgt = [-fwd[2], 0.0, fwd[0]]
+    rl = math.sqrt(sum(v * v for v in rgt))
+    rgt = [v / rl for v in rgt]
+    up = [rgt[1] * fwd[2] - rgt[2] * fwd[1],
+          rgt[2] * fwd[0] - rgt[0] * fwd[2],
+          rgt[0] * fwd[1] - rgt[1] * fwd[0]]
+    return (ex, ey, ez), fwd, rgt, up
+
+
+def near_straddle_check(case, out_dir):
+    """The near-plane regression detector (m5 class: 'drop the whole
+    triangle at the near plane' — the historical black-holes bug).
+    Independent Sutherland-Hodgman clip of the straddle quad in view
+    space + projection predicts the visible band; the rendered band
+    width at two probe rows must match within 2 px and every covered
+    pixel must be the exact texel x shade color (so a whole-triangle
+    drop, an unclipped blowup, or a texture fallback all fail)."""
+    ppm = os.path.join(out_dir, "frame_0000.ppm")
+    if not os.path.exists(ppm):
+        return False, "no frame_0000.ppm (nothing rendered?)"
+    px = read_ppm(ppm)
+    (ex, ey, ez), fwd, rgt, up = _t0_camera()
+    focal = (H * 0.5) / math.tan(math.radians(FOV_DEG * 0.5))
+    quad = N3_TRI_W[0][0], N3_TRI_W[0][1], N3_TRI_W[0][2], N3_TRI_W[1][2]
+    view = []
+    for p in quad:
+        d = [p[0] - ex, p[1] - ey, p[2] - ez]
+        view.append([sum(a * b for a, b in zip(d, rgt)),
+                     sum(a * b for a, b in zip(d, up)),
+                     sum(a * b for a, b in zip(d, fwd))])
+    clipped = []
+    for i in range(len(view)):
+        a, b = view[i], view[(i + 1) % len(view)]
+        ina, inb = a[2] >= NEAR, b[2] >= NEAR
+        if ina:
+            clipped.append(a)
+        if ina != inb:
+            t = (NEAR - a[2]) / (b[2] - a[2])
+            clipped.append([a[k] + (b[k] - a[k]) * t for k in range(3)])
+    if len(clipped) < 3:
+        return False, "independent clip kept nothing (bad quad?)"
+    scr = [(W * 0.5 + focal * p[0] / p[2],
+            H * 0.5 - focal * p[1] / p[2]) for p in clipped]
+    want = shaded_color_rgb(BIG_TEXEL, tri_shade(N3_TRI_W[0]))
+    for row in (30, 80):
+        ysc = row + 0.5
+        xs = []
+        for i in range(len(scr)):
+            (x1, y1), (x2, y2) = scr[i], scr[(i + 1) % len(scr)]
+            if (y1 <= ysc < y2) or (y2 <= ysc < y1):
+                xs.append(x1 + (ysc - y1) / (y2 - y1) * (x2 - x1))
+        if len(xs) < 2:
+            return False, "probe row %d outside the predicted band" % row
+        plo = int(math.ceil(min(xs) - 0.5))
+        phi = int(math.floor(max(xs) - 0.5))
+        obs = [x for x in range(W) if px[row * W + x] != 0]
+        if not obs:
+            return False, ("row %d EMPTY — whole-triangle near drop (m5 "
+                           "class); predicted band [%d,%d]"
+                           % (row, plo, phi))
+        if abs(min(obs) - plo) > 2 or abs(max(obs) - phi) > 2:
+            return False, ("row %d band [%d,%d] != predicted [%d,%d]"
+                           % (row, min(obs), max(obs), plo, phi))
+        bad = [x for x in obs if px[row * W + x] != want]
+        if bad:
+            return False, ("row %d: %d/%d pixels not the predicted texel "
+                           "color" % (row, len(bad), len(obs)))
+    bad = sum(1 for p in px if p != 0 and p != want)
+    if bad:
+        return False, "%d stray pixels outside the band color" % bad
+    return True, ("band rows 30/80 match the independent clipped "
+                  "projection; color %04x exact" % want)
+
 
 def run_matrix(args):
     rows = []
@@ -388,6 +741,33 @@ def run_matrix(args):
         if case == "e1_no_texcoord" and verdict == "PASS":
             if "flat color fallback" not in out and "unsupported" not in out:
                 verdict, detail = "MISMATCH", "no fallback logged for e1"
+        # D1 probes: the >2MB-RGBA cap must log the exact reduction and
+        # SERVE the texture (predicted texel x shade color everywhere)
+        if case in D1_LOG:
+            if verdict == "PASS" and D1_LOG[case] not in out:
+                verdict, detail = "MISMATCH", ("cap log missing '%s'"
+                                               % D1_LOG[case])
+            if verdict == "PASS":
+                ok, ddetail = d1_check(case, frames)
+                if not ok:
+                    verdict = "MISMATCH"
+                detail += "; d1: " + ddetail
+        # v-axis wrap twins: column band prediction
+        if case in WRAP_EXPECT_V and verdict == "PASS":
+            bands, bounds = WRAP_EXPECT_V[case]
+            ok, wdetail = band_check_col(case, frames, bands, bounds)
+            verdict = "PASS" if ok else "WRAP-FAIL"
+            detail += "; wrapT: " + wdetail
+        # mixed wrapS/wrapT: row + column 2D prediction
+        if case == "j_wrap_st_mix" and verdict == "PASS":
+            ok, wdetail = mixed_check(case, frames)
+            verdict = "PASS" if ok else "WRAP-FAIL"
+            detail += "; wrapST: " + wdetail
+        # near-plane regression detector (m5 class)
+        if case == "n3_near_straddle" and verdict == "PASS":
+            ok, ndetail = near_straddle_check(case, frames)
+            verdict = "PASS" if ok else "CLIP-FAIL"
+            detail += "; near: " + ndetail
         rows.append((case, want, verdict, detail, ms))
         print(f"{case:22s} want={want:8s} -> {verdict:9s} {detail} "
               f"[{ms:.0f} ms]")

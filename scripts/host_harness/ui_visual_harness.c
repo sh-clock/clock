@@ -59,28 +59,39 @@ static uint8_t s_draw[HW_W * 16 * 3];
 
 static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
 {
-    /* LVGL RGB888 memory order is B,G,R (verified); swap to R,G,B. */
+    /* LV_COLOR_DEPTH 16 (target-mirrored): the draw buffer is RGB565
+     * uint16, native little-endian (LV_COLOR_16_SWAP is unset in every
+     * target sdkconfig). Expand each pixel to RGB888 for the PPM with
+     * bit replication ((c5<<3)|(c5>>2) / (g6<<2)|(g6>>4)) — the exact
+     * expansion the repo's S18 analysis uses (from565 in
+     * verify_render_s18.py), so host PPMs and the S18 toolchain share
+     * one decode convention and a 565 full-scale pixel decodes to
+     * (255,255,255), not 248. Stride is tight: LV_DRAW_BUF_STRIDE_ALIGN
+     * is 1 (default; target CONFIG_LV_DRAW_BUF_STRIDE_ALIGN=1), so row
+     * stride = w * 2 bytes. */
     const int w = area->x2 - area->x1 + 1;
     const int h = area->y2 - area->y1 + 1;
     if (w > 0 && h > 0) {
-        size_t n = (size_t)w * h;
-        uint8_t *p = px;
-        for (size_t i = 0; i < n; i++, p += 3) {
-            uint8_t b0 = p[0];
-            p[0] = p[2];
-            p[2] = b0;
-        }
+        const uint16_t *p16 = (const uint16_t *)px;
         for (int row = 0; row < h; row++) {
             if (area->y1 + row >= HW_H) {
                 break;
             }
-            size_t dst = ((size_t)(area->y1 + row) * HW_W + area->x1) * 3;
-            size_t src = ((size_t)row * w) * 3;
-            size_t bytes = (size_t)w * 3;
+            uint8_t *dst = s_fb +
+                ((size_t)(area->y1 + row) * HW_W + area->x1) * 3;
+            int cols = w;
             if (area->x1 + w > HW_W) {
-                bytes = (size_t)(HW_W - area->x1) * 3;
+                cols = HW_W - area->x1;
             }
-            memcpy(s_fb + dst, px + src, bytes);
+            for (int x = 0; x < cols; x++) {
+                uint16_t v = p16[(size_t)row * w + x];
+                uint8_t r5 = (uint8_t)((v >> 11) & 0x1F);
+                uint8_t g6 = (uint8_t)((v >> 5) & 0x3F);
+                uint8_t b5 = (uint8_t)(v & 0x1F);
+                *dst++ = (uint8_t)((r5 << 3) | (r5 >> 2));
+                *dst++ = (uint8_t)((g6 << 2) | (g6 >> 4));
+                *dst++ = (uint8_t)((b5 << 3) | (b5 >> 2));
+            }
         }
     }
     lv_display_flush_ready(disp);
@@ -106,6 +117,40 @@ static void write_ppm(const char *path)
     fwrite(s_fb, 1, sizeof(s_fb), f);
     fclose(f);
     printf("wrote %s\n", path);
+}
+
+/* ---- LVGL heap monitor (builtin TLSF, 64 KB pool = target config) ---
+ * The builtin allocator tracks cur_used/max_used (high-water mark) in
+ * the global TLSF state (src/stdlib/builtin/lv_tlsf_private.h), and
+ * lv_mem_monitor() reports it as mon.max_used. Because it is a running
+ * global max, each page's OWN peak is measured by resetting max_used
+ * to cur_used at page start (mem_page_begin) and reading it back when
+ * the page snap is written (mem_page_end). free_biggest_size is the
+ * true OOM-proximity indicator: an lv_malloc fails when it exceeds the
+ * biggest free block, even with free_size left. */
+#include "core/lv_global.h"   /* private: LV_GLOBAL_DEFAULT()->tlsf_state */
+
+static size_t s_peak_global;
+
+static void mem_page_begin(void)
+{
+    LV_GLOBAL_DEFAULT()->tlsf_state.max_used =
+        LV_GLOBAL_DEFAULT()->tlsf_state.cur_used;   /* reset page peak */
+}
+
+static void mem_page_end(const char *page)
+{
+    lv_mem_monitor_t m;
+    lv_mem_monitor(&m);
+    if (m.max_used > s_peak_global) {
+        s_peak_global = m.max_used;
+    }
+    printf("memmon[%s]: pool=%u used=%u(%d%%) free=%u biggest_free=%u "
+           "page_peak=%u global_peak=%u frag=%d%%\n",
+           page, (unsigned)m.total_size,
+           (unsigned)(m.total_size - m.free_size), (int)m.used_pct,
+           (unsigned)m.free_size, (unsigned)m.free_biggest_size,
+           (unsigned)m.max_used, (unsigned)s_peak_global, (int)m.frag_pct);
 }
 
 static void seed_time(int hour, int min, int sec)
@@ -253,6 +298,7 @@ int main(int argc, char **argv)
     harness_set_fake_alarms();
 
     /* ---- 1) ACTIVE mode face ---- */
+    mem_page_begin();
     seed_time(7, 30, 0);
     power_modes_set(CLOCK_MODE_ACTIVE);
     ui_clock_face_init();
@@ -260,16 +306,20 @@ int main(int argc, char **argv)
     pump(500);
     snprintf(path, sizeof(path), "%s_active.ppm", prefix);
     write_ppm(path);
+    mem_page_end("active");
 
     /* ---- 2) NIGHT_STANDBY mode face (orange-on-black) ---- */
+    mem_page_begin();
     seed_time(2, 15, 0);
     power_modes_set(CLOCK_MODE_NIGHT_STANDBY);
     ui_clock_face_tick();
     pump(500);
     snprintf(path, sizeof(path), "%s_night.ppm", prefix);
     write_ppm(path);
+    mem_page_end("night");
 
     /* ---- 3) calendar view (own screen: show + refresh) ---- */
+    mem_page_begin();
     seed_time(7, 30, 0);
     power_modes_set(CLOCK_MODE_ACTIVE);
     ui_calendar_init();
@@ -278,8 +328,10 @@ int main(int argc, char **argv)
     pump(500);
     snprintf(path, sizeof(path), "%s_calendar.ppm", prefix);
     write_ppm(path);
+    mem_page_end("calendar");
 
     /* ---- 4) settings view (own screen: show) ---- */
+    mem_page_begin();
     ui_settings_init();
     ui_settings_show();
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
@@ -304,6 +356,7 @@ int main(int argc, char **argv)
     pump(500);
     snprintf(path, sizeof(path), "%s_settings.ppm", prefix);
     write_ppm(path);
+    mem_page_end("settings");
 
     /* ---- 4a) settings page walk: prove EVERY section is reachable by
      * scrolling the settings card (LVGL native scroll; the screen-level
@@ -316,6 +369,7 @@ int main(int argc, char **argv)
         lv_obj_t *pan = settings_panel();
         int prev_y = -1;
         for (int page = 2; page <= 6; page++) {
+            mem_page_begin();
             lv_obj_scroll_to_y(pan, (page - 1) * 420, LV_ANIM_OFF);
             pump(100);
             int y = lv_obj_get_scroll_y(pan);
@@ -326,6 +380,7 @@ int main(int argc, char **argv)
             printf("settings page %d: scrolled to y=%d\n", page, y);
             snprintf(path, sizeof(path), "%s_settings_p%d.ppm", prefix, page);
             write_ppm(path);
+            mem_page_end("settings_scroll");
         }
     }
 
@@ -337,6 +392,7 @@ int main(int argc, char **argv)
      * (audio_alarm.c) uses — proof the UI writes what the executor
      * reads. */
     {
+        mem_page_begin();
         const char *alm2 = "alm:22222222-2222-4222-8222-222222222222";
         lv_obj_t *btns[4];
         int nbtn = collect_class(lv_screen_active(), &lv_button_class,
@@ -370,6 +426,8 @@ int main(int argc, char **argv)
         }
         snprintf(path, sizeof(path), "%s_settings_almpick.ppm", prefix);
         write_ppm(path);
+        mem_page_end("almpick");
+        mem_page_begin();
 
         /* Arm the per-alarm record via the Customize switch. */
         lv_obj_t *custom = find_ctrl(lv_screen_active(), "Customize",
@@ -409,6 +467,7 @@ int main(int argc, char **argv)
                (o.flags & 0x08) ? "SET" : "CLEAR");
         snprintf(path, sizeof(path), "%s_settings_almcustom.ppm", prefix);
         write_ppm(path);
+        mem_page_end("almcustom");
     }
 
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
@@ -421,6 +480,7 @@ int main(int argc, char **argv)
      * content area (a clipped/partial QR would be unusable as the
      * out-of-channel pairing artifact). */
     {
+        mem_page_begin();
         lv_obj_t *qr = find_qr(lv_screen_active());
         if (!qr) {
             printf("QR widget NOT found on settings screen!\n");
@@ -456,11 +516,13 @@ int main(int argc, char **argv)
             }
             snprintf(path, sizeof(path), "%s_settings_qr.ppm", prefix);
             write_ppm(path);
+            mem_page_end("settings_qr");
         }
     }
 #endif
 
     /* ---- 5) ACTIVE face + ALARM banner (silence/snooze buttons) ---- */
+    mem_page_begin();
     power_modes_set(CLOCK_MODE_ACTIVE);
     ui_clock_face_show();
     harness_alarm_set(true);
@@ -468,10 +530,12 @@ int main(int argc, char **argv)
     pump(500);
     snprintf(path, sizeof(path), "%s_alarm.ppm", prefix);
     write_ppm(path);
+    mem_page_end("alarm");
     harness_alarm_set(false);
 
     /* ---- 6) SSD1306 statusbar (128x64 GDDRAM -> upscale PPM) ---- */
     {
+        mem_page_begin();
         clock_status_t st = {
             .net = CLOCK_NET_UP,
             .wifi_rssi = -58,
@@ -514,6 +578,7 @@ int main(int argc, char **argv)
         }
         fclose(f);
         printf("wrote %s\n", path);
+        mem_page_end("statusbar");
     }
 
     /* ---- 7) settings navigation proof: reach the settings screen via
@@ -524,6 +589,7 @@ int main(int argc, char **argv)
      * after the cycle proves the swipe navigation reaches the
      * settings sections. */
     {
+        mem_page_begin();
         ui_clock_face_show();
         pump(100);
         ui_view_next();   /* -> calendar */
@@ -535,6 +601,7 @@ int main(int argc, char **argv)
                title ? "YES" : "NO");
         snprintf(path, sizeof(path), "%s_settings_nav.ppm", prefix);
         write_ppm(path);
+        mem_page_end("settings_nav");
     }
 
     /* ---- 7b) DISPLAY section: wallpaper toggle + brightness slider,
@@ -549,6 +616,7 @@ int main(int argc, char **argv)
      *    slider callback calls display_set_backlight() (the LEDC duty
      *    call on P4/S3); the fake records the last percent. */
     {
+        mem_page_begin();
         printf("wallpaper setting before: %s\n",
                ui_clock_face_wallpaper_wanted() ? "ON" : "OFF");
         lv_obj_t *wp = find_ctrl(lv_screen_active(), "Wallpaper",
@@ -588,8 +656,11 @@ int main(int argc, char **argv)
         }
         snprintf(path, sizeof(path), "%s_settings_display.ppm", prefix);
         write_ppm(path);
+        mem_page_end("settings_display");
     }
 
     printf("VISUAL HARNESS COMPLETE\n");
+    printf("LVGL heap: peak ever used %zu of %zu bytes (%.1f%%)\n",
+           s_peak_global, (size_t)65536, 100.0 * (double)s_peak_global / 65536.0);
     return 0;
 }
