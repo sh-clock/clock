@@ -1185,3 +1185,14 @@ alarm_engine.c:432-491) - defeats require_exit + override_schedule.
    CI host-test job, stress wave 95/95 + 6 VLM).
 Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS + PARALLEL
 AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.
+
+## Session 21b — CI host-test gate root cause + fix
+
+4cc1387 host-test failed: build_host_harness.sh's LVGL tarball fallback
+extracted only src/* + include/* — missing the ROOT lvgl.h + lv_version.h
+shims LVGL's internal ../../lvgl.h includes resolve to (local runs used
+the ComponentManager cache glob, masking it; CI has no cache). Fix: add
+both root headers to the --wildcards set. Proven: fresh extraction has
+both files; the exact CI-failing file (src/image/lv_bmp.c) passes
+gcc -fsyntax-only from the extracted tarball. 43252af's host-test job
+has the same bug (fix not in that commit) — next commit green expected.

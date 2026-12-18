@@ -30,7 +30,7 @@ if [ ! -d "$LVGL/src" ]; then
         curl -sSL -o scripts/host_harness/build/lvgl-9.6.0.tar.gz "$LVGL_URL" || exit 1
         echo "$LVGL_SHA256  scripts/host_harness/build/lvgl-9.6.0.tar.gz" | sha256sum -c - || exit 1
         tar xzf scripts/host_harness/build/lvgl-9.6.0.tar.gz -C scripts/host_harness/build \
-            --wildcards "lvgl-9.6.0/src/*" "lvgl-9.6.0/include/*" || exit 1
+            --wildcards "lvgl-9.6.0/src/*" "lvgl-9.6.0/include/*" "lvgl-9.6.0/lvgl.h" "lvgl-9.6.0/lv_version.h" || exit 1
     fi
 fi
 OUT=scripts/host_harness/ui_visual_harness
