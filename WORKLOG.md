@@ -1232,3 +1232,14 @@ has the same bug (fix not in that commit) — next commit green expected.
    byte-identity 3x42 vs HEAD (download/gltf_openitems_s22/final/).
 Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS + PARALLEL
 AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.
+
+## Session 23b — CI on 1e1c3d4: S3 link failure (OPEN, top priority next session)
+host-test PASS, p4+c61 PASS, BOTH S3 targets FAIL at the final link
+(collect2: ld returned 1). Full job log saved: download/s3_ci_failure
+_1e1c3d4.log (the undefined-symbol lines were not in the fetched job-log
+tail — likely symbols from the SDMMC-only or P4-LDO-only branches leaking
+into the S3 link, or a section/orphan issue from -Wl,--orphan-handling
+=error). Backend selection in sensor_history.c:80-87 LOOKS right (S3->WL).
+Next session: fetch the COMPLETE s3hw job log (the step log around the
+link, not the tail), identify the symbol, fix, push, verify CI green.
+All S22/S23 feature work is committed+pushed at 1e1c3d4.
