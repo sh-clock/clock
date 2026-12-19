@@ -21,13 +21,14 @@ void ui_clock_face_tick(void);
 bool ui_clock_face_wallpaper_wanted(void);
 
 /* View switcher (GT911 touch/sim swipe driven): cycle
- * clock face -> calendar -> settings -> clock face. Callers outside
- * the LVGL pump task must hold display_lock()/display_unlock(). */
+ * clock face -> calendar -> settings -> history -> clock face. Callers
+ * outside the LVGL pump task must hold display_lock()/display_unlock(). */
 void ui_clock_face_show(void);
 void ui_view_next(void);
 
 /* Attach the swipe-to-cycle gesture to a screen object (used by the
- * clock face + calendar + settings screens so every view cycles). */
+ * clock face + calendar + settings + history screens so every view
+ * cycles). */
 void ui_view_attach_gesture(lv_obj_t *screen);
 
 #ifdef __cplusplus

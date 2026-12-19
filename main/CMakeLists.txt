@@ -7,9 +7,11 @@ if(NOT CONFIG_CLOCK_ENGINE_BUILD)
         clock_app.c
         alarm_engine.c
         power_modes.c
+        sensor_history.c
         ui_clock_face.c
         ui_settings.c
         ui_calendar.c
+        ui_history.c
         ui_theme.c
         status_display.c
         status_font.c
@@ -118,7 +120,7 @@ else()
             esp_driver_uart esp_driver_i2c esp_driver_i2s esp_driver_gpio
             esp_driver_ledc esp_driver_rmt esp_lcd esp_rom esp_wifi mbedtls lwip
             esp_lvgl_port esp_lcd_st7701 esp_lcd_touch_gt911 led_strip
-            app_update
+            app_update fatfs sdmmc esp_driver_sdmmc wear_levelling
         EMBED_FILES ${WP_GLB}
     )
 endif()

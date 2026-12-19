@@ -100,6 +100,7 @@ SPDX-License-Identifier: GPL-3.0
 
 import argparse
 import json
+import math
 import os
 import random
 import struct
@@ -876,6 +877,56 @@ def build_n2():  # one edge EXACTLY on the near plane (t = 0 clip lerp)
     return plain_pos_glb(f32(list(e1) + list(e2) + list(f)), 3)
 
 
+# ---- case 52: transform-bearing quad (S22 register A3.1) ------------------
+# The u-swept wrap quad (u 0.9..2.1 along z, REPEAT, 4x1 texture) under a
+# 3-node chain; the C bake applies cgltf_node_transform_world per mesh
+# node, and run_fuzz.py MIRRORS that exact math to predict the rendered
+# band row (a transform-blind mirror, a transposed rotation or a
+# mis-composed parent chain fails the 1.25 px band-edge check):
+#   G (scene root):  translation Q1_GT + rotation Q1_GQ (yaw about Y)
+#   P (child of G):  translation Q1_PT            (non-identity parent)
+#   C (child of P, mesh): rotation Q1_CQ (pitch about X) + scale Q1_CS
+Q1_GT = (0.12, 0.28, -0.05)
+Q1_GQ = (math.sin(math.radians(18.0) / 2), 0.0, 0.0,
+         math.cos(math.radians(18.0) / 2))
+Q1_PT = (0.06, -0.04, 0.03)
+Q1_CQ = (0.0, math.sin(math.radians(-9.0) / 2), 0.0,
+         math.cos(math.radians(-9.0) / 2))
+Q1_CS = (0.90, 0.75, 1.40)
+
+
+def build_q1():
+    """Textured u-swept wrap quad under the Q1 transform chain (G/P/C).
+    Geometry + texture identical to j_wrap_repeat; ONLY the node chain
+    differs, so the case isolates the transform path."""
+    b = B()
+    doc = base_doc()
+    pos, uvd = wrap_quad(0.9, 2.1)
+    pa = acc(b, pos, 5126, 6, "VEC3")
+    ua = acc(b, uvd, 5126, 6, "VEC2")
+    off, ln = b.add(WRAP_PNG)
+    b.views.append((off, ln))       # image view = after the accessor views
+    doc.update({
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0,
+                                                   "TEXCOORD_0": 1},
+                                     "material": 0}]}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture":
+                                                {"index": 0}}}],
+        "textures": [{"source": 0, "sampler": 0}],
+        "samplers": [{"wrapS": REPEAT, "wrapT": REPEAT,
+                      "magFilter": 9728, "minFilter": 9728}],
+        "images": [{"bufferView": 2, "mimeType": "image/png"}],
+        "accessors": [pa, ua],
+        "nodes": [
+            {"translation": list(Q1_GT), "rotation": list(Q1_GQ),
+             "children": [1]},
+            {"translation": list(Q1_PT), "children": [2]},
+            {"rotation": list(Q1_CQ), "scale": list(Q1_CS), "mesh": 0},
+        ],
+    })
+    return assemble(b, doc)
+
+
 CASES = {
     "a1_cyclic_ab": build_a1,
     "a2_self_loop": build_a2,
@@ -938,6 +989,8 @@ CASES = {
                                                  MIRRORED_REPEAT),
     # case 49: mixed wrapS/wrapT combo (4x4 texture, both axes swept)
     "j_wrap_st_mix": build_st_mix,
+    # case 52: transform-bearing quad (see the Q1_* block above)
+    "q1_node_transform": build_q1,
 }
 
 

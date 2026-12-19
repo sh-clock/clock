@@ -162,33 +162,15 @@ static int g_display_lock_count, g_display_unlock_count;
 void display_lock(void) { g_display_depth++; g_display_lock_count++; }
 void display_unlock(void) { g_display_depth--; g_display_unlock_count++; }
 
-/* ---- the task-loop replica (1:1 gltf_wp_task body) --------------------- */
+/* ---- the task loop, driven through the REAL body ------------------------ */
 
+/* Stand-in for ui_clock_face.c's lv_image widget: only its address is
+ * passed around (attach / invalidate), never dereferenced. Every
+ * attach transition below goes through the REAL gltf_wallpaper_attach()
+ * (which sets the renderer's s_img — the volatile the task body reads);
+ * the task body itself is wp_task_body() in main/gltf_wallpaper.c. */
 static struct { int dummy; } g_img_widget;
 static lv_obj_t *g_img_sentinel = (lv_obj_t *)&g_img_widget;
-static lv_obj_t *g_img_mirror;
-
-static bool wp_ready(void) { return wp_host_task_count == 1; }
-
-static bool wp_task_tick(uint16_t *fb)
-{
-    lv_obj_t *img = g_img_mirror;                    /* volatile read */
-    if (!img || !wp_ready()) {
-        return false;
-    }
-    if (power_modes_get() != CLOCK_MODE_ACTIVE) {
-        return false;
-    }
-    if (!gltf_wallpaper_step(fb, WP_W, WP_H)) {
-        return false;
-    }
-    display_lock();
-    if (g_img_mirror) {
-        lv_obj_invalidate(g_img_mirror);
-    }
-    display_unlock();
-    return true;
-}
 
 /* ---- guarded framebuffer ------------------------------------------------ */
 
@@ -310,14 +292,13 @@ static int mode_orbit(const char *glb_path, const char *out_dir)
 
     /* gating pre-roll */
     fb_sentinel();
-    check(wp_task_tick(g_fb) == false && fb_is_sentinel(),
+    check(wp_task_body(g_fb) == false && fb_is_sentinel(),
           "t=0 detached: idle");
     gltf_wallpaper_attach(g_img_sentinel);
-    g_img_mirror = g_img_sentinel;
     for (clock_mode_t m = (clock_mode_t)(CLOCK_MODE_ACTIVE + 1);
          m < CLOCK_MODE_ALARM; m = (clock_mode_t)(m + 1)) {
         power_modes_set(m);
-        check(wp_task_tick(g_fb) == false && fb_is_sentinel(),
+        check(wp_task_body(g_fb) == false && fb_is_sentinel(),
               "mode %d gated: idle, fb untouched", (int)m);
     }
     power_modes_set(CLOCK_MODE_ACTIVE);
@@ -333,7 +314,7 @@ static int mode_orbit(const char *glb_path, const char *out_dir)
         wp_host_set_time_us((int64_t)i * 500000LL);
         guards_fill();
         fb_sentinel();
-        bool r = wp_task_tick(g_fb);
+        bool r = wp_task_body(g_fb);
         check(guards_intact(), "guards intact, frame %d", i);
         if (r) {
             rendered_frames++;
@@ -366,7 +347,7 @@ static int mode_orbit(const char *glb_path, const char *out_dir)
     wp_host_set_time_us(13000000LL);
     guards_fill();
     fb_sentinel();
-    bool r26 = wp_task_tick(g_fb);
+    bool r26 = wp_task_body(g_fb);
     check(!r26 || memcmp(g_fb, ref[26], WP_BYTES) == 0,
           "active_return(t=13) == frame_0026 byte-identical");
     check(guards_intact(), "guards intact after active_return");
@@ -375,7 +356,7 @@ static int mode_orbit(const char *glb_path, const char *out_dir)
     power_modes_set(CLOCK_MODE_NIGHT_STANDBY);
     wp_host_set_time_us(19750000LL);
     fb_sentinel();
-    check(wp_task_tick(g_fb) == false && fb_is_sentinel(),
+    check(wp_task_body(g_fb) == false && fb_is_sentinel(),
           "night_standby: idle, fb untouched");
     power_modes_set(CLOCK_MODE_ACTIVE);
 
@@ -392,18 +373,16 @@ static int mode_lifecycle(void)
     int renders = 0;
     for (int c = 0; c < 1000; c++) {
         gltf_wallpaper_attach(g_img_sentinel);
-        g_img_mirror = g_img_sentinel;
         wp_host_set_time_us((int64_t)c * 500000LL);
         guards_fill();
         fb_sentinel();
-        if (wp_task_tick(g_fb)) {
+        if (wp_task_body(g_fb)) {
             renders++;
             check(guards_intact(), "guards intact, cycle %d", c);
         }
         gltf_wallpaper_attach(NULL);       /* detach */
-        g_img_mirror = NULL;
         fb_sentinel();
-        check(wp_task_tick(g_fb) == false && fb_is_sentinel(),
+        check(wp_task_body(g_fb) == false && fb_is_sentinel(),
               "cycle %d: detached tick idle", c);
         if (c % 100 == 99) {
             gltf_wallpaper_init();         /* still a no-op */
@@ -419,7 +398,6 @@ static int mode_flap(void)
 {
     gltf_wallpaper_init();
     gltf_wallpaper_attach(g_img_sentinel);
-    g_img_mirror = g_img_sentinel;
     const clock_mode_t seq[] = {
         CLOCK_MODE_ACTIVE, CLOCK_MODE_NIGHT_SLEEP, CLOCK_MODE_DAY_IDLE,
         CLOCK_MODE_ACTIVE, CLOCK_MODE_NIGHT_STANDBY, CLOCK_MODE_ACTIVE,
@@ -431,7 +409,7 @@ static int mode_flap(void)
             wp_host_set_time_us(((int64_t)c * 6 + (int64_t)k) * 500000LL);
             guards_fill();
             fb_sentinel();
-            bool r = wp_task_tick(g_fb);
+            bool r = wp_task_body(g_fb);
             if (seq[k] == CLOCK_MODE_ACTIVE) {
                 if (r) {
                     renders++;
@@ -458,7 +436,6 @@ static int mode_longrun(void)
 {
     gltf_wallpaper_init();
     gltf_wallpaper_attach(g_img_sentinel);
-    g_img_mirror = g_img_sentinel;
     const int frames = 21600;      /* 3 h @ 2 fps */
     static uint16_t ref[40][WP_PX];
     bool have[40] = {false};
@@ -467,7 +444,7 @@ static int mode_longrun(void)
         wp_host_set_time_us((int64_t)i * 500000LL);
         guards_fill();
         fb_sentinel();
-        bool r = wp_task_tick(g_fb);
+        bool r = wp_task_body(g_fb);
         if (!guards_intact()) {
             check(false, "guards intact, frame %d", i);
             break;
@@ -518,7 +495,6 @@ static int mode_timeline(void)
      * allocation leak). */
     gltf_wallpaper_init();
     gltf_wallpaper_attach(g_img_sentinel);
-    g_img_mirror = g_img_sentinel;
     static uint16_t ref[40][WP_PX];
     bool have[40] = {false};
     size_t psram_after_first = 0;
@@ -528,7 +504,7 @@ static int mode_timeline(void)
             wp_host_set_time_us((int64_t)i * 500000LL);
             guards_fill();
             fb_sentinel();
-            bool r = wp_task_tick(g_fb);
+            bool r = wp_task_body(g_fb);
             if (!guards_intact()) {
                 check(false, "guards intact, it %d frame %d", it, i);
                 goto done;

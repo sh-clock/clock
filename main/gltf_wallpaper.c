@@ -1302,27 +1302,44 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
 
 /* ---- render task ------------------------------------------------------- */
 
+/* ONE iteration of the gltf_wp task's loop body (the task itself adds
+ * only the 500 ms cadence around it: vTaskDelay -> wp_task_body ->
+ * vTaskDelay ...). Extracted so the host render/fuzz harnesses drive
+ * the exact same body — the loop was hand-copied into them once and
+ * the copies drifted (register S19 A5). fb = render target: the real
+ * task passes s_fb (the buffer gltf_wallpaper_image_dsc.data points
+ * at); the harnesses pass their canary-guarded framebuffers so their
+ * OOB-write canaries stay around the pixels the body fills. Gating,
+ * the volatile s_img read and the locked re-read + invalidate are the
+ * target behavior, unchanged. Returns true when a frame was rendered
+ * + invalidated, false when gated off (the task sleeps and retries). */
+bool wp_task_body(uint16_t *fb)
+{
+    lv_obj_t *img = s_img;                    /* volatile read */
+    if (!img || !s_ready) {
+        return false;                         /* idle: detached */
+    }
+    if (power_modes_get() != CLOCK_MODE_ACTIVE) {
+        return false;                         /* idle: not ACTIVE */
+    }
+    if (!gltf_wallpaper_step(fb, WP_W, WP_H)) {
+        return false;
+    }
+    display_lock();
+    if (s_img) {                              /* re-read under lock */
+        lv_obj_invalidate(s_img);
+    }
+    display_unlock();
+    return true;
+}
+
 static void gltf_wp_task(void *arg)
 {
     (void)arg;
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(500));            /* 2 fps */
 
-        lv_obj_t *img = s_img;                    /* volatile read */
-        if (!img || !s_ready) {
-            continue;                             /* idle: detached */
-        }
-        if (power_modes_get() != CLOCK_MODE_ACTIVE) {
-            continue;                             /* idle: not ACTIVE */
-        }
-        if (!gltf_wallpaper_step(s_fb, WP_W, WP_H)) {
-            continue;
-        }
-        display_lock();
-        if (s_img) {                              /* re-read under lock */
-            lv_obj_invalidate(s_img);
-        }
-        display_unlock();
+        (void)wp_task_body(s_fb);
     }
 }
 
@@ -1384,6 +1401,12 @@ void gltf_wallpaper_attach(lv_obj_t *img_or_null)
 bool gltf_wallpaper_step(uint16_t *out, int w, int h)
 {
     (void)out; (void)w; (void)h;
+    return false;
+}
+
+bool wp_task_body(uint16_t *fb)
+{
+    (void)fb;
     return false;
 }
 

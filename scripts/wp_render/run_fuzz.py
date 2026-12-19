@@ -107,6 +107,10 @@ EXPECTED = {
     "j_wrap_t_mirror": ("ok", "v-axis MIRROR bands 3,2,1,0 @ v=1.25..1.75"),
     "j_wrap_st_mix": ("ok", "wrapS=MIRROR u bands + wrapT=CLAMP "
                               "(4x4 texel, row + column predicted)"),
+    "q1_node_transform": ("ok", "3-node transform chain (G: yaw+trans, "
+                                 "P: trans, C: pitch+scale): bands match "
+                                 "the mirrored cgltf_node_transform_world "
+                                 "prediction"),
 }
 
 
@@ -702,6 +706,136 @@ def near_straddle_check(case, out_dir):
                   "projection; color %04x exact" % want)
 
 
+# ---- case 52: mirrored node-transform path (cgltf_node_transform_world) --
+# q1_node_transform = the u-swept wrap quad under gen_fuzz_glbs' Q1 chain
+# (G: translation+yaw -> P: translation -> C: pitch+scale). The functions
+# below mirror the VENDORED cgltf math line by line; the expected band
+# row is computed from the TRANSFORMED quad. A transform-blind mirror,
+# a transposed rotation (row/column-major swap) or a mis-composed
+# parent chain moves the band edges by 7..26 px (measured) and fails
+# the existing 1.25 px pinhole tolerance.
+
+
+def _q1_local(t=(0.0, 0.0, 0.0), q=(0.0, 0.0, 0.0, 1.0),
+              s=(1.0, 1.0, 1.0)):
+    """cgltf_node_transform_local: TRS -> column-major 16 (T*R*S, the
+    quaternion-built rotation with each column scaled)."""
+    tx, ty, tz = t
+    qx, qy, qz, qw = q
+    sx, sy, sz = s
+    return [
+        (1 - 2 * qy * qy - 2 * qz * qz) * sx,
+        (2 * qx * qy + 2 * qz * qw) * sx,
+        (2 * qx * qz - 2 * qy * qw) * sx, 0.0,
+        (2 * qx * qy - 2 * qz * qw) * sy,
+        (1 - 2 * qx * qx - 2 * qz * qz) * sy,
+        (2 * qy * qz + 2 * qx * qw) * sy, 0.0,
+        (2 * qx * qz + 2 * qy * qw) * sz,
+        (2 * qy * qz - 2 * qx * qw) * sz,
+        (1 - 2 * qx * qx - 2 * qy * qy) * sz, 0.0,
+        tx, ty, tz, 1.0,
+    ]
+
+
+def _q1_parent_mul(p, l):
+    """ONE cgltf_node_transform_world ancestor step (lm = P * L,
+    column-major affine): the 3x3 composed column-by-column for i in
+    0..3 — column 3 IS the translation, so L's translation gets P's
+    rotation applied first — then P's translation added."""
+    out = list(l)
+    for i in range(4):
+        l0, l1, l2 = l[i * 4 + 0], l[i * 4 + 1], l[i * 4 + 2]
+        out[i * 4 + 0] = l0 * p[0] + l1 * p[4] + l2 * p[8]
+        out[i * 4 + 1] = l0 * p[1] + l1 * p[5] + l2 * p[9]
+        out[i * 4 + 2] = l0 * p[2] + l1 * p[6] + l2 * p[10]
+    out[12] += p[12]
+    out[13] += p[13]
+    out[14] += p[14]
+    return out
+
+
+def _q1_apply(m, p):
+    """The C bake's column-major M*v (gltf_wallpaper.c pass 2)."""
+    return (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+            m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+            m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14])
+
+
+def _q1_world():
+    """world = local(G) * local(P) * local(C) — cgltf starts at the mesh
+    node and composes each ancestor's local on the left (node -> root).
+    The chain constants come from gen_fuzz_glbs (single source)."""
+    import gen_fuzz_glbs as G
+    m = _q1_local((0.0, 0.0, 0.0), G.Q1_CQ, G.Q1_CS)   # C: pitch + scale
+    m = _q1_parent_mul(_q1_local(G.Q1_PT), m)           # P: translation
+    m = _q1_parent_mul(_q1_local(G.Q1_GT, G.Q1_GQ), m)  # G: trans + yaw
+    return m
+
+
+Q1_TRI_W = [[_q1_apply(_q1_world(), v) for v in tri] for tri in WRAP_TRI_W]
+
+
+def expected_row_q1(row_y):
+    """q1 prediction: pinhole-project the TRANSFORMED quad, u per vertex
+    from the LOCAL z of the authored quad (node transforms never touch
+    UVs), flat lambert from the TRANSFORMED triangle (the C bake
+    transforms positions first and derives normals after)."""
+    row = [0] * W
+    for tri, ltri in zip(Q1_TRI_W, WRAP_TRI_W):
+        us = [u_of(v[2]) for v in ltri]
+        vs = [project(v[0], v[1], v[2]) + (us[k],)
+              for k, v in enumerate(tri)]
+        s = tri_shade(tri)
+        ysc = row_y + 0.5
+        if not (min(v[1] for v in vs) - 0.5 <= ysc <=
+                max(v[1] for v in vs) + 0.5):
+            continue
+        for x in range(W):
+            u = bary_u(vs, x + 0.5, ysc)
+            if u is None:
+                continue
+            row[x] = shaded_color(texel_index(u, "repeat"), s)
+    return row
+
+
+def transform_check(case, out_dir):
+    """q1_node_transform: the rendered band row must match the mirrored
+    cgltf transform prediction (run sequence + 1.25 px edges, the same
+    convention as band_check). Non-vacuity is asserted on BOTH the
+    geometry (the UNTRANSFORMED quad's band edges sit 7..26 px away)
+    and the shading (the transformed normal gives a different flat
+    lambert shade, hence different band colors)."""
+    ppm = os.path.join(out_dir, "frame_0000.ppm")
+    if not os.path.exists(ppm):
+        return False, "no frame_0000.ppm (nothing rendered?)"
+    px = read_ppm(ppm)
+    cov = [sum(1 for x in range(W) if px[y * W + x] != 0) for y in range(H)]
+    best = max(range(H), key=lambda y: cov[y])
+    if cov[best] < 25:
+        return False, "quad not visible in frame_0000"
+    obs = trim_runs(runs_of_row([px[best * W + x] for x in range(W)]))
+    exp = trim_runs(runs_of_row(expected_row_q1(best)))
+    if not obs or not exp:
+        return False, "no colored band in row %d" % best
+    ok, det = _cmp_runs(obs, exp, "row", best)
+    if not ok:
+        return ok, det
+    # vacuity 1: the render must NOT match the untransformed prediction
+    blind = trim_runs(runs_of_row(expected_row(best, "repeat")))
+    if [c for c, _, _ in obs] == [c for c, _, _ in blind]:
+        return False, ("vacuous: bands match the UNTRANSFORMED quad "
+                       "prediction (transforms not applied?)")
+    # vacuity 2: a transform-blind shade (local-space normal) must give
+    # a different color sequence than the rendered bands
+    s_tr = tri_shade(Q1_TRI_W[0])
+    s_loc = tri_shade(WRAP_TRI_W[0])
+    if all(shaded_color(t, s_tr) == shaded_color(t, s_loc)
+           for t in range(4)):
+        return False, "vacuous: transformed and local shades coincide"
+    return True, det + "; transform-sensitive (blind prediction off by " \
+                      "7-26 px)"
+
+
 def run_matrix(args):
     rows = []
     for case in sorted(EXPECTED):
@@ -768,6 +902,12 @@ def run_matrix(args):
             ok, ndetail = near_straddle_check(case, frames)
             verdict = "PASS" if ok else "CLIP-FAIL"
             detail += "; near: " + ndetail
+        # node-transform mirror (S22 A3.1): the q1 bands must match the
+        # mirrored cgltf_node_transform_world prediction
+        if case == "q1_node_transform" and verdict == "PASS":
+            ok, qdetail = transform_check(case, frames)
+            verdict = "PASS" if ok else "XFORM-FAIL"
+            detail += "; xform: " + qdetail
         rows.append((case, want, verdict, detail, ms))
         print(f"{case:22s} want={want:8s} -> {verdict:9s} {detail} "
               f"[{ms:.0f} ms]")

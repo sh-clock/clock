@@ -20,6 +20,7 @@
 #include "ui_settings.h"
 #include "ui_theme.h"
 #include "ui_clock_face.h"
+#include "ui_history.h"
 #include "clock_app.h"
 #include "alarm_engine.h"
 #include "display.h"
@@ -512,6 +513,15 @@ void ui_settings_setup_update(int state, const char *qr, const char *pass)
 }
 #endif
 
+/* History view entry: opens the sensor history graph page (own screen,
+ * swipe or the settings OPEN button both land there; ui_history owns
+ * the back path via the same view cycle). */
+static void hist_open_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_history_show();
+}
+
 void ui_settings_show(void)
 {
     if (scr) {
@@ -663,6 +673,31 @@ void ui_settings_init(void)
 
         /* Initial state from the (NVS-restored) row cache + records. */
         alm_reload();
+    }
+
+    /* ---- HISTORY (sensor history graph view; ui_history.c) ----
+     * Section placed AFTER the per-alarm picker so the visual harness's
+     * settings-walk (collect_class button order) still finds the picker
+     * buttons as the first two buttons on the screen. */
+    section_hdr(panel, "HISTORY");
+    {
+        lv_obj_t *row = row_new(panel);
+        lv_obj_t *l = lv_label_create(row);
+        lv_label_set_text(l, "Sensor graph");
+        lv_obj_set_flex_grow(l, 1);
+
+        lv_obj_t *btn = lv_button_create(row);
+        lv_obj_set_size(btn, 96, 40);
+        /* Same button idiom as the per-alarm picker: radius-24 filled
+         * primary with dark label text. */
+        lv_obj_set_style_radius(btn, 20, 0);
+        lv_obj_set_style_bg_color(btn, ui_theme_palette()->primary, 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+        lv_obj_t *bl = lv_label_create(btn);
+        lv_obj_set_style_text_color(bl, lv_color_hex(0x131318), 0);
+        lv_obj_center(bl);
+        lv_label_set_text(bl, "OPEN");
+        lv_obj_add_event_cb(btn, hist_open_cb, LV_EVENT_CLICKED, NULL);
     }
 
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL

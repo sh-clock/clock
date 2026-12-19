@@ -36,6 +36,7 @@
 #include "ui_clock_face.h"
 #include "ui_calendar.h"
 #include "ui_settings.h"
+#include "ui_history.h"
 #include "ui_theme.h"
 #include "status_display.h"
 #include "status_font.h"
@@ -50,6 +51,11 @@ extern bool alarm_is_active(void);
 extern void harness_setup_fake_announce(char qr[128], char pass[33]);
 extern bool alarm_opts_load(const char *alm_id, alarm_opts_t *out);
 extern int harness_backlight_pct(void);
+/* fake sensor-history store (pinned API; ui_model_fake.c) */
+extern void harness_history_gen(void);
+extern void harness_history_empty(void);
+extern void harness_history_no_storage(void);
+extern bool sensor_history_storage_ok(void);
 
 static lv_display_t *s_disp;
 #define HW_W 800   /* logical landscape canvas (panel: 480x800 portrait) */
@@ -256,6 +262,24 @@ static lv_obj_t *find_label_starting(lv_obj_t *root, const char *prefix)
             return c;
         }
         lv_obj_t *r = find_label_starting(c, prefix);
+        if (r) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+/* Find the first label whose text CONTAINS `needle` (the history page's
+ * readout label starts with a recolor color code, not with "Now "). */
+static lv_obj_t *find_label_containing(lv_obj_t *root, const char *needle)
+{
+    for (uint32_t i = 0; i < lv_obj_get_child_count(root); i++) {
+        lv_obj_t *c = lv_obj_get_child(root, i);
+        if (lv_obj_check_type(c, &lv_label_class) &&
+            strstr(lv_label_get_text(c), needle) != NULL) {
+            return c;
+        }
+        lv_obj_t *r = find_label_containing(c, needle);
         if (r) {
             return r;
         }
@@ -531,7 +555,18 @@ int main(int argc, char **argv)
     snprintf(path, sizeof(path), "%s_alarm.ppm", prefix);
     write_ppm(path);
     mem_page_end("alarm");
+    /* Tick the face ONCE more with the alarm cleared — exactly what the
+     * real 1 Hz task does within a second of the alarm ending: the
+     * banner (and its shadowed SILENCE/SNOOZE buttons) must hide again.
+     * Without this tick the banner lingers visible for the rest of the
+     * run, and its box-shadow corner buffers (~2.5 KB transient, see
+     * lv_draw_sw_box_shadow) later fail to allocate once the history
+     * page is resident — an OOM the LVGL 9.6 shadow path turns into a
+     * NULL-deref (lv_draw_sw_mask_radius_init's unchecked INVALID in
+     * shadow_draw_corner_buf). Steady state on target has no banner
+     * after an alarm; the harness must model that. */
     harness_alarm_set(false);
+    ui_clock_face_tick();
 
     /* ---- 6) SSD1306 statusbar (128x64 GDDRAM -> upscale PPM) ---- */
     {
@@ -657,6 +692,104 @@ int main(int argc, char **argv)
         snprintf(path, sizeof(path), "%s_settings_display.ppm", prefix);
         write_ppm(path);
         mem_page_end("settings_display");
+    }
+
+    /* ---- 8) history view: sensor history graph page (own screen;
+     * synthetic minute samples pushed through the pinned store API by
+     * ui_model_fake.c — the RAM window IS the fake store). Covers the
+     * default CO2 24 h view, the HR 48 h interaction (real LVGL event
+     * round-trip on the choice chips), the LUX 2 h offline gap (the
+     * polyline must BREAK, not zero-interpolate), the empty state and
+     * the no-storage state ("RAM window only (no SD)"). */
+    {
+        /* 8a) default view: CO2, 24 h window */
+        mem_page_begin();
+        seed_time(7, 30, 0);
+        harness_history_gen();
+        printf("history: fake store filled (%d samples), storage=%s\n",
+               48 * 60, sensor_history_storage_ok() ? "SD" : "none");
+        ui_history_init();
+        ui_history_show();
+        pump(500);
+        snprintf(path, sizeof(path), "%s_history_co2.ppm", prefix);
+        write_ppm(path);
+        mem_page_end("history_co2");
+
+        /* 8b) HR + 48 h: driven through ui_history_select — the same
+         * path the chip-matrix callbacks route into. The readout label
+         * text starts with a recolor code, so search by containment. */
+        mem_page_begin();
+        {
+            ui_history_select(1, 48);
+            pump(200);
+            lv_obj_t *now = find_label_containing(lv_screen_active(),
+                                                  "Now ");
+            printf("HR 48h readout: \"%s\"\n",
+                   now ? lv_label_get_text(now) : "(no Now label)");
+        }
+        snprintf(path, sizeof(path), "%s_history_hr48.ppm", prefix);
+        write_ppm(path);
+        mem_page_end("history_hr48");
+
+        /* 8c) LUX: the 2 h offline gap must break the polyline */
+        mem_page_begin();
+        ui_history_select(4, 24);
+        pump(200);
+        snprintf(path, sizeof(path), "%s_history_lux_gap.ppm", prefix);
+        write_ppm(path);
+        mem_page_end("history_lux_gap");
+
+        /* 8d) empty history: friendly empty state, not a blank box */
+        mem_page_begin();
+        harness_history_empty();
+        ui_history_show();
+        pump(300);
+        snprintf(path, sizeof(path), "%s_history_empty.ppm", prefix);
+        write_ppm(path);
+        mem_page_end("history_empty");
+
+        /* 8e) no storage: in-RAM window + honest degradation label */
+        mem_page_begin();
+        harness_history_gen();
+        harness_history_no_storage();
+        ui_history_show();
+        pump(300);
+        snprintf(path, sizeof(path), "%s_history_nostorage.ppm", prefix);
+        write_ppm(path);
+        mem_page_end("history_nostorage");
+
+        /* restore the normal state for later sections */
+        harness_history_gen();
+    }
+
+    /* ---- 9) history navigation proof: reach the history page via the
+     * REAL view cycle (ui_view_next — the gesture handler) AND via the
+     * settings OPEN button (ui_settings.c HISTORY section). The view
+     * cursor s_view PERSISTS across harness sections (section 7 left it
+     * at VIEW_SETTINGS; section 8's direct ui_history_show() does not
+     * move it), so a fixed number of cycles would land somewhere else.
+     * Cycle — exactly what repeated swipes do — until the "History"
+     * title label (which exists only on the history screen) is on the
+     * active screen; bounded by the view count so a broken cycle fails
+     * loudly instead of looping. */
+    {
+        mem_page_begin();
+        ui_clock_face_show();
+        pump(100);
+        lv_obj_t *title = NULL;
+        int cycles = 0;
+        while (cycles < 5 && !(title = find_label_starting(lv_screen_active(),
+                                                           "History"))) {
+            ui_view_next();
+            pump(100);
+            cycles++;
+        }
+        printf("history reached by view cycle (%d swipe%s from the clock "
+               "face): %s\n", cycles, cycles == 1 ? "" : "s",
+               title ? "YES" : "NO");
+        snprintf(path, sizeof(path), "%s_history_nav.ppm", prefix);
+        write_ppm(path);
+        mem_page_end("history_nav");
     }
 
     printf("VISUAL HARNESS COMPLETE\n");

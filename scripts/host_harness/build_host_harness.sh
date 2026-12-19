@@ -35,13 +35,22 @@ if [ ! -d "$LVGL/src" ]; then
 fi
 OUT=scripts/host_harness/ui_visual_harness
 
+# Opt-in ASan build (crash triage): ASAN=1 ./build_host_harness.sh
+# builds ui_visual_harness_asan with -fsanitize=address -g (same sources,
+# same flags otherwise). The default binary and its PPMs stay identical.
+EXTRA_CFLAGS=""
+if [ -n "$ASAN" ] && [ "$ASAN" != "0" ]; then
+    OUT=scripts/host_harness/ui_visual_harness_asan
+    EXTRA_CFLAGS="-fsanitize=address -fno-omit-frame-pointer -g"
+fi
+
 # libs/ stays excluded EXCEPT src/libs/qrcode/: lv_qrcode.c
 # (src/widgets/qrcode, LV_USE_QRCODE) hard-depends on qrcodegen.c
 # under src/libs/qrcode — pull in exactly that dir, not the whole
 # libs/ tree (fatfs, thorvg, gif, ... would break the host build).
 # (grep -P negative lookahead — GNU grep only, host tool.)
 
-gcc -std=gnu11 -O1 -D_DEFAULT_SOURCE -o "$OUT" \
+gcc -std=gnu11 -O1 -D_DEFAULT_SOURCE -o "$OUT" $EXTRA_CFLAGS \
   -I scripts/host_harness \
   -I scripts/host_harness/fake_idf \
   -include scripts/host_harness/fake_idf/sdkconfig.h \
@@ -53,6 +62,7 @@ gcc -std=gnu11 -O1 -D_DEFAULT_SOURCE -o "$OUT" \
   main/ui_theme.c \
   main/ui_calendar.c \
   main/ui_settings.c \
+  main/ui_history.c \
   main/status_display.c \
   main/status_font.c \
   $(find "$LVGL"/src -name "*.c" \

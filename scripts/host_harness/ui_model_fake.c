@@ -16,6 +16,7 @@
 #include "alarm_engine.h"
 #include "display.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -357,3 +358,182 @@ void harness_setup_fake_announce(char qr[128], char pass[33])
     qr[42 + 64] = '\0';   /* explicit: do not rely on BSS zero-init */
     snprintf(pass, 33, "%.32s", a.pass);
 }
+
+/* ---- fake sensor-history store (the pinned API main/ui_history.c
+ * codes against — see its header comment for the QUERY CONTRACT:
+ * minute-resolution samples of the last `hours` hours, oldest first,
+ * newest last; a minute with a DISCONNECTED sensor has NO row; gaps
+ * are missing minutes, never zero values). The real store (agent A's
+ * sensor_history.c) is SD-backed on target; until it lands (and even
+ * after, for visual audits) the harness runs this RAM-window fake so
+ * the history page can be rendered with synthetic data on the host.
+ *
+ * When the real header lands, both this fake and ui_history.c pick it
+ * up via __has_include — a signature mismatch then breaks the host
+ * build, which is exactly the integration check we want. */
+#if __has_include("sensor_history.h")
+#include "sensor_history.h"
+#else
+typedef enum {
+    SENSOR_HIST_CO2,
+    SENSOR_HIST_HR,
+    SENSOR_HIST_TEMP,
+    SENSOR_HIST_HUM,
+    SENSOR_HIST_LUX,
+    SENSOR_HIST_KIND_COUNT
+} sensor_hist_kind_t;
+void sensor_history_push(const clock_sensors_t *snap);
+size_t sensor_history_query(sensor_hist_kind_t kind, uint32_t hours,
+                            uint32_t *out_ts_min, float *out_val,
+                            size_t max_n);
+bool sensor_history_storage_ok(void);
+const char *sensor_history_storage_desc(void);
+#endif
+
+#define FAKE_HIST_MAX 2880   /* 48 h of minute samples */
+
+static struct {
+    uint32_t ts_min;
+    float    v[SENSOR_HIST_KIND_COUNT];   /* NaN = sensor offline */
+} g_hist[FAKE_HIST_MAX];
+static size_t g_hist_n;
+static bool g_hist_storage = true;
+/* Synthetic back-dating knob: the real store stamps each pushed
+ * sample with the wall clock at push time; synthesis needs 48 h of
+ * PAST minutes, so harness_history_gen() freezes this clock one
+ * minute at a time. 0 = use the real (faked) wall clock. */
+static uint32_t g_hist_frozen_min;
+
+void sensor_history_push(const clock_sensors_t *snap)
+{
+    uint32_t ts = g_hist_frozen_min
+        ? g_hist_frozen_min
+        : (uint32_t)(clock_time_epoch() / 60);
+    if (g_hist_n && g_hist[g_hist_n - 1].ts_min == ts) {
+        g_hist_n--;   /* re-push of the same minute: overwrite */
+    } else if (g_hist_n == FAKE_HIST_MAX) {
+        memmove(&g_hist[0], &g_hist[1],
+                (FAKE_HIST_MAX - 1) * sizeof(g_hist[0]));
+        g_hist_n--;
+    }
+    memset(&g_hist[g_hist_n], 0, sizeof(g_hist[g_hist_n]));
+    g_hist[g_hist_n].ts_min = ts;
+    /* Validity gates mirror the clock-face chips (ui_clock_face_tick):
+     * an invalid sensor contributes NO row for its kind that minute. */
+    g_hist[g_hist_n].v[SENSOR_HIST_CO2] =
+        (snap->scd30_connected && snap->co2_valid) ? snap->co2_ppm : NAN;
+    g_hist[g_hist_n].v[SENSOR_HIST_HR] =
+        (snap->ld6003_connected && snap->hr_valid)
+            ? (float)snap->heart_rate_bpm : NAN;
+    g_hist[g_hist_n].v[SENSOR_HIST_TEMP] =
+        snap->scd30_connected ? snap->temperature_c : NAN;
+    g_hist[g_hist_n].v[SENSOR_HIST_HUM] =
+        snap->scd30_connected ? snap->humidity_pct : NAN;
+    g_hist[g_hist_n].v[SENSOR_HIST_LUX] =
+        (snap->veml7700_connected && snap->lux_valid) ? snap->lux : NAN;
+    g_hist_n++;
+}
+
+size_t sensor_history_query(sensor_hist_kind_t kind, uint32_t hours,
+                            uint32_t *out_ts_min, float *out_val, size_t max_n)
+{
+    uint32_t now_min = (uint32_t)(clock_time_epoch() / 60);
+    uint32_t from = hours * 60u >= now_min ? 0 : now_min - hours * 60u;
+    size_t n = 0;
+    for (size_t i = 0; i < g_hist_n && n < max_n; i++) {
+        if (g_hist[i].ts_min < from) {
+            continue;
+        }
+        if (!isfinite(g_hist[i].v[kind])) {
+            continue;   /* offline minute: no row for this kind */
+        }
+        out_ts_min[n] = g_hist[i].ts_min;
+        out_val[n] = g_hist[i].v[kind];
+        n++;
+    }
+    return n;
+}
+
+bool sensor_history_storage_ok(void)
+{
+    return g_hist_storage;
+}
+
+const char *sensor_history_storage_desc(void)
+{
+    return g_hist_storage ? "SD card" : "no SD card mounted";
+}
+
+/* ---- synthetic history generators (harness-only) --------------------
+ * All curves are pure functions of the sample minute (deterministic
+ * hash noise -> byte-identical renders for the golden gate). LUX has
+ * a 2 h offline window 9 h..7 h ago: inside the default 24 h view, so
+ * the gap-break rendering is auditable (snap_history_lux_gap). */
+
+static float hist_noise(uint32_t ts, int kind, float amp)
+{
+    uint32_t h = ts * 2654435761u + (uint32_t)kind * 40503u;
+    h ^= h >> 13;
+    return ((float)(h % 1000u) / 1000.0f - 0.5f) * amp;
+}
+
+void harness_history_gen(void)
+{
+    g_hist_n = 0;
+    g_hist_frozen_min = 0;
+    g_hist_storage = true;
+    uint32_t now_min = (uint32_t)(clock_time_epoch() / 60);
+    for (uint32_t m = 48u * 60u; m >= 1u; m--) {
+        uint32_t ts = now_min - (m - 1u);
+        float s = sinf((float)(ts % 1440u) / 1440.0f * 6.2831853f);
+        clock_sensors_t sn;
+        memset(&sn, 0, sizeof(sn));
+
+        sn.scd30_connected = true;
+        sn.co2_valid = true;
+        sn.co2_ppm = 720.0f + 240.0f * s + hist_noise(ts, 0, 40.0f);
+        sn.ld6003_connected = true;
+        sn.hr_valid = true;
+        sn.heart_rate_bpm =
+            (uint8_t)(58.0f + 26.0f * (0.5f + 0.5f * s) + hist_noise(ts, 1, 6.0f));
+        sn.temperature_c = 21.5f + 1.6f * s + hist_noise(ts, 2, 0.4f);
+        sn.humidity_pct = 45.0f - 7.0f * s + hist_noise(ts, 3, 2.0f);
+
+        /* LUX: day curve 06:00..18:00 UTC, plus the offline gap
+         * (9 h..7 h before "now"): disconnected => no valid sample. */
+        bool lux_offline = (m > 7u * 60u && m <= 9u * 60u);
+        sn.veml7700_connected = !lux_offline;
+        sn.lux_valid = !lux_offline;
+        uint32_t mod = ts % 1440u;
+        if (mod >= 360u && mod < 1080u) {
+            float d = sinf(3.14159265f * (float)(mod - 360u) / 720.0f);
+            /* lux is a non-negative quantity: clamp the +-30 lx hash
+             * noise at dawn/dusk (d->0) so the generator never feeds
+             * the page a negative lux (which padded the y-axis below
+             * zero — caught by the S22 VLM audit). */
+            float lux = 850.0f * d * d + 0.4f + hist_noise(ts, 4, 30.0f);
+            sn.lux = lux > 0.0f ? lux : 0.0f;
+        } else {
+            sn.lux = 0.4f + hist_noise(ts, 4, 0.2f);
+        }
+
+        g_hist_frozen_min = ts;
+        sensor_history_push(&sn);
+    }
+    g_hist_frozen_min = 0;
+}
+
+/* Empty history: fresh boot, nothing collected yet. */
+void harness_history_empty(void)
+{
+    g_hist_n = 0;
+    g_hist_storage = true;
+}
+
+/* No storage: the graph still shows the in-RAM window; the page must
+ * label it "RAM window only (no SD)". */
+void harness_history_no_storage(void)
+{
+    g_hist_storage = false;
+}
+

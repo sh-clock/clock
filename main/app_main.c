@@ -30,10 +30,12 @@
 #include "alarm_engine.h"
 #include "power_modes.h"
 #include "sensor_hal.h"
+#include "sensor_history.h"
 #include "pps_time.h"
 #include "ui_clock_face.h"
 #include "ui_settings.h"
 #include "ui_calendar.h"
+#include "ui_history.h"
 #include "status_display.h"
 #include "bus_client.h"
 #include "ota_update.h"
@@ -68,6 +70,12 @@ static esp_err_t boot(void)
 
     ESP_RETURN_ON_ERROR(pps_time_init(), TAG, "pps time");
 
+    /* Sensor history store (graph UI data): TF card on P4, internal
+     * storage partition on S3. Degrades to the in-RAM window with one
+     * LOGW if the card/partition is absent — never blocks boot (the
+     * module logs its own errors). Must run before the sensor task. */
+    sensor_history_storage_init();
+
 #if CONFIG_CLOCK_SENSOR_SIM
     ESP_LOGW(TAG, "*** SENSOR SIMULATION ACTIVE (CONFIG_CLOCK_SENSOR_SIM) ***");
 #else
@@ -93,6 +101,7 @@ static esp_err_t boot(void)
     display_lock();
     ui_settings_init();
     ui_calendar_init();
+    ui_history_init();
     display_unlock();
 
     ESP_RETURN_ON_ERROR(sensor_hal_ws2812_init(), TAG, "ws2812");
@@ -161,6 +170,9 @@ void sensor_task(void *arg)
          * silence as absence and silences itself in its first tick). */
         clock_sensors_t sn;
         clock_sensors_load(&sn);
+        /* History store: decimate the 1 Hz snapshot to one minute
+         * sample per sensor kind (RAM ring + CSV) for the graph UI. */
+        sensor_history_push(&sn);
         if (power_modes_ld2450_powered() && sn.ld2450_connected) {
             alarm_engine_set_presence(sn.ld2450_present);
         } else {

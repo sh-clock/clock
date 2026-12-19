@@ -19,6 +19,7 @@
 #include "ui_clock_face.h"
 #include "ui_calendar.h"
 #include "ui_settings.h"
+#include "ui_history.h"
 #include "ui_theme.h"
 #include "pps_time.h"
 #include "display.h"
@@ -159,6 +160,7 @@ typedef enum {
     VIEW_CLOCK = 0,
     VIEW_CALENDAR,
     VIEW_SETTINGS,
+    VIEW_HISTORY,
     VIEW_COUNT,
 } clock_view_t;
 
@@ -166,9 +168,10 @@ static clock_view_t s_view = VIEW_CLOCK;
 
 /* Restore the clock face as the active screen. build_face() deletes
  * and recreates its screen on power-mode changes; when returning from
- * calendar/settings the existing screen is simply loaded again (it was
- * never deleted — only lv_scr_load moved away from it). If the face
- * was torn down (mode change while another view was active), rebuild.
+ * calendar/settings/history the existing screen is simply loaded again
+ * (it was never deleted — only lv_scr_load moved away from it). If the
+ * face was torn down (mode change while another view was active),
+ * rebuild.
  */
 static void build_face(void);
 
@@ -188,10 +191,12 @@ void ui_clock_face_show(void)
     }
 }
 
-/* Cycle: clock face -> calendar -> settings -> clock face. Called from
- * LVGL event callbacks (already inside the LVGL task/lock context of
- * the pump) and from the touch swipe handler; callers that are not
- * the pump task must hold display_lock()/display_unlock(). */
+/* Cycle: clock face -> calendar -> settings -> history -> clock face.
+ * Called from LVGL event callbacks (already inside the LVGL task/lock
+ * context of the pump) and from the touch swipe handler; callers that
+ * are not the pump task must hold display_lock()/display_unlock().
+ * (History is also reachable directly from the settings list — see the
+ * OPEN button in ui_settings.c's HISTORY section.) */
 void ui_view_next(void)
 {
     s_view = (clock_view_t)((s_view + 1) % VIEW_COUNT);
@@ -204,8 +209,11 @@ void ui_view_next(void)
         ui_calendar_show();
         break;
     case VIEW_SETTINGS:
-    default:
         ui_settings_show();
+        break;
+    case VIEW_HISTORY:
+    default:
+        ui_history_show();
         break;
     }
 }

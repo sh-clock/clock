@@ -53,6 +53,17 @@ void gltf_wallpaper_attach(lv_obj_t *img_or_null);
  * Called by the render task; exposed for host tests. */
 bool gltf_wallpaper_step(uint16_t *out, int w, int h);
 
+/* ONE iteration of the "gltf_wp" render task's loop body (everything
+ * after the task's 500 ms vTaskDelay): attach + CLOCK_MODE_ACTIVE
+ * gating, one gltf_wallpaper_step() render into fb, and the locked
+ * lv_obj_invalidate(). The real FreeRTOS task calls this on s_fb; the
+ * host harnesses (scripts/wp_render) call it on their canary-guarded
+ * framebuffers so the loop body is SHARED, never hand-copied (the
+ * harness replicas had drifted once — register S19 A5). Returns true
+ * when a frame was rendered + invalidated, false when the body gated
+ * off (the task just sleeps and retries). */
+bool wp_task_body(uint16_t *fb);
+
 #ifdef __cplusplus
 }
 #endif

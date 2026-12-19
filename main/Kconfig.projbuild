@@ -196,6 +196,41 @@ menu "Clock configuration"
             guard again) makes the pair re-download and re-erase the
             OTA slot in a loop, wearing out the flash.
 
+    config CLOCK_SD_HISTORY
+        bool "Persistent sensor history for the graph UI"
+        default y if IDF_TARGET_ESP32P4
+        default y if IDF_TARGET_ESP32S3
+        default n
+        help
+            Stores minute-resolution sensor history as daily CSV files:
+            on the TF card (SDMMC + FATFS at /sdcard) for the P4 app, on
+            the internal "storage" data partition (wear-levelled FAT at
+            /history) for the S3 tester. Card/partition absent or failing
+            degrades honestly to the in-RAM window (one LOGW,
+            sensor_history_storage_ok() == false). The RAM ring always
+            records, with or without this option.
+
+    config CLOCK_SD_HISTORY_RAM_HOURS
+        int "Hours of minute samples kept in RAM for graph queries"
+        range 24 168
+        default 48
+        help
+            Size of the per-sensor-kind RAM ring (samples are 8 bytes:
+            unix-minute timestamp + float). 48 h = 5 kinds x 2880
+            samples = ~113 KB. Keep in mind on PSRAM-less builds (the
+            QEMU S3 sim) this is internal SRAM; lower it there if the
+            link gets tight.
+
+    config CLOCK_SD_HISTORY_RETAIN_DAYS
+        int "Days of daily CSV history files retained"
+        range 7 365
+        default 30
+        depends on CLOCK_SD_HISTORY
+        help
+            Daily history files older than this are deleted when the
+            store rolls over to a new day (bounds card wear and space;
+            ~70 KB/day at one line per minute).
+
     menu "S3 LCD (MSP3520/ILI9488)"
         config CLOCK_S3_LCD_MOSI
             int "MOSI GPIO"

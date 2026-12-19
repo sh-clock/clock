@@ -1196,3 +1196,39 @@ both root headers to the --wildcards set. Proven: fresh extraction has
 both files; the exact CI-failing file (src/image/lv_bmp.c) passes
 gcc -fsyntax-only from the extracted tarball. 43252af's host-test job
 has the same bug (fix not in that commit) — next commit green expected.
+
+## Session 22+23 (2026-12-18/19) — sensor history: SD store + graph UI + audits + fixes
+
+1. NEW FEATURE (user request): historical sensor graph persisted to SD.
+   Store main/sensor_history.c/h — RAM rings (5 kinds x 48 h, static, no
+   per-sample malloc) + daily CSV (batched 64-line/5-min flush + fsync,
+   midnight rollover, 30-day prune, boot backfill). Hardware EVIDENCE:
+   vendor WT9932P4-TINY user guide (res.8ms.xyz PDF, URL in file header)
+   — microSD on SDMMC slot 0: D0=39 D1=40 D2=41 D3=42 CMD=44 CLK=43,
+   power LDO VO4, internal pullups. P4=SDMMC/FATFS /sdcard; S3=wear-levelled
+   FAT on existing 'storage' partition; host=file backend. Honest no-card
+   degradation (RAM window only). Selftest 6 modes green incl ASan/UBSan
+   (download/history_selftest_report.txt).
+2. UI main/ui_history.c — 4-widget M3 page (merged chip matrix, readouts,
+   custom-draw polyline w/ gap breaks), fits real 64 KB pool (peak 85.4%,
+   worst page 56,000 B). 33/33 pixel cross-checks; VLM found + fixed 2 real
+   defects (recolor glyphs, negative LUX axis); goldens 19/19 byte-identical
+   (download/history_ui_s22/).
+3. OPEN ITEMS: wp_task_tick replica drift FIXED (shared wp_task_body, both
+   harness replicas deleted, 126/126 PPMs byte-identical); bake_mirror
+   transforms implemented + fuzz case 52 q1_node_transform PASS (independent
+   affine prediction within 1.25 px, blind prediction off 7-26 px —
+   non-vacuous). verify_render walk tuple bug found+fixed (su0303/scfeff
+   aborted at 91 checks — now 135/135; room 136/136).
+4. AUDIT (download/audit_s22_history/ + audit_s22/): all 10 quoted defects
+   verified FIXED/stale with file:line (incl X25519 + OTA Ed25519 exist);
+   one-flag rule PASS; build separation PASS. History audit found D1/D2
+   (fixed in UI rewrite), D3 cold-boot backfill (epoch 0 -> 1970 files,
+   warm start dead — FIXED: HIST_EPOCH_VALID_MIN guard + deferred backfill
+   on first valid-time push), D4 torn-line O_APPEND fusion (FIXED: O_RDWR +
+   pread last-byte + newline terminator), D6 s_desc tear (LOW, init-time
+   write only, documented). Selftest + regressions + gate all rerun GREEN.
+5. S22 battery: fuzz 52/52 x2 identical, stress 12/12, room 136/136,
+   byte-identity 3x42 vs HEAD (download/gltf_openitems_s22/final/).
+Commandments: ACCURACY ABOVE ALL; TEST ALL WORK; FULL AUDITS + PARALLEL
+AGENTS; VISUAL AUDITS; CONSISTENT PUSHES; RECOVER VIA WORKLOG + RECLONE.

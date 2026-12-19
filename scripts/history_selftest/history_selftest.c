@@ -1,0 +1,388 @@
+/*
+ * history_selftest.c — host selftest for main/sensor_history.c (the
+ * graph-UI data store), run via scripts/history_selftest/run.sh.
+ *
+ * The same main/sensor_history.c is compiled here with the file backend
+ * (SENSOR_HISTORY_DIR) and the test-controlled clocks below; time and
+ * fsync are the only interposed seams (the "VFS-less host fake" path).
+ * Modes (argv[1]): live | backfill | rollover | timedflush | degrade |
+ * prune — each in its own process so statics are fresh; `live` writes a
+ * 48 h dataset that `backfill` re-reads from the same directory.
+ *
+ * SPDX-License-Identifier: GPL-3.0
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <time.h>
+#include <math.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <dirent.h>
+
+#include "sensor_history.h"
+#include "clock_model.h"
+#include "esp_timer.h"
+
+/* ---- test seams -------------------------------------------------------- */
+
+time_t clock_time_epoch(void);        /* defined here, test-controlled */
+int32_t clock_time_tz_offset(void) { return 0; }   /* UTC for determinism */
+
+static time_t g_epoch;
+int64_t g_hist_uptime_us;
+time_t clock_time_epoch(void) { return g_epoch; }
+
+static int g_fsync_calls;
+int fsync(int fd) { (void)fd; g_fsync_calls++; return 0; }  /* interposed */
+
+/* ---- helpers ------------------------------------------------------------ */
+
+static int g_fail;
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { g_fail++; printf("FAIL %d: ", __LINE__); \
+    printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static long count_lines(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+    long n = 0;
+    char buf[256];
+    while (fgets(buf, sizeof buf, f)) {
+        n++;
+    }
+    fclose(f);
+    return n;
+}
+
+static int file_exists(const char *path)
+{
+    return access(path, F_OK) == 0;
+}
+
+static clock_sensors_t mk_snap(float co2, int hr, float temp, float hum,
+                               float lux, bool lux_ok)
+{
+    clock_sensors_t s;
+    memset(&s, 0, sizeof s);
+    s.co2_ppm = co2;
+    s.temperature_c = temp;
+    s.humidity_pct = hum;
+    s.co2_valid = true;
+    s.hr_valid = true;
+    s.heart_rate_bpm = (uint8_t)hr;
+    s.lux = lux;
+    s.lux_valid = lux_ok;
+    return s;
+}
+
+/* 2026-06-01 12:00:00 UTC — the 48 h run spans two midnights. */
+static time_t day_base(void)
+{
+    struct tm tm = { .tm_year = 2026 - 1900, .tm_mon = 5, .tm_mday = 1,
+                    .tm_hour = 12 };
+    return timegm(&tm);
+}
+
+/* ---- modes --------------------------------------------------------------- */
+
+static int mode_live(const char *dir)
+{
+    setenv("SENSOR_HISTORY_DIR", dir, 1);
+    CHECK(sensor_history_storage_init() == ESP_OK, "init");
+    CHECK(sensor_history_storage_ok(), "storage ok");
+    CHECK(sensor_history_query(SENSOR_HIST_CO2, 48, NULL, NULL, 0) == 0,
+          "empty before pushes");
+
+    time_t base = day_base();
+    for (int m = 0; m < 2880; m++) {
+        g_epoch = base + (time_t)m * 60;
+        g_hist_uptime_us += 1000;   /* uptime frozen: only the 64-line
+                                        rule + rollovers flush */
+        clock_sensors_t s = mk_snap(400.0f + m * 0.05f, 60 + (m % 40),
+                                    20.0f + m * 0.01f, 45.0f + (m % 20),
+                                    m * 1.5f, (m % 2) == 0);
+        sensor_history_push(&s);
+    }
+    uint32_t now_min = (uint32_t)((base + 2879 * 60) / 60);
+
+    /* query correctness: count, ordering, values */
+    uint32_t ts[3000];
+    float val[3000];
+    size_t n;
+    for (int k = 0; k < SENSOR_HIST_KIND_COUNT; k++) {
+        size_t want = (k == SENSOR_HIST_LUX) ? 1440 : 2880;
+        CHECK(sensor_history_query((sensor_hist_kind_t)k, 48, NULL, NULL, 0)
+              == want, "count kind %d", k);
+    }
+    n = sensor_history_query(SENSOR_HIST_CO2, 48, ts, val, 3000);
+    CHECK(n == 2880, "co2 full window n=%zu", n);
+    CHECK(ts[0] == (uint32_t)(base / 60), "oldest ts");
+    bool asc = true;
+    for (size_t i = 0; i < n; i++) {
+        if (i && ts[i - 1] >= ts[i]) { asc = false; }
+        if (val[i] != 400.0f + (float)i * 0.05f) { asc = false; }
+    }
+    CHECK(asc, "ascending ts + exact values");
+
+    /* window clipping: last 24 h */
+    n = sensor_history_query(SENSOR_HIST_CO2, 24, ts, val, 3000);
+    CHECK(n == 1440, "24h n=%zu", n);
+    CHECK(ts[0] == (uint32_t)(base / 60) + 1440, "24h first ts");
+
+    /* max_n clipping: 10 newest, oldest-first */
+    n = sensor_history_query(SENSOR_HIST_CO2, 48, ts, val, 10);
+    CHECK(n == 10, "clip n=%zu", n);
+    CHECK(ts[0] == now_min - 9 && ts[9] == now_min, "clip newest window");
+
+    /* hours=0: strictly empty */
+    CHECK(sensor_history_query(SENSOR_HIST_CO2, 0, ts, val, 10) == 0, "h=0");
+
+    /* daily files on disk (line counts include the header line) */
+    char p[256];
+    snprintf(p, sizeof p, "%s/2026-06-01.csv", dir);
+    CHECK(count_lines(p) == 721, "day1 lines=%ld", count_lines(p));
+    snprintf(p, sizeof p, "%s/2026-06-02.csv", dir);
+    CHECK(count_lines(p) == 1441, "day2 lines=%ld", count_lines(p));
+    snprintf(p, sizeof p, "%s/2026-06-03.csv", dir);
+    /* the last <=64 lines sit in the in-RAM commit buffer by design */
+    CHECK(count_lines(p) == 705, "day3 lines=%ld", count_lines(p));
+
+    /* flush batching: 2880 lines committed in ~46 fsyncs, never 2880
+     * (45 x 64-line flushes + 2 rollover flushes with pending bytes) */
+    printf("  fsync calls after 2880 minute lines: %d\n", g_fsync_calls);
+    CHECK(g_fsync_calls >= 45 && g_fsync_calls <= 47, "batched flushes %d",
+          g_fsync_calls);
+    return g_fail;
+}
+
+static int mode_backfill(const char *dir)
+{
+    /* fresh process: init re-reads the newest daily files into the
+     * rings BEFORE any push (warm start after reboot) */
+    setenv("SENSOR_HISTORY_DIR", dir, 1);
+    time_t base = day_base();
+    /* Reboot 30 s after the live run's LAST sample — still inside its
+     * minute, so the strict 48 h window (cutoff = now_min - 2880) still
+     * covers the first on-disk row; one minute later it would age out. */
+    g_epoch = base + 2879 * 60 + 30;
+    CHECK(sensor_history_storage_init() == ESP_OK, "init");
+    CHECK(sensor_history_storage_ok(), "storage ok");
+
+    /* 2864 rows are on disk (2880 minus the unflushed tail) */
+    CHECK(sensor_history_query(SENSOR_HIST_CO2, 48, NULL, NULL, 0) == 2864,
+          "backfilled co2");
+    CHECK(sensor_history_query(SENSOR_HIST_HUM, 48, NULL, NULL, 0) == 2864,
+          "backfilled hum");
+    CHECK(sensor_history_query(SENSOR_HIST_LUX, 48, NULL, NULL, 0) == 1432,
+          "backfilled lux (gaps preserved)");
+
+    uint32_t ts[3000];
+    float val[3000];
+    size_t n = sensor_history_query(SENSOR_HIST_TEMP, 48, ts, val, 3000);
+    CHECK(n == 2864, "temp n=%zu", n);
+    CHECK(ts[0] == (uint32_t)(base / 60), "backfill oldest");
+    CHECK(ts[n - 1] == (uint32_t)(base / 60) + 2863, "backfill newest");
+    for (size_t i = 1; i < n; i++) {
+        CHECK(ts[i - 1] < ts[i], "backfill order at %zu", i);
+    }
+    /* values round-trip through the CSV text precision */
+    for (size_t i = 0; i < n; i += 717) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%.2f", 20.0f + (float)i * 0.01f);
+        CHECK(fabsf(val[i] - strtof(buf, NULL)) < 0.001f,
+              "csv roundtrip i=%zu val=%f", i, (double)val[i]);
+    }
+    return g_fail;
+}
+
+static int mode_rollover(const char *dir)
+{
+    setenv("SENSOR_HISTORY_DIR", dir, 1);
+    struct tm tm = { .tm_year = 2026 - 1900, .tm_mon = 5, .tm_mday = 1,
+                    .tm_hour = 23, .tm_min = 50 };
+    time_t base = timegm(&tm);
+    g_epoch = base;
+    CHECK(sensor_history_storage_init() == ESP_OK, "init");
+
+    for (int m = 0; m < 10; m++) {           /* 23:50 .. 23:59 */
+        clock_sensors_t s = mk_snap(500 + m, 60, 21, 40, 10, true);
+        sensor_history_push(&s);
+        g_epoch += 60;
+        g_hist_uptime_us += 1000;
+    }
+    for (int m = 0; m < 20; m++) {           /* day 2, 00:00 .. 00:19 */
+        clock_sensors_t s = mk_snap(600 + m, 61, 22, 41, 11, true);
+        sensor_history_push(&s);
+        g_epoch += 60;
+        g_hist_uptime_us += 1000;
+    }
+    char p[256];
+    snprintf(p, sizeof p, "%s/2026-06-01.csv", dir);
+    CHECK(count_lines(p) == 11, "day1 (header+10) lines=%ld", count_lines(p));
+    snprintf(p, sizeof p, "%s/2026-06-02.csv", dir);
+    CHECK(count_lines(p) == 1, "day2 header-only (20 lines still buffered)");
+    CHECK(g_fsync_calls == 1, "rollover commit fsync=%d", g_fsync_calls);
+
+    /* fill the day-2 batch to 64 lines -> exactly one more commit */
+    for (int m = 20; m < 64; m++) {
+        clock_sensors_t s = mk_snap(600 + m, 61, 22, 41, 11, true);
+        sensor_history_push(&s);
+        g_epoch += 60;
+        g_hist_uptime_us += 1000;
+    }
+    snprintf(p, sizeof p, "%s/2026-06-02.csv", dir);
+    CHECK(count_lines(p) == 65, "day2 (header+64) lines=%ld", count_lines(p));
+    CHECK(g_fsync_calls == 2, "64-line commit fsync=%d", g_fsync_calls);
+    return g_fail;
+}
+
+static int mode_timedflush(const char *dir)
+{
+    setenv("SENSOR_HISTORY_DIR", dir, 1);
+    struct tm tm = { .tm_year = 2026 - 1900, .tm_mon = 5, .tm_mday = 1,
+                    .tm_hour = 0, .tm_min = 1 };
+    time_t base = timegm(&tm);
+    g_epoch = base;
+    CHECK(sensor_history_storage_init() == ESP_OK, "init");
+    for (int m = 0; m < 5; m++) {
+        clock_sensors_t s = mk_snap(700 + m, 60, 20, 40, 5, true);
+        sensor_history_push(&s);
+        g_hist_uptime_us += 1000000;   /* +1 s per push */
+        g_epoch += 60;
+    }
+    CHECK(g_fsync_calls == 0, "no commit before 5 min fsync=%d", g_fsync_calls);
+    g_hist_uptime_us += 301LL * 1000000;   /* cross the 5-minute bound */
+    clock_sensors_t s = mk_snap(706, 60, 20, 40, 5, true);
+    sensor_history_push(&s);
+    g_epoch += 60;
+    CHECK(g_fsync_calls == 1, "time-based commit fsync=%d", g_fsync_calls);
+    char p[256];
+    snprintf(p, sizeof p, "%s/2026-06-01.csv", dir);
+    CHECK(count_lines(p) == 7, "6 data lines + header, got %ld",
+          count_lines(p));
+    return g_fail;
+}
+
+static int mode_degrade(const char *dir)
+{
+    char sub[300];
+    /* 1) uncreatable root: init fails honestly, ring still records */
+    setenv("SENSOR_HISTORY_DIR", "/proc/nonexistent-hist/x", 1);
+    g_epoch = day_base();
+    CHECK(sensor_history_storage_init() != ESP_OK, "init fails");
+    CHECK(!sensor_history_storage_ok(), "not ok");
+    CHECK(strstr(sensor_history_storage_desc(), "only") != NULL,
+          "desc explains: %s", sensor_history_storage_desc());
+    for (int m = 0; m < 10; m++) {
+        clock_sensors_t s = mk_snap(410, 62, 21, 41, 9, true);
+        sensor_history_push(&s);
+        g_epoch += 60;
+    }
+    CHECK(sensor_history_query(SENSOR_HIST_CO2, 48, NULL, NULL, 0) == 10,
+          "ram window keeps recording");
+    CHECK(g_fsync_calls == 0, "no fsync without storage");
+
+    /* 2) init ok, then the write fails at runtime (read-only dir) */
+    snprintf(sub, sizeof sub, "%s/ro", dir);
+    mkdir(sub, 0700);
+    setenv("SENSOR_HISTORY_DIR", sub, 1);
+    CHECK(sensor_history_storage_init() == ESP_OK, "ro init");
+    CHECK(sensor_history_storage_ok(), "ro ok before first line");
+    chmod(sub, 0500);
+    for (int m = 0; m < 3; m++) {
+        clock_sensors_t s = mk_snap(420, 62, 21, 41, 9, true);
+        sensor_history_push(&s);
+        g_epoch += 60;
+    }
+    CHECK(!sensor_history_storage_ok(), "runtime write failure degrades");
+    CHECK(strstr(sensor_history_storage_desc(), "failed") != NULL,
+          "desc explains: %s", sensor_history_storage_desc());
+    CHECK(sensor_history_query(SENSOR_HIST_CO2, 48, NULL, NULL, 0) == 13,
+          "ring survived both degradations");
+    chmod(sub, 0700);
+    return g_fail;
+}
+
+static int mode_prune(const char *dir)
+{
+    setenv("SENSOR_HISTORY_DIR", dir, 1);
+    struct tm tm = { .tm_year = 2026 - 1900, .tm_mon = 0, .tm_mday = 1,
+                    .tm_hour = 0, .tm_min = 0 };
+    time_t base = timegm(&tm);
+    g_epoch = base;
+    CHECK(sensor_history_storage_init() == ESP_OK, "init");
+    for (int m = 0; m < 32 * 1440; m++) {   /* Jan 1 00:00 .. Feb 1 23:59:
+                                               exactly 32 calendar days */
+        clock_sensors_t s = mk_snap(400 + (m % 100), 60, 20, 40, 5, true);
+        sensor_history_push(&s);
+        g_epoch += 60;
+        g_hist_uptime_us += 1000;
+    }
+    /* 30-day retention: day 0 gone, days 1..31 kept (31 files) */
+    char p[256];
+    snprintf(p, sizeof p, "%s/2026-01-01.csv", dir);
+    CHECK(!file_exists(p), "day0 pruned");
+    snprintf(p, sizeof p, "%s/2026-01-02.csv", dir);
+    CHECK(file_exists(p), "day1 kept");
+    int csv_files = 0;
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strstr(e->d_name, ".csv")) {
+            csv_files++;
+        }
+    }
+    closedir(d);
+    CHECK(csv_files == 31, "31 files kept, got %d", csv_files);
+    return g_fail;
+}
+
+/* Only meaningful for the -DSENSOR_HISTORY_NO_STORAGE build: the whole
+ * persistent layer compiled out, RAM window still records. */
+static int mode_none(const char *dir)
+{
+    (void)dir;
+    setenv("SENSOR_HISTORY_DIR", "/tmp/hist-none-should-not-exist", 1);
+    g_epoch = day_base();
+    CHECK(sensor_history_storage_init() != ESP_OK, "init reports disabled");
+    CHECK(!sensor_history_storage_ok(), "not ok");
+    const char *d = sensor_history_storage_desc();
+    CHECK(strstr(d, "off") != NULL, "desc explains: %s", d);
+    for (int m = 0; m < 5; m++) {
+        clock_sensors_t s = mk_snap(430, 60, 20, 40, 5, true);
+        sensor_history_push(&s);
+        g_epoch += 60;
+    }
+    CHECK(sensor_history_query(SENSOR_HIST_CO2, 48, NULL, NULL, 0) == 5,
+          "ram window records");
+    CHECK(g_fsync_calls == 0, "no fsync without a backend");
+    return g_fail;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s <mode> <dir>\nmodes: live backfill "
+                "rollover timedflush degrade prune none\n", argv[0]);
+        return 2;
+    }
+    int rc;
+    if (!strcmp(argv[1], "live"))         { rc = mode_live(argv[2]); }
+    else if (!strcmp(argv[1], "backfill")) { rc = mode_backfill(argv[2]); }
+    else if (!strcmp(argv[1], "rollover")) { rc = mode_rollover(argv[2]); }
+    else if (!strcmp(argv[1], "timedflush")) { rc = mode_timedflush(argv[2]); }
+    else if (!strcmp(argv[1], "degrade")) { rc = mode_degrade(argv[2]); }
+    else if (!strcmp(argv[1], "prune"))   { rc = mode_prune(argv[2]); }
+    else if (!strcmp(argv[1], "none"))    { rc = mode_none(argv[2]); }
+    else { fprintf(stderr, "unknown mode %s\n", argv[1]); return 2; }
+    printf("MODE %-10s: %s (failures: %d)\n", argv[1], rc ? "FAIL" : "PASS",
+           rc);
+    return rc ? 1 : 0;
+}

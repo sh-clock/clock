@@ -96,6 +96,53 @@ def from565(px):
 
 # ---- independent bake mirror (numpy float32 == the C float math) --------
 
+def local_matrix_np(node, f32):
+    """cgltf_node_transform_local, float32: the node's `matrix` key
+    (glTF stores it COLUMN-MAJOR; cgltf memcpy's it — matrix overrides
+    TRS per the spec) or the TRS product T*R*S with cgltf's exact
+    quaternion layout (scale multiplies each rotation column)."""
+    if "matrix" in node:
+        return np.array(node["matrix"], dtype=f32)
+    tx, ty, tz = (f32(v) for v in node.get("translation", (0, 0, 0)))
+    qx, qy, qz, qw = (f32(v) for v in node.get("rotation", (0, 0, 0, 1)))
+    sx, sy, sz = (f32(v) for v in node.get("scale", (1, 1, 1)))
+    two, one, zero, one_f = f32(2), f32(1), f32(0), f32(1)
+    lm = np.empty(16, dtype=f32)
+    lm[0] = (one - two * qy * qy - two * qz * qz) * sx
+    lm[1] = (two * qx * qy + two * qz * qw) * sx
+    lm[2] = (two * qx * qz - two * qy * qw) * sx
+    lm[3] = zero
+    lm[4] = (two * qx * qy - two * qz * qw) * sy
+    lm[5] = (one - two * qx * qx - two * qz * qz) * sy
+    lm[6] = (two * qy * qz + two * qx * qw) * sy
+    lm[7] = zero
+    lm[8] = (two * qx * qz + two * qy * qw) * sz
+    lm[9] = (two * qy * qz - two * qx * qw) * sz
+    lm[10] = (one - two * qx * qx - two * qy * qy) * sz
+    lm[11] = zero
+    lm[12], lm[13], lm[14] = tx, ty, tz
+    lm[15] = one_f
+    return lm
+
+
+def parent_mul_np(p, l):
+    """ONE cgltf_node_transform_world ancestor step (lm = P * L for the
+    affine column-major pair): the C loop composes the 3x3 column-by-
+    column for i in 0..3 — column 3 IS the translation, so L's
+    translation gets P's rotation applied first — then adds P's
+    translation. Faithful to the vendored cgltf line by line."""
+    out = l.copy()
+    for i in range(4):
+        l0, l1, l2 = l[i * 4 + 0], l[i * 4 + 1], l[i * 4 + 2]
+        out[i * 4 + 0] = l0 * p[0] + l1 * p[4] + l2 * p[8]
+        out[i * 4 + 1] = l0 * p[1] + l1 * p[5] + l2 * p[9]
+        out[i * 4 + 2] = l0 * p[2] + l1 * p[6] + l2 * p[10]
+    out[12] += p[12]
+    out[13] += p[13]
+    out[14] += p[14]
+    return out
+
+
 def wp_rgb565_np(r, g, b):
     ri = (r.astype(np.float32) * np.float32(255.0) + np.float32(0.5)).astype(np.int32)
     gi = (g.astype(np.float32) * np.float32(255.0) + np.float32(0.5)).astype(np.int32)
@@ -157,10 +204,14 @@ def texel_shade_colors(texels, shades, factors):
 def bake_mirror(glb_path):
     """Predict every baked triangle color straight from the GLB, with
     the renderer's own math (flat lambert, float32) but none of its
-    code. Textured prims predict {texel x shade x baseColorFactor}
-    (texture REPLACES the COLOR_0/factor chain, exactly like the C
-    bake); untextured prims keep the COLOR_0 -> baseColorFactor -> white
-    chain. Returns (expected color set, face count, texture table)."""
+    code. NODE WORLD TRANSFORMS are applied first — the mirror of the
+    C bake's cgltf_node_transform_world + column-major M*v (identity for
+    all 3 shipped assets; transform-bearing fuzz case q1 pins the math
+    through run_fuzz.py). Textured prims predict {texel x shade x
+    baseColorFactor} (texture REPLACES the COLOR_0/factor chain,
+    exactly like the C bake); untextured prims keep the COLOR_0 ->
+    baseColorFactor -> white chain. Returns (expected color set, face
+    count, texture table)."""
     gltf, bin_blob = read_glb(glb_path)
     f32 = np.float32
     L = np.array(WP_LIGHT, dtype=f32)
@@ -179,15 +230,31 @@ def bake_mirror(glb_path):
         data = bin_blob[base: base + acc["count"] * n * np.dtype(dt).itemsize]
         return np.frombuffer(data, dtype=dt).reshape(-1, n)
 
-    def walk(ni):
+    def walk(ni, ancestors):
         nonlocal n_faces
         node = gltf["nodes"][ni]
+        # world matrix == cgltf_node_transform_world(node): local(node)
+        # composed with each ANCESTOR's local on the left, node ->
+        # parent -> ... -> root (the C bake calls it per mesh node).
+        m = local_matrix_np(node, f32)
+        for anc in reversed(ancestors):
+            m = parent_mul_np(
+                local_matrix_np(gltf["nodes"][anc], f32), m)
         if "mesh" in node:
             for pr in gltf["meshes"][node["mesh"]]["primitives"]:
                 attrs = pr["attributes"]
                 if "POSITION" not in attrs:
                     continue
                 pos = elems(gltf["accessors"][attrs["POSITION"]])
+                # the C bake's column-major M*v (gltf_wallpaper.c pass 2;
+                # identity matrix == bit-exact passthrough, so the 3
+                # shipped identity-transform assets are unaffected)
+                px, py, pz = pos[:, 0], pos[:, 1], pos[:, 2]
+                pos = np.stack((
+                    m[0] * px + m[4] * py + m[8] * pz + m[12],
+                    m[1] * px + m[5] * py + m[9] * pz + m[13],
+                    m[2] * px + m[6] * py + m[10] * pz + m[14],
+                ), axis=1).astype(f32)
                 idx_acc = gltf["accessors"][pr["indices"]] if "indices" in pr else None
                 if idx_acc is None:
                     idx = np.arange(len(pos) * 3, dtype=np.int64).reshape(-1, 3)
@@ -268,10 +335,10 @@ def bake_mirror(glb_path):
                         expected.add(int(cc))
                 n_faces += len(idx)
         for ch in node.get("children", []):
-            walk(ch)
+                walk(ch, ancestors + (ni,))
 
     for ni in gltf["scenes"][gltf.get("scene", 0)]["nodes"]:
-        walk(ni)
+        walk(ni, ())
     return expected, n_faces, tex_table
 
 

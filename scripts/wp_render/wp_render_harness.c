@@ -9,12 +9,15 @@
  * symbols the on-target CMake EMBED_FILES step produces; byte-identity
  * of the linked asset vs the file is asserted before anything renders.
  *
- * The real 2 fps "gltf_wp" task body is replicated 1:1 (see
- * wp_task_tick, a line-for-line mirror of gltf_wp_task's loop body in
- * main/gltf_wallpaper.c): attach gating, CLOCK_MODE_ACTIVE gating,
- * gltf_wallpaper_step(), display_lock() / lv_obj_invalidate() /
- * display_unlock(). Driving the loop here (instead of a wall-clock
- * sleeping host thread) puts every frame on an EXACT point of the 20 s
+ * The real 2 fps "gltf_wp" task body is driven DIRECTLY: the loop body
+ * (attach gating, CLOCK_MODE_ACTIVE gating, gltf_wallpaper_step(),
+ * display_lock() / lv_obj_invalidate() / display_unlock()) lives in
+ * main/gltf_wallpaper.c as wp_task_body() — the same function the real
+ * FreeRTOS task calls on s_fb after its 500 ms vTaskDelay, called here
+ * on the canary-guarded harness framebuffer (the old hand-copied
+ * wp_task_tick replica of the body had drifted; register S19 A5). The
+ * 500 ms cadence stays the task's own: this harness drives time by
+ * setting the fake esp_timer to each frame's exact point of the 20 s
  * orbit — deterministic, byte-reproducible frames.
  *
  * Timeline rendered (identical to the documented profile): 40 frames at
@@ -172,53 +175,15 @@ static int g_display_lock_count, g_display_unlock_count;
 void display_lock(void) { g_display_depth++; g_display_lock_count++; }
 void display_unlock(void) { g_display_depth--; g_display_unlock_count++; }
 
-/* ---- the task-loop replica --------------------------------------------- */
+/* ---- the task loop, driven through the REAL body ------------------------ */
 
 /* Stand-in for ui_clock_face.c's lv_image widget: only its address is
- * passed around (attach / invalidate), never dereferenced. */
+ * passed around (attach / invalidate), never dereferenced. Every
+ * attach transition below goes through the REAL gltf_wallpaper_attach()
+ * (which sets the renderer's s_img — the volatile the task body reads);
+ * the task body itself is wp_task_body() in main/gltf_wallpaper.c. */
 static struct { int dummy; } g_img_widget;
 static lv_obj_t *g_img_sentinel = (lv_obj_t *)&g_img_widget;
-
-/* Mirror of the renderer's static s_img; every transition goes through
- * the REAL gltf_wallpaper_attach() (which sets the renderer's copy);
- * the mirror exists so the loop replica below can do the task's
- * volatile re-read. */
-static lv_obj_t *g_img_mirror;
-
-/* s_ready (static in gltf_wallpaper.c) is observable here as: the bake
- * succeeded AND the task spawned — exactly the two conditions init()
- * gates s_ready behind. The FreeRTOS stub records the spawn. */
-static bool wp_ready(void) { return wp_host_task_count == 1; }
-
-/*
- * ONE iteration of gltf_wp_task's loop (gltf_wallpaper.c:604-622),
- * replicated line-for-line (the 500 ms vTaskDelay cadence is driven by
- * the caller setting the fake clock to the frame's exact time):
- *   img = s_img (volatile read); if (!img || !s_ready) continue;
- *   if (power_modes_get() != CLOCK_MODE_ACTIVE) continue;
- *   if (!gltf_wallpaper_step(s_fb, WP_W, WP_H)) continue;
- *   display_lock(); if (s_img) lv_obj_invalidate(s_img); display_unlock();
- * Returns true when a frame was rendered (step ran + invalidated).
- */
-static bool wp_task_tick(uint16_t *fb)
-{
-    lv_obj_t *img = g_img_mirror;                    /* volatile read */
-    if (!img || !wp_ready()) {
-        return false;                                /* idle: detached */
-    }
-    if (power_modes_get() != CLOCK_MODE_ACTIVE) {
-        return false;                                /* idle: not ACTIVE */
-    }
-    if (!gltf_wallpaper_step(fb, WP_W, WP_H)) {
-        return false;
-    }
-    display_lock();
-    if (g_img_mirror) {                              /* re-read under lock */
-        lv_obj_invalidate(g_img_mirror);
-    }
-    display_unlock();
-    return true;
-}
 
 /* ---- guarded framebuffer + PPM + stats ---------------------------------- */
 
@@ -372,7 +337,7 @@ static frame_stat_t render_one(const char *ppm_path, const char *name,
     guards_fill();
     fb_sentinel();
     double t0 = now_ms();
-    st.rendered = wp_task_tick(g_fb);
+    st.rendered = wp_task_body(g_fb);
     st.render_ms = now_ms() - t0;
     check(guards_intact(), "canary guards intact after %s", name);
     if (st.rendered) {
@@ -463,12 +428,11 @@ int main(int argc, char **argv)
 
     wp_host_set_time_us(0);
     fb_sentinel();
-    check(wp_task_tick(g_fb) == false && fb_is_sentinel(),
+    check(wp_task_body(g_fb) == false && fb_is_sentinel(),
           "t=0 detached (no lv_image): idle, no render");
     gltf_wallpaper_attach(g_img_sentinel);
-    g_img_mirror = g_img_sentinel;
     power_modes_set(CLOCK_MODE_NIGHT_STANDBY);
-    check(wp_task_tick(g_fb) == false && fb_is_sentinel(),
+    check(wp_task_body(g_fb) == false && fb_is_sentinel(),
           "t=0 NIGHT_STANDBY with image attached: idle, no render");
     check(wp_host_invalidate_count == 0,
           "zero lv_obj_invalidate calls while gated");
