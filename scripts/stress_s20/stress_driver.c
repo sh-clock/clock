@@ -46,6 +46,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <dirent.h>
 
 #include "lvgl.h"
 #include <esp_timer.h>
@@ -69,6 +70,8 @@
 #include "gltf_wallpaper.h"
 #include "sim_hw.h"
 #include "gt911.h"
+#include "sensor_history.h"
+#include "ui_history.h"
 
 extern int64_t g_virt_us;              /* virtual clock (stress_model_fake) */
 int harness_backlight_pct(void);
@@ -513,14 +516,20 @@ static void audio_drain(void)
 }
 
 /* ONE virtual second of the app (mirrors app_main.c task wiring):
- *   sensor_task: poll -> alarm_engine_set_presence -> power_modes_tick
+ *   sensor_task: poll -> history push -> alarm_engine_set_presence
+ *                -> power_modes_tick
  *   alarm task: 1 Hz schedule/snooze/escalation/presence ticks
  *   audio task: drains the event queue (real executor)
  *   ui_tick_task: display_lock + ui_clock_face_tick
  *   statusbar_task
  *   gltf_wp task: 2 render ticks per second (the ONLY virt-time
  *   advance: wall epoch +1 s at the boundary, +0.5 s per render tick)
+ * The history push (g_hist_on) is exactly app_main.c sensor_task's
+ * sensor_history_push(&sn) — the REAL store decimates the 1 Hz
+ * snapshot to one minute sample per kind.
  */
+static bool g_hist_on;
+
 static void tick_second(int do_render)
 {
     clock_time_set_epoch(clock_time_epoch() + 1, 0);
@@ -528,6 +537,9 @@ static void tick_second(int do_render)
 
     clock_sensors_t sn;
     clock_sensors_load(&sn);
+    if (g_hist_on) {
+        sensor_history_push(&sn);
+    }
     /* mirrors app_main.c sensor_task (the honest presence gate): only
      * a POWERED, CONNECTED LD2450 yields a verdict — radar-off/
      * disconnected feeds "unknown" (no-data is NOT absence) */
@@ -1825,7 +1837,750 @@ static void scenario_nightalarm(void)
            g_render_ticks, g_rendered, g_skipped);
 }
 
-/* ================= main ============================================== */
+/* ================= 7. SENSOR-HISTORY (case 13, S24) ====================
+ * The REAL store (main/sensor_history.c, host file backend under
+ * $SENSOR_HISTORY_DIR) driven through the SAME sensor-task wiring
+ * app_main.c uses, then the REAL graph page (main/ui_history.c)
+ * rendered and pixel-verified. World curves are PURE functions of the
+ * minute-of-day so counts/values/gaps are exactly predictable.
+ */
+
+/* ---- the scripted day (local 2026-12-19, +08) ------------------------ */
+/* Person home asleep 00-08 (reading lamp on => stays ACTIVE), leaves at
+ * 08:00 (empty room => DAY_IDLE, LD6003 cut, HR gaps), SCD30 offline
+ * 10:00-12:59, VEML offline 12:00-13:59 (overlap 12:00-12:59 = ALL five
+ * kinds invalid = whole-minute gaps), walk-in 18:00 (HR resumes from
+ * 18:01), home all evening, lamp-lit night (no NIGHT_SLEEP: the history
+ * page must render under the dark palette for pixel checks). */
+static bool day_scd30_ok(uint32_t m) { return !(m >= 600 && m < 780); }
+static bool day_veml_ok(uint32_t m)  { return !(m >= 720 && m < 840); }
+static bool day_person_home(uint32_t m) { return m < 480 || m >= 1080; }
+static float day_co2(uint32_t m)
+{
+    if (m < 480)  return 650.0f + 0.5f * (float)m;
+    if (m < 600)  return 900.0f + 0.5f * (float)(m - 480);
+    if (m < 1080) return 610.0f;
+    if (m < 1320) return 620.0f + 1.0f * (float)(m - 1080);
+    return 1050.0f - 0.5f * (float)(m - 1320);
+}
+static float day_temp(uint32_t m) { return 21.5f + 0.01f * (float)(m % 100); }
+static float day_hum(uint32_t m)  { return 45.0f - 0.01f * (float)(m % 100); }
+static float day_lux(uint32_t m)
+{
+    if (m < 480)  return 20.0f;
+    if (m < 600)  return 300.0f + 1.0f * (float)(m - 480);
+    if (m < 720)  return 420.0f + 2.0f * (float)(m - 600);
+    if (m < 1080) return 700.0f - 0.5f * (float)(m - 840);
+    if (m < 1320) return 150.0f;
+    return 20.0f;
+}
+static int day_hr(uint32_t m)
+{
+    return m < 480 ? 57 + (int)((m / 120) % 4)
+                   : 70 + (int)((m / 40) % 3);
+}
+static void day_script(uint32_t m)
+{
+    bool home = day_person_home(m);
+    bool scd = day_scd30_ok(m);
+    bool veml = day_veml_ok(m);
+    g_world.person_present = home;
+    g_world.hr_valid = home;
+    g_world.hr_bpm = (uint8_t)day_hr(m);
+    g_world.ld2450_target = home;
+    g_world.ld2450_moving = (m == 1080);   /* the 18:00 walk-in edge */
+    g_world.scd30_connected = scd;
+    g_world.co2_valid = scd;
+    g_world.co2 = scd ? day_co2(m) : 0.0f;
+    g_world.temp = scd ? day_temp(m) : 0.0f;
+    g_world.hum = scd ? day_hum(m) : 0.0f;
+    g_world.veml_connected = veml;
+    g_world.lux = veml ? day_lux(m) : 0.0f;
+}
+
+static void hist_world_sane(void)
+{
+    /* a plain valid world for the marker pushes (person out, all
+     * sensors connected; values set by the caller) */
+    g_world.person_present = false;
+    g_world.hr_valid = false;
+    g_world.ld2450_target = false;
+    g_world.ld2450_moving = false;
+    g_world.scd30_connected = true;
+    g_world.co2_valid = true;
+    g_world.veml_connected = true;
+    g_world.gps_connected = true;
+    g_world.gps_fix = true;
+    g_world.gt911_alive = true;
+}
+
+static void hist_push_now(float co2, float temp, float hum, float lux)
+{
+    hist_world_sane();
+    g_world.co2 = co2;
+    g_world.temp = temp;
+    g_world.hum = hum;
+    g_world.lux = lux;
+    apply_world();
+    clock_sensors_t sn;
+    clock_sensors_load(&sn);
+    sensor_history_push(&sn);
+}
+
+static long hist_count_lines(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+    long n = 0;
+    char buf[256];
+    while (fgets(buf, sizeof buf, f)) {
+        n++;
+    }
+    fclose(f);
+    return n;
+}
+
+static long hist_file_size(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 ? (long)st.st_size : -1;
+}
+
+/* query buffers (24 h x 60 + slack) */
+#define HQ_MAX 3000
+static uint32_t s_qts[HQ_MAX];
+static float s_qval[HQ_MAX];
+
+/* ---- history-page pixel helpers ---------------------------------------
+ * Plot rect = ui_history.c H_PLOT_* (108..749 x 124..404, custom-draw).
+ * The polyline is palette primary #ACB3F2 -> RGB565-replicated
+ * (173,178,247); the tolerance catches the AA halo. */
+#define HP_X1 108
+#define HP_Y1 124
+#define HP_X2 749
+#define HP_Y2 404
+
+static int hist_px(int x0, int x1, int y0, int y1)
+{
+    int n = 0;
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            const uint8_t *p = &s_fb[((size_t)y * HW_W + x) * 3];
+            if (abs((int)p[0] - 173) <= 22 && abs((int)p[1] - 178) <= 22 &&
+                abs((int)p[2] - 247) <= 26) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+static int hist_plot_px(int x0, int x1)
+{
+    return hist_px(x0, x1, HP_Y1, HP_Y2);
+}
+
+static void hist_show_page(void)
+{
+    display_lock();
+    ui_history_init();
+    display_unlock();
+    display_lock();
+    ui_history_show();
+    display_unlock();
+    pump(500);
+}
+
+static void hist_select(int kind, int hours)
+{
+    display_lock();
+    ui_history_select(kind, hours);
+    display_unlock();
+    pump(300);
+}
+
+/* count of gaps (ts deltas > 1) in a query result, and max delta */
+static void hist_gap_scan(const char *what, size_t n,
+                          int *gaps, uint32_t *maxd)
+{
+    *gaps = 0;
+    *maxd = 0;
+    for (size_t i = 1; i < n; i++) {
+        uint32_t d = s_qts[i] - s_qts[i - 1];
+        if (d > *maxd) {
+            *maxd = d;
+        }
+        if (d > 1) {
+            (*gaps)++;
+        }
+    }
+    (void)what;
+}
+
+/* ---- 13a. the 24 h day ---------------------------------------------- */
+
+static uint32_t s_day_base;    /* minute ts of 2026-12-19 00:00 local */
+
+static void scenario_historyday(void)
+{
+    char dir[300], ro[300], p[512];
+    snprintf(dir, sizeof(dir), "%s/hist_day", g_out);
+    mkdir(dir, 0777);
+    snprintf(ro, sizeof(ro), "%s/hist_ro", g_out);
+    mkdir(ro, 0777);
+    chmod(ro, 0500);                       /* the write-failure backend */
+
+    seed_alarms(0);
+    seed_local(2026, 12, 19, 0, 0, 0);     /* Friday midnight, +08 */
+    s_day_base = (uint32_t)(clock_time_epoch() / 60);
+    day_script(0);
+    setenv("SENSOR_HISTORY_DIR", dir, 1);
+
+    /* boot order (app_main): storage init BEFORE the sensor task
+     * pushes; clock is already valid here */
+    esp_err_t e = sensor_history_storage_init();
+    assert_log("hst_a_init", e == ESP_OK && sensor_history_storage_ok() &&
+               strstr(sensor_history_storage_desc(), "host file store") != NULL,
+               "init rc=%d ok=%d desc='%s'", e,
+               sensor_history_storage_ok(), sensor_history_storage_desc());
+    assert_log("hst_a_empty_boot",
+               sensor_history_query(SENSOR_HIST_CO2, 48, NULL, NULL, 0) == 0,
+               "rings empty at boot");
+
+    /* ---- the day: 86399 ticks = 00:00:01 .. 23:59:59 ---------------- */
+    g_hist_on = true;
+    int face_shot = 0;
+    for (uint32_t i = 1; i <= 86399;) {
+        uint32_t m = (i - 1) / 60;
+        if ((i - 1) % 60 == 0) {
+            day_script(m);
+        }
+        if (m == 1170 && !face_shot) {
+            /* 19:30: five rendered seconds for a face+wallpaper shot,
+             * then finish the minute cheap */
+            face_shot = 1;
+            for (int k = 0; k < 5 && i <= 86399; k++, i++) {
+                tick_second(1);
+            }
+            capture("hst_face");
+            while (i <= 86399 && (i - 1) / 60 == 1170) {
+                tick_second(0);
+                i++;
+            }
+            continue;
+        }
+        if (m % 120 == 0) {
+            printf("EVT HISTDAY hour=%u mode=%s\n", m / 60,
+                   clock_mode_name(power_modes_get()));
+        }
+        tick_second(0);
+        i++;
+    }
+    g_hist_on = false;
+
+    assert_log("hst_a_active_end", power_modes_get() == CLOCK_MODE_ACTIVE,
+               "mode=%s at 23:59:59 (lamp-lit night: no NIGHT_SLEEP, the "
+               "history page renders under the dark palette)",
+               clock_mode_name(power_modes_get()));
+
+    /* ---- store verification: counts ---------------------------------- */
+    size_t exp_co2 = 0, exp_lux = 0, exp_hr = 0;
+    for (uint32_t m = 0; m < 1440; m++) {
+        if (day_scd30_ok(m)) exp_co2++;
+        if (day_veml_ok(m)) exp_lux++;
+        if (m < 480 || m >= 1081) exp_hr++;
+    }
+    size_t n;
+    n = sensor_history_query(SENSOR_HIST_CO2, 24, s_qts, s_qval, HQ_MAX);
+    assert_log("hst_a_co2_count", n == exp_co2,
+               "CO2 24h n=%zu want %zu (180 SCD30-offline minutes are "
+               "gaps, never zero rows)", n, exp_co2);
+    n = sensor_history_query(SENSOR_HIST_TEMP, 24, s_qts, s_qval, HQ_MAX);
+    assert_log("hst_a_temp_count", n == exp_co2, "TEMP n=%zu want %zu",
+               n, exp_co2);
+    n = sensor_history_query(SENSOR_HIST_HUM, 24, s_qts, s_qval, HQ_MAX);
+    assert_log("hst_a_hum_count", n == exp_co2, "HUM n=%zu want %zu",
+               n, exp_co2);
+    n = sensor_history_query(SENSOR_HIST_LUX, 24, s_qts, s_qval, HQ_MAX);
+    assert_log("hst_a_lux_count", n == exp_lux,
+               "LUX n=%zu want %zu (120 VEML-offline minutes)", n, exp_lux);
+    n = sensor_history_query(SENSOR_HIST_HR, 24, s_qts, s_qval, HQ_MAX);
+    assert_log("hst_a_hr_count", n == exp_hr,
+               "HR n=%zu want %zu (person out 08:00-18:00 + the 18:00 "
+               "re-power lag minute + radar-cut night hours: 480 + 359)",
+               n, exp_hr);
+
+    /* ---- store verification: exact values + gap structure ------------ */
+    n = sensor_history_query(SENSOR_HIST_CO2, 24, s_qts, s_qval, HQ_MAX);
+    {
+        size_t j = 0;
+        int bad = 0;
+        for (uint32_t m = 0; m < 1440 && j < n; m++) {
+            if (!day_scd30_ok(m)) continue;
+            if (s_qts[j] != s_day_base + m ||
+                s_qval[j] != day_co2(m)) bad++;
+            j++;
+        }
+        int gaps;
+        uint32_t maxd;
+        hist_gap_scan("co2", n, &gaps, &maxd);
+        assert_log("hst_a_co2_values", bad == 0 && j == n,
+                   "%zu samples, %d mismatches (oldest-first, exact "
+                   "scripted values, ts strictly ascending)", n, bad);
+        assert_log("hst_a_co2_gap", gaps == 1 && maxd == 181,
+                   "gaps=%d max delta=%u min (the 10:00-12:59 offline "
+                   "window: 09:59 -> 13:00 = one 181-minute break)",
+                   gaps, maxd);
+    }
+    {
+        sensor_history_query(SENSOR_HIST_TEMP, 24, s_qts, s_qval, HQ_MAX);
+        size_t bad = 0;
+        for (size_t j = 0; j < exp_co2; j++) {
+            uint32_t m = s_qts[j] - s_day_base;
+            if (s_qval[j] != day_temp(m)) bad++;
+        }
+        assert_log("hst_a_temp_values", bad == 0, "%zu bad", bad);
+        sensor_history_query(SENSOR_HIST_HUM, 24, s_qts, s_qval, HQ_MAX);
+        bad = 0;
+        for (size_t j = 0; j < exp_co2; j++) {
+            uint32_t m = s_qts[j] - s_day_base;
+            if (s_qval[j] != day_hum(m)) bad++;
+        }
+        assert_log("hst_a_hum_values", bad == 0, "%zu bad", bad);
+        sensor_history_query(SENSOR_HIST_LUX, 24, s_qts, s_qval, HQ_MAX);
+        bad = 0;
+        for (size_t j = 0; j < exp_lux; j++) {
+            uint32_t m = s_qts[j] - s_day_base;
+            if (s_qval[j] != day_lux(m)) bad++;
+        }
+        int gaps;
+        uint32_t maxd;
+        hist_gap_scan("lux", exp_lux, &gaps, &maxd);
+        assert_log("hst_a_lux_values_gap", bad == 0 && gaps == 1 &&
+                   maxd == 121,
+                   "%zu samples %zu bad; gaps=%d max delta=%u "
+                   "(12:00-13:59 VEML offline)", exp_lux, bad, gaps, maxd);
+        sensor_history_query(SENSOR_HIST_HR, 24, s_qts, s_qval, HQ_MAX);
+        bad = 0;
+        for (size_t j = 0; j < exp_hr; j++) {
+            uint32_t m = s_qts[j] - s_day_base;
+            if (s_qval[j] != (float)day_hr(m)) bad++;
+        }
+        hist_gap_scan("hr", exp_hr, &gaps, &maxd);
+        assert_log("hst_a_hr_values_gap", bad == 0 && gaps == 1 &&
+                   maxd == 602,
+                   "%zu samples %zu bad; gaps=%d max delta=%u "
+                   "(out-of-house hours 07:59 -> 18:01)", exp_hr, bad,
+                   gaps, maxd);
+    }
+    /* all-invalid minutes 12:00-12:59: no row for ANY kind */
+    {
+        int any = 0;
+        static const sensor_hist_kind_t ks[5] = {
+            SENSOR_HIST_CO2, SENSOR_HIST_HR, SENSOR_HIST_TEMP,
+            SENSOR_HIST_HUM, SENSOR_HIST_LUX
+        };
+        for (int k = 0; k < 5; k++) {
+            size_t nn = sensor_history_query(ks[k], 24, s_qts, s_qval,
+                                             HQ_MAX);
+            for (size_t j = 0; j < nn; j++) {
+                uint32_t m = s_qts[j] - s_day_base;
+                if (m >= 720 && m <= 779) any++;
+            }
+        }
+        assert_log("hst_a_allinvalid_gaps", any == 0,
+                   "samples inside the 12:00-12:59 all-sensors-invalid "
+                   "window: %d (no zero-line lies — those minutes are "
+                   "simply absent)", any);
+    }
+    /* ---- the CSV on disk --------------------------------------------- */
+    snprintf(p, sizeof(p), "%s/2026-12-19.csv", dir);
+    long lines = hist_count_lines(p);
+    assert_log("hst_a_csv", lines >= 1376 && lines <= 1381,
+               "%s: %ld lines (header + 1380 minute rows minus the "
+               "<=5-line unflushed commit tail)", p, lines);
+    snprintf(p, sizeof(p), "%s/2026-12-18.csv", dir);
+    assert_log("hst_a_csv_single_day", hist_file_size(p) < 0,
+               "no 2026-12-18.csv (the local-day file naming)");
+
+    /* ---- UI: the history page ---------------------------------------- */
+    hist_show_page();
+    capture("hst_00_co2_24h");
+    {
+        int line = hist_plot_px(HP_X1, HP_X2);
+        int gap = hist_plot_px(382, 450);
+        int left = hist_plot_px(130, 372);
+        int right = hist_plot_px(460, 745);
+        int out = hist_px(96, 105, HP_Y1, HP_Y2) +
+                  hist_px(752, 760, HP_Y1, HP_Y2) +
+                  hist_px(HP_X1, HP_X2, 112, 121) +
+                  hist_px(HP_X1, HP_X2, 407, 416);
+        assert_log("hst_u_co2_line", line > 400,
+                   "polyline ink %d px inside the plot rect", line);
+        assert_log("hst_u_co2_inside", out == 0,
+                   "primary px in the 4 bands OUTSIDE the plot rect: %d "
+                   "(the polyline never leaves the plot)", out);
+        assert_log("hst_u_co2_gap", gap == 0 && left > 100 && right > 100,
+                   "gap band 382-450: %d px (offline window 10:00-13:00); "
+                   "left %d / right %d px (the polyline visibly BREAKS)",
+                   gap, left, right);
+        char exp_lo[24], exp_hi[24], exp_now[24];
+        snprintf(exp_lo, sizeof(exp_lo), "Min %.0fppm", 610.0);
+        snprintf(exp_hi, sizeof(exp_hi), "Max %.0fppm", 1059.0);
+        snprintf(exp_now, sizeof(exp_now), "Now %.0fppm",
+                 (double)day_co2(1439));
+        const char *ro_txt = chip_text("Now ");
+        assert_log("hst_u_co2_readout",
+                   ro_txt && strstr(ro_txt, exp_lo) &&
+                   strstr(ro_txt, exp_hi) && strstr(ro_txt, exp_now),
+                   "readout '%s' (want %s / %s / %s)",
+                   ro_txt ? ro_txt : "(null)", exp_now, exp_lo, exp_hi);
+    }
+    hist_select(4, 24);
+    capture("hst_01_lux_gap");
+    {
+        int gap = hist_plot_px(435, 476);
+        int left = hist_plot_px(200, 424);
+        int right = hist_plot_px(490, 745);
+        assert_log("hst_u_lux_gap", gap == 0 && left > 100 && right > 100,
+                   "LUX gap band 435-476: %d px; day-left %d / evening %d",
+                   gap, left, right);
+        const char *ro_txt = chip_text("Now ");
+        assert_log("hst_u_lux_readout",
+                   ro_txt && strstr(ro_txt, "Min 20lx") &&
+                   strstr(ro_txt, "Max 700lx"),
+                   "readout '%s' (night lamps 20 lx .. daylight 700 lx)",
+                   ro_txt ? ro_txt : "(null)");
+    }
+    hist_select(1, 48);
+    capture("hst_02_hr_48h");
+    {
+        int c1 = hist_plot_px(434, 531);
+        int c2 = hist_plot_px(672, 747);
+        int left = hist_plot_px(130, 424);
+        int mid = hist_plot_px(540, 664);
+        int right = hist_plot_px(752, 760);
+        assert_log("hst_u_hr48_clusters",
+                   c1 > 20 && c2 > 20 && left == 0 && mid == 0 &&
+                   right == 0,
+                   "night cluster %d px, evening cluster %d px; empty: "
+                   "left %d, out-hours mid %d, right %d (48 h window, "
+                   "24 h of data: graph scales, no garbage)",
+                   c1, c2, left, mid, right);
+        const char *ro_txt = chip_text("Now ");
+        assert_log("hst_u_hr48_readout",
+                   ro_txt && strstr(ro_txt, "Min 57bpm") &&
+                   strstr(ro_txt, "Max 72bpm") &&
+                   strstr(ro_txt, "Now 72bpm"),
+                   "readout '%s'", ro_txt ? ro_txt : "(null)");
+    }
+    /* the CLOCK AS A WHOLE: back to the face, then the settings page */
+    display_lock();
+    ui_clock_face_show();
+    display_unlock();
+    pump(300);
+    display_lock();
+    ui_settings_show();
+    display_unlock();
+    pump(300);
+    capture("hst_03_settings");
+
+    /* ---- (b) clock-step-back: pushes never rewind history ------------ */
+    size_t n_before = sensor_history_query(SENSOR_HIST_CO2, 48, NULL,
+                                           NULL, 0);
+    clock_time_set_epoch((time_t)(s_day_base + 1200) * 60, 0);  /* 20:00 */
+    hist_push_now(999.9f, 21.0f, 40.0f, 20.0f);
+    clock_time_set_epoch((time_t)(s_day_base + 1439) * 60, 0);  /* 23:59 */
+    hist_push_now(888.8f, 21.0f, 40.0f, 20.0f);
+    {
+        size_t n_after = sensor_history_query(SENSOR_HIST_CO2, 48, s_qts,
+                                              s_qval, HQ_MAX);
+        int marker = 0, val1200 = -1;
+        for (size_t j = 0; j < n_after; j++) {
+            if (s_qval[j] == 999.9f || s_qval[j] == 888.8f) marker++;
+            if (s_qts[j] == s_day_base + 1200) val1200 = (s_qval[j] == 740.0f);
+        }
+        assert_log("hst_b_no_rewind",
+                   n_after == n_before && marker == 0 && val1200 == 1,
+                   "count %zu -> %zu, back-push markers present: %d, "
+                   "20:00 sample still the original 740.0 ppm: %d "
+                   "(older-ts pushes dropped, same-minute pushes ignored "
+                   "— history never rewinds)",
+                   n_before, n_after, marker, val1200);
+    }
+    clock_time_set_epoch((time_t)(s_day_base + 1440) * 60 + 30, 0);
+    hist_push_now(500.0f, 21.0f, 40.0f, 20.0f);
+    {
+        size_t n_after = sensor_history_query(SENSOR_HIST_CO2, 48, s_qts,
+                                              s_qval, HQ_MAX);
+        assert_log("hst_b_forward_records",
+                   n_after == n_before + 1 &&
+                   s_qts[n_after - 1] == s_day_base + 1440 &&
+                   s_qval[n_after - 1] == 500.0f,
+                   "after the clock returns forward: n=%zu, last ts=%u "
+                   "val=%.1f", n_after, s_qts[n_after - 1],
+                   s_qval[n_after - 1]);
+    }
+
+    /* ---- (c) storage-full/write-failure: RAM window only ------------- */
+    setenv("SENSOR_HISTORY_DIR", ro, 1);
+    seed_local(2026, 12, 21, 9, 0, 0);       /* a fresh day: file closed */
+    esp_err_t e2 = sensor_history_storage_init();
+    assert_log("hst_c_ro_init", e2 == ESP_OK,
+               "re-init on the read-only dir rc=%d (the dir exists; the "
+               "failure comes at the first WRITE)", e2);
+    uint32_t day3 = (uint32_t)(clock_time_epoch() / 60);
+    for (int k = 0; k < 5; k++) {
+        clock_time_set_epoch((time_t)(day3 + (uint32_t)k) * 60 + 30, 0);
+        hist_push_now(700.0f + k, 21.0f, 40.0f, 150.0f);
+    }
+    {
+        bool ok = sensor_history_storage_ok();
+        const char *d = sensor_history_storage_desc();
+        size_t n48 = sensor_history_query(SENSOR_HIST_CO2, 48, s_qts,
+                                          s_qval, HQ_MAX);
+        /* expected: day-1 rows newer than the 48 h cutoff + the 1440/
+         * 1441 rows + the 5 RAM-window minutes */
+        uint64_t cutoff = (uint64_t)day3 - 2880u;
+        size_t want = 2 + 5;
+        for (uint32_t m = 0; m < 1440; m++) {
+            if (day_scd30_ok(m) && s_day_base + m > cutoff) want++;
+        }
+        assert_log("hst_c_degraded",
+                   !ok && strstr(d, "in-RAM window only") != NULL &&
+                   n48 == want,
+                   "storage_ok=%d desc='%s'; 48h query n=%zu want %zu "
+                   "(the ring kept recording after the write failure)",
+                   ok, d, n48, want);
+        display_lock();
+        ui_history_show();          /* back to the history screen */
+        display_unlock();
+        hist_select(0, 48);
+        const char *ro_txt = chip_text("Now ");
+        int line = hist_plot_px(HP_X1, HP_X2);
+        assert_log("hst_c_ui_honest",
+                   ro_txt && strstr(ro_txt, "RAM window only (no SD)") &&
+                   line > 300,
+                   "readout '%s'; polyline %d px (the graph survives on "
+                   "the RAM window and the page says so)",
+                   ro_txt ? ro_txt : "(null)", line);
+        capture("hst_05_nostorage");
+    }
+}
+
+/* ---- 13b. reboot warm start ------------------------------------------ */
+
+static void scenario_historywarm(void)
+{
+    char dir[300], p[512];
+    snprintf(dir, sizeof(dir), "%s/hist_day", g_out);
+    setenv("SENSOR_HISTORY_DIR", dir, 1);
+
+    /* cold boot: the clock is UNSET (epoch 0, pre-GPS-fix) — the boot
+     * backfill must DEFER instead of naming 1970 files (the D3 fix) */
+    esp_err_t e = sensor_history_storage_init();
+    assert_log("hst_w_deferred",
+               e == ESP_OK && sensor_history_storage_ok() &&
+               sensor_history_query(SENSOR_HIST_CO2, 48, NULL, NULL, 0) == 0,
+               "init at epoch 0 rc=%d ok=%d, rings=%d (backfill deferred)",
+               e, sensor_history_storage_ok(),
+               (int)sensor_history_query(SENSOR_HIST_CO2, 48, NULL, NULL, 0));
+    snprintf(p, sizeof(p), "%s/1970-01-01.csv", dir);
+    int no1970 = hist_file_size(p) < 0;
+    {
+        DIR *d = opendir(dir);
+        struct dirent *de;
+        while (d && (de = readdir(d)) != NULL) {
+            if (strncmp(de->d_name, "1970", 4) == 0) {
+                no1970 = 0;
+            }
+        }
+        if (d) closedir(d);
+    }
+    assert_log("hst_w_no_1970_files", no1970,
+               "no 1970-*.csv in the store dir (the epoch guard)");
+
+    /* the reboot: 61 s after the day's last sample */
+    seed_local(2026, 12, 20, 0, 1, 0);
+    s_day_base = (uint32_t)(clock_time_epoch() / 60) - 1441u;
+    uint32_t now_min = (uint32_t)(clock_time_epoch() / 60);
+    hist_push_now(510.0f, 21.0f, 40.0f, 25.0f);   /* triggers backfill */
+
+    /* the day's committed rows re-read from the CSV files */
+    snprintf(p, sizeof(p), "%s/2026-12-19.csv", dir);
+    long committed = hist_count_lines(p) - 1;      /* minus header */
+    snprintf(p, sizeof(p), "%s/2026-12-20.csv", dir);
+    long committed2 = hist_count_lines(p) - 1;
+    size_t n = sensor_history_query(SENSOR_HIST_CO2, 25, s_qts, s_qval,
+                                    HQ_MAX);
+    assert_log("hst_w_backfill_count",
+               n == (size_t)committed + (size_t)committed2 + 1,
+               "warm CO2 n=%zu = %ld day-1 rows + %ld day-2 rows + 1 "
+               "new push (rings restored before any UI visit)", n,
+               committed, committed2);
+    assert_log("hst_w_first_last",
+               n > 0 && s_qts[0] == s_day_base &&
+               s_qts[n - 1] == now_min,
+               "oldest ts=%u (00:00), newest ts=%u (the reboot minute)",
+               s_qts[0], s_qts[n - 1]);
+
+    /* CSV text round-trip: every value survived the %.1f file format */
+    {
+        int bad = 0;
+        for (size_t j = 0; j < n; j++) {
+            uint32_t m = s_qts[j] - s_day_base;
+            char want[16], got[16];
+            float v = m < 1440 ? day_co2(m) :
+                      m == 1440 ? 500.0f : 510.0f;
+            snprintf(want, sizeof(want), "%.1f", (double)v);
+            snprintf(got, sizeof(got), "%.1f", (double)s_qval[j]);
+            if (strcmp(want, got) != 0 || m >= 1442) bad++;
+        }
+        int gaps;
+        uint32_t maxd;
+        hist_gap_scan("warm", n, &gaps, &maxd);
+        assert_log("hst_w_roundtrip", bad == 0,
+                   "%zu rows re-read from CSV text, %d value mismatches",
+                   n, bad);
+        assert_log("hst_w_gap_preserved", gaps == 1 && maxd == 181,
+                   "the 10:00-12:59 offline gap survived the CSV "
+                   "round-trip: gaps=%d max delta=%u", gaps, maxd);
+    }
+    {
+        size_t nhr = sensor_history_query(SENSOR_HIST_HR, 25, NULL, NULL, 0);
+        size_t nlx = sensor_history_query(SENSOR_HIST_LUX, 25, NULL, NULL, 0);
+        size_t ntp = sensor_history_query(SENSOR_HIST_TEMP, 25, NULL, NULL, 0);
+        assert_log("hst_w_backfill_kinds",
+                   nhr == 839 && nlx == 1322 && ntp == 1262,
+                   "HR %zu (want 839), LUX %zu (want 1322), TEMP %zu "
+                   "(want 1262)", nhr, nlx, ntp);
+    }
+
+    /* the graph is immediately useful after the reboot */
+    hist_show_page();
+    capture("hst_20_warm_co2");
+    {
+        int line = hist_plot_px(HP_X1, HP_X2);
+        int gap = hist_plot_px(382, 450);
+        const char *ro_txt = chip_text("Now ");
+        assert_log("hst_w_ui",
+                   line > 400 && gap == 0 && ro_txt &&
+                   strstr(ro_txt, "Min 610ppm") &&
+                   strstr(ro_txt, "Max 1059ppm") &&
+                   strstr(ro_txt, "Now 510ppm"),
+                   "polyline %d px, gap band %d px, readout '%s'",
+                   line, gap, ro_txt ? ro_txt : "(null)");
+    }
+}
+
+/* ---- 13c. sparse window + all-invalid gaps --------------------------- */
+
+static void scenario_historysparse(void)
+{
+    char dir[300];
+    snprintf(dir, sizeof(dir), "%s/hist_sparse", g_out);
+    mkdir(dir, 0777);
+    setenv("SENSOR_HISTORY_DIR", dir, 1);
+    seed_local(2026, 12, 21, 8, 0, 0);
+    uint32_t base = (uint32_t)(clock_time_epoch() / 60);
+    esp_err_t e = sensor_history_storage_init();
+    assert_log("hst_s_init", e == ESP_OK && sensor_history_storage_ok(),
+               "init rc=%d", e);
+
+    /* 6 h of data (08:00..13:59) with a 90-minute all-sensors-invalid
+     * stretch 10:00..11:29 inside */
+    for (uint32_t m = 0; m < 360; m++) {
+        clock_time_set_epoch((time_t)(base + m) * 60 + 30, 0);
+        if (m >= 120 && m < 210) {
+            /* EVERY sensor disconnected: no valid kind at all */
+            hist_world_sane();
+            g_world.scd30_connected = false;
+            g_world.co2_valid = false;
+            g_world.veml_connected = false;
+            g_world.ld6003_connected = false;
+            g_world.ld2450_connected = false;
+            apply_world();
+        } else {
+            hist_world_sane();
+            g_world.person_present = true;
+            g_world.hr_valid = true;
+            g_world.hr_bpm = (uint8_t)(60 + (m / 90) % 5);
+            g_world.co2 = 640.0f + 0.5f * (float)m;
+            g_world.temp = 21.5f + 0.01f * (float)(m % 100);
+            g_world.hum = 45.0f - 0.01f * (float)(m % 100);
+            g_world.lux = 300.0f + 0.5f * (float)m;
+            apply_world();
+        }
+        clock_sensors_t sn;
+        clock_sensors_load(&sn);
+        sensor_history_push(&sn);
+    }
+    size_t n = sensor_history_query(SENSOR_HIST_CO2, 48, s_qts, s_qval,
+                                    HQ_MAX);
+    {
+        size_t bad = 0, inval = 0;
+        for (size_t j = 0; j < n; j++) {
+            uint32_t m = s_qts[j] - base;
+            if (m >= 120 && m < 210) inval++;
+            if (s_qval[j] != 640.0f + 0.5f * (float)m) bad++;
+        }
+        int gaps;
+        uint32_t maxd;
+        hist_gap_scan("sparse", n, &gaps, &maxd);
+        assert_log("hst_s_count_values",
+                   n == 270 && bad == 0 && inval == 0,
+                   "48h window with 6 h of data: n=%zu (want 270 = 360 "
+                   "minutes - 90 all-invalid), %d value mismatches, %d "
+                   "samples inside the invalid window", n, bad,
+                   (int)inval);
+        assert_log("hst_s_gap", gaps == 1 && maxd == 92,
+                   "gaps=%d max delta=%u (09:59 -> 11:30)", gaps, maxd);
+    }
+
+    /* 24 h view: the data occupies only the right quarter */
+    hist_show_page();
+    capture("hst_30_sparse_24h");
+    {
+        int left = hist_plot_px(130, 580);
+        int data = hist_plot_px(595, 745);
+        int gap = hist_plot_px(650, 677);
+        const char *ro_txt = chip_text("Now ");
+        char exp_lo[24], exp_hi[24], exp_now[24];
+        snprintf(exp_lo, sizeof(exp_lo), "Min %.0fppm", 640.0);
+        snprintf(exp_hi, sizeof(exp_hi), "Max %.0fppm",
+                 (double)(640.0f + 0.5f * 359.0f));
+        snprintf(exp_now, sizeof(exp_now), "Now %.0fppm",
+                 (double)(640.0f + 0.5f * 359.0f));
+        assert_log("hst_s_24h",
+                   left == 0 && data > 50 && gap == 0,
+                   "left 82%% of the plot: %d px (empty), data band: %d "
+                   "px, gap band: %d px", left, data, gap);
+        assert_log("hst_s_24h_readout",
+                   ro_txt && strstr(ro_txt, exp_lo) &&
+                   strstr(ro_txt, exp_hi) && strstr(ro_txt, exp_now),
+                   "readout '%s' (want %s / %s / %s)",
+                   ro_txt ? ro_txt : "(null)", exp_now, exp_lo, exp_hi);
+    }
+    /* 48 h view: 6 h of data = the right eighth only */
+    hist_select(0, 48);
+    capture("hst_31_sparse_48h");
+    {
+        int left = hist_plot_px(130, 664);
+        int data = hist_plot_px(672, 746);
+        int gap = hist_plot_px(701, 712);
+        int lseg = hist_plot_px(674, 694);
+        int rseg = hist_plot_px(718, 746);
+        assert_log("hst_s_48h",
+                   left == 0 && data > 30 && gap == 0 && lseg > 3 &&
+                   rseg > 3,
+                   "48 h window, 6 h of data: left %d px (empty), data "
+                   "%d px, all-invalid gap %d px (segments %d / %d)",
+                   left, data, gap, lseg, rseg);
+    }
+}
+
 
 int main(int argc, char **argv)
 {
@@ -1849,6 +2604,12 @@ int main(int argc, char **argv)
         scenario_staticwake();
     } else if (strcmp(scn, "nightalarm") == 0) {
         scenario_nightalarm();
+    } else if (strcmp(scn, "historyday") == 0) {
+        scenario_historyday();
+    } else if (strcmp(scn, "historywarm") == 0) {
+        scenario_historywarm();
+    } else if (strcmp(scn, "historysparse") == 0) {
+        scenario_historysparse();
     } else {
         fprintf(stderr, "unknown scenario %s\n", scn);
         return 2;

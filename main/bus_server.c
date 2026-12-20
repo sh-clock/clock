@@ -23,6 +23,7 @@
 #include "clock_model.h"
 #include "setup_channel.h"
 #include "ota_engine.h"
+#include "ws_client.h"
 
 static const char *TAG = "bussrv";
 
@@ -32,6 +33,17 @@ static const char *TAG = "bussrv";
 #define BUS_RX_MAX 1104
 
 static volatile bool s_radios_suspended;
+
+/* bounded copy helper (local, mirrors the ws_client.c pattern) */
+static void ws_strlcpy(char *dst, size_t cap, const char *src)
+{
+    size_t l = strlen(src);
+    if (l >= cap) {
+        l = cap - 1;
+    }
+    memcpy(dst, src, l);
+    dst[l] = 0;
+}
 
 bool bus_server_radios_suspended(void)
 {
@@ -70,6 +82,9 @@ static void handle_frame(const bus_frame_t *f)
         /* NIGHT modes => quiesce WiFi radios (§18.4/plan: radios off). */
         bool night = t.state == (uint8_t)CLOCK_MODE_NIGHT_STANDBY ||
                      t.state == (uint8_t)CLOCK_MODE_NIGHT_SLEEP;
+        /* §10 status "state": map the app power mode on the engine
+         * (present/away/night; bus_server is the TELEMETRY consumer). */
+        ws_client_set_presence(t.state);
         if (night != s_radios_suspended) {
             s_radios_suspended = night;
             ESP_LOGI(TAG, "app mode=%u -> radios %s", t.state,
@@ -85,14 +100,26 @@ static void handle_frame(const bus_frame_t *f)
         }
         bus_exit_proof_t p;
         memcpy(&p, f->body, sizeof(p));
-        /* occ computed on the C61 (it holds K_c2u), then relayed to the
-         * server over WS (§10/§11). */
-        char occ[17];
-        crypto_engine_occ_hex(p.alm, p.date, occ);
-        ESP_LOGI(TAG, "exit proof %s %s occ=%s", p.alm, p.date, occ);
-        extern void net_client_send_exit_proof(const char *alm,
-                                               const char *date, const char *occ);
-        net_client_send_exit_proof(p.alm, p.date, occ);
+        /* §18.3/§18.4: the engine SEALS the proof (occ = HMAC under
+         * K_c2u, which only the C61 holds) and validates it against the
+         * outstanding require_exit occurrence — a match stops the
+         * escalation on the P4 via BUS_T_EXIT_PROOF_SEALED. NEVER sent
+         * on the WS: §10 forbids a clock-class connection from
+         * originating exit_proof (the DO would drop it anyway). */
+        ESP_LOGI(TAG, "local exit proof %s %s", p.alm, p.date);
+        ws_client_proof_local(p.alm, p.date);
+        break;
+    }
+    case BUS_T_ALARM_EVENT: {
+        /* v5.6 §10 wiring: the P4 alarm engine's ring/silenced/snoozed/
+         * missed emissions -> WS radar (queued; never blocks the bus RX
+         * task, L4). */
+        if (f->len >= sizeof(bus_event_t)) {
+            bus_event_t e;
+            memcpy(&e, f->body, sizeof(e));
+            ws_client_send_alarm_event(e.kind, e.alm, e.date, e.ts,
+                                       !!(e.flags & BUS_EVENT_F_REQUIRE_EXIT));
+        }
         break;
     }
     case BUS_T_OTA_ACK:
@@ -311,11 +338,11 @@ void bus_server_event(uint8_t kind, const char *alm, const char *date,
     memset(&e, 0, sizeof(e));
     e.kind = kind;
     e.ts = ts;
-    /* flags.require_exit is NOT set here: the §10 WS event payload
-     * relays only the alarm id, and the C61 keeps no parsed alarm rows
-     * (rows are forwarded to the P4 as opaque plaintext, §18.3). The
-     * P4 back-fills require_exit for escalation from its own row
-     * cache (bus_client.c BUS_T_EVENT). */
+    /* Sender for the RESERVED §18.4 sketch EVENT(ring/silenced/snoozed)
+     * engine->app relay (BUS_T_EVENT). No legal producer exists today:
+     * §10 forbids the DO from relaying clock-class frames to clock
+     * connections, so ws_client.c never calls this — kept, like
+     * BUS_T_PRESENCE, for the reserved sketch slot. */
     e.flags = 0;
     size_t al = strlen(alm);
     if (al >= sizeof(e.alm)) al = sizeof(e.alm) - 1;
@@ -327,4 +354,18 @@ void bus_server_event(uint8_t kind, const char *alm, const char *date,
     if (ol >= sizeof(e.occ)) ol = sizeof(e.occ) - 1;
     memcpy(e.occ, occ, ol);
     send_frame(BUS_T_EVENT, (const uint8_t *)&e, sizeof(e));
+}
+
+void bus_server_exit_proof_sealed(const char *alm, const char *date,
+                                  const char *occ)
+{
+    /* v5.6: engine -> app §10/§11 proof acceptance — the P4 stops the
+     * escalation (alarm_engine_notify_exit_proof matches its ACTIVE
+     * slots on alm+date, the outstanding occurrence). */
+    bus_exit_proof_t p;
+    memset(&p, 0, sizeof(p));
+    ws_strlcpy(p.alm, sizeof(p.alm), alm);
+    ws_strlcpy(p.date, sizeof(p.date), date);
+    ws_strlcpy(p.occ, sizeof(p.occ), occ);
+    send_frame(BUS_T_EXIT_PROOF_SEALED, (const uint8_t *)&p, sizeof(p));
 }

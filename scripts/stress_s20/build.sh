@@ -24,7 +24,20 @@ SAN=""
 cp -f "$WT/main/assets/scfeff.glb" "$OUT/scfeff.glb"
 (cd "$OUT" && ld -r -b binary scfeff.glb -o scfeff_glb.o)
 
-gcc -std=gnu11 -O1 -Wall $SAN -o "$OUT/stress_s20" \
+# S24 (case 13): the sensor-history store + graph page are part of the
+# product since 1e1c3d4 — ui_settings.c's HISTORY row references
+# ui_history_show, so this harness MUST link both (at HEAD 6d8f1ee the
+# previous file set fails at `ld: undefined reference to ui_history_show`).
+# sensor_history.c builds its HOST backend here (plain files under
+# $SENSOR_HISTORY_DIR, real fsync/rollover/prune code paths).
+
+# alarm_engine.c (43252af) uses ring_date_of() at :186/:214 before its
+# static definition at :353 — ESP-IDF treats that as a warning, host
+# gcc 14 defaults make it an error. Harness-side flag only; the main
+# source is deliberately NOT touched (reported as a finding).
+EXTRA="-fpermissive"
+
+gcc -std=gnu11 -O1 -Wall $EXTRA $SAN -o "$OUT/stress_s20" \
   -I "$S/fake_idf" -I "$S" \
   -include "$S/fake_idf/sdkconfig.h" \
   -I "$WT/main/include" \
@@ -38,6 +51,8 @@ gcc -std=gnu11 -O1 -Wall $SAN -o "$OUT/stress_s20" \
   "$WT/main/ui_theme.c" \
   "$WT/main/ui_calendar.c" \
   "$WT/main/ui_settings.c" \
+  "$WT/main/ui_history.c" \
+  "$WT/main/sensor_history.c" \
   "$WT/main/status_display.c" \
   "$WT/main/status_font.c" \
   "$WT/main/power_modes.c" \

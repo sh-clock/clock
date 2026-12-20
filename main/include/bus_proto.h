@@ -63,6 +63,30 @@
  *  app -> engine : ROWS_ACK, TELEMETRY(batt, charging, state),
  *  EXIT_PROOF(alm, date), OTA_ACK/OTA_START (v5.5 §18.4), SAS_CONFIRM(ok)"
  *
+ * v5.6 WS-radar closure (session 24, §10 wiring): the sketch lists
+ * EVENT(ring/silenced/snoozed) engine->app, but the alarm engine lives
+ * on the P4 (§18.3) while the WS client lives on the C61 (§18.2), and
+ * §10 has ring/silenced/snoozed flow CLOCK -> UI — so the emission
+ * direction the wire actually needs is app->engine. Two new frames
+ * (both reuse existing structs, no layout change):
+ *   BUS_T_ALARM_EVENT 0x8A (app -> engine, bus_event_t): the P4 alarm
+ *     engine's ring/silenced/snoozed/missed emissions, relayed to the
+ *     WS radar by ws_client.c. kind is clock_alarm_event_kind_t; occ
+ *     stays empty (the C61 seals it under K_c2u — the P4 holds no
+ *     keys, §18.2); flags bit0 carries require_exit so the engine can
+ *     track the OUTSTANDING occurrence an exit_proof must match
+ *     (§10/§11). MISSED rides the same frame for the §11 status
+ *     "missed" latch — it is NOT a §10 event and never becomes a WS
+ *     frame.
+ *   BUS_T_EXIT_PROOF_SEALED 0x0E (engine -> app, bus_exit_proof_t):
+ *     the C61 sealed + validated an exit proof (a WS §10 frame from
+ *     the ui, or the P4's own EXIT_PROOF sealed under K_c2u per
+ *     §18.3) against the outstanding require_exit occurrence; the P4
+ *     stops the escalation (§11). The clock NEVER sends exit_proof on
+ *     the WS itself — §10 forbids a clock-class connection from
+ *     originating it — so the local proof is validated engine-side
+ *     instead of being relayed.
+ *
  * Wire format (little-endian, CRC-32 protected):
  *   magic(2) 0xBE 0xEF | ver u8 =1 | type u8 | len u16 LE | body[len] | crc32 u32 LE
  *
@@ -81,12 +105,14 @@ extern "C" {
 #define BUS_MAGIC0 0xBE
 #define BUS_MAGIC1 0xEF
 #define BUS_VERSION 1
-/* Protocol revision v5.x as major<<8|minor — bumped to 0x0505 by the
- * OTA epoch/MAC change above (see the change log). This is the LOGICAL
- * protocol revision carried in the docs, NOT the wire frame version:
- * v5.x bodies are appended-to and stay parseable, so BUS_VERSION above
- * stays 1 and no frame field carries this number. */
-#define BUS_PROTO_VER 0x0505
+/* Protocol revision v5.x as major<<8|minor — 0x0505 by the OTA
+ * epoch/MAC change, 0x0506 by the WS-radar closure frames above
+ * (BUS_T_ALARM_EVENT / BUS_T_EXIT_PROOF_SEALED — additive types only,
+ * no existing layout changed). This is the LOGICAL protocol revision
+ * carried in the docs, NOT the wire frame version: v5.x bodies are
+ * appended-to and stay parseable, so BUS_VERSION above stays 1 and no
+ * frame field carries this number. */
+#define BUS_PROTO_VER 0x0506
 #define BUS_FRAME_OVERHEAD 10              // magic(2)+ver+type+len(2)=6 header + crc(4) after body
 #define BUS_BODY_MAX 65535                 // len is u16
 #define BUS_UART_BAUD 2000000              // ">= 2 Mbaud" per §18.4
@@ -113,6 +139,9 @@ extern "C" {
  * gives them their real engine->app bodies, so no deployed peer ever
  * sees a different frame on the wire. */
 #define BUS_T_OTA_ABORT 0x0D             // u8 reason (engine tears the stream down)
+#define BUS_T_EXIT_PROOF_SEALED 0x0E     // bus_exit_proof_t (v5.6: engine sealed +
+                                          // validated an exit proof; P4 stops
+                                          // escalation, §10/§11)
 #define BUS_T_OTA_BEGIN 0x84             // bus_ota_begin_t (stream metadata + Ed25519 sig)
 #define BUS_T_OTA_COMMIT 0x85            // bus_ota_commit_t (all blocks sent)
 /* app -> engine */
@@ -126,6 +155,10 @@ extern "C" {
 #define BUS_T_OTA_START  0x89             // bus_ota_start_t (P4 accepts an offer, asks the
                                            // engine to stream it — the P4 alone knows its
                                            // installed ver, so it alone triggers the download)
+#define BUS_T_ALARM_EVENT 0x8A            // bus_event_t (v5.6: P4 alarm engine's
+                                           // ring/silenced/snoozed/missed emissions for
+                                           // the WS radar, §10/§11 — occ stays empty,
+                                           // the C61 seals it under K_c2u)
 
 /* --- X25519 setup channel (protocol v5.2 bootstrap) ---------------------
  *

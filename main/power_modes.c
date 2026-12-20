@@ -164,8 +164,9 @@ static void apply_mode(clock_mode_t m)
     bool suspend = (m == CLOCK_MODE_NIGHT_STANDBY ||
                     m == CLOCK_MODE_NIGHT_SLEEP);
     app->status.c61_suspend = suspend;
-    /* Actually signal the engine (radios off at night). */
-    bus_client_suspend_engine(suspend);
+    /* Actually signal the engine (radios off at night; the real mode
+     * also feeds the §10 WS status "state" via TELEMETRY). */
+    bus_client_telemetry((uint8_t)m);
 }
 
 void power_modes_set(clock_mode_t m)

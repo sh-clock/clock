@@ -20,8 +20,9 @@ esp_err_t bus_client_start(void);
  * the last 5 seconds — feeds the statusbar "C61 up" field. */
 bool bus_client_engine_alive(void);
 
-/* UI: request engine suspend (night modes quiesce the radios). */
-void bus_client_suspend_engine(bool suspend);
+/* UI: report the app power mode to the engine (TELEMETRY; night modes
+ * quiesce the radios, and the C61 maps it to the §10 status "state"). */
+void bus_client_telemetry(uint8_t clock_mode);
 
 /* UI: relay exit proof (user dismissed a require_exit alarm by leaving
  * the room: LD2450 exit detection -> EXIT_PROOF to the engine). */

@@ -202,7 +202,14 @@ static void sync_rows(void)
                                         const char *id, uint32_t ver, uint32_t ep);
             net_rows_ingest(env, elen, id, ver, ep);
         }
-        p = v_s;   // advance
+        /* advance past THIS row's closing brace; anchoring on the row's
+         * own "ver" token re-finds it (strstr is inclusive) and re-fetches
+         * the same row with the previous row's ver/ep forever */
+        char *nx = strchr(e_s, '}');
+        if (!nx) {
+            break;
+        }
+        p = nx + 1;
         if (p >= manifest + len) {
             break;
         }
@@ -224,15 +231,7 @@ void net_client_set_radios(bool on)
     }
 }
 
-void net_client_send_exit_proof(const char *alm, const char *date, const char *occ)
-{
-    /* Stage: WS client lands with the ws_client pass; the occ is sealed
-     * and stored so the next sync sends it (exit_proofs queue). */
-    extern void ws_client_queue_exit_proof(const char *alm, const char *date, const char *occ);
-    ws_client_queue_exit_proof(alm, date, occ);
-}
-
-/* ---- main loop ---------------------------------------------------------- */
+/* Radios suspend (night modes): the bus server relays the app mode. */
 
 #define NET_SYNC_PERIOD_S 300   /* 5 min cadence: no 30s request storm */
 

@@ -426,6 +426,10 @@ void bus_client_send_exit_proof(const char *alm, const char *date)
     printf("BUS exit-proof %s %s\n", alm, date);
 }
 bool bus_client_engine_alive(void) { return true; }
+void bus_client_telemetry(uint8_t clock_mode)   /* power_modes.c:169 */
+{
+    (void)clock_mode;
+}
 
 /* ================= display stubs ================= */
 

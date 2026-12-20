@@ -16,3 +16,13 @@
 /* v5.2 setup channel ON (settings panel pairing row) — as the UI
  * visual harness builds it. */
 #define CONFIG_CLOCK_SETUP_CHANNEL 1
+
+/* S24 host-build note: main/alarm_engine.c (43252af) calls
+ * ring_date_of() at :186/:214 before its static definition at :353.
+ * The IDF toolchains accept the implicit declaration; host gcc 14
+ * errors on the conflicting types at the definition. This static
+ * prototype in the harness's force-included header makes the host
+ * build interpret the file exactly like the target toolchain does;
+ * the main source is deliberately NOT modified (reported as a
+ * finding, not patched around in the product code). */
+static const char *ring_date_of(const char *alm);

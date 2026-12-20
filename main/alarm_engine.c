@@ -59,6 +59,15 @@ typedef struct {
 
 static alarm_engine_t g_eng;
 
+/* ---- WS radar emission sink (§10/§11) ---------------------------------- */
+
+static alarm_engine_ws_sink_t s_ws_sink;
+
+void alarm_engine_set_ws_sink(alarm_engine_ws_sink_t sink)
+{
+    s_ws_sink = sink;
+}
+
 static void emit(clock_alarm_event_kind_t kind, const clock_alarm_t *a,
                  const char *date, uint32_t ts)
 {
@@ -78,16 +87,22 @@ static void emit(clock_alarm_event_kind_t kind, const clock_alarm_t *a,
                      (unsigned)kind, a->id);
         }
     }
+    /* §10 wiring: every ring/silenced/snoozed/missed emission flows to
+     * the WS radar (via the bus on the split device). Non-blocking
+     * (the sink queues; L4). */
+    if (s_ws_sink) {
+        s_ws_sink(&ev);
+    }
 }
 
 /* Ring tracking (see the user-facing termination surface below): a
  * forward decl so ring() can feed it before the full block. */
-static void ring_track(const clock_alarm_t *a);
+static void ring_track(const clock_alarm_t *a, const char *date);
 
 static void ring(const clock_alarm_t *a, const char *date, uint32_t ts)
 {
     emit(CLOCK_ALARM_RING, a, date, ts);
-    ring_track(a);
+    ring_track(a, date);
 }
 
 /* ---- scheduler tick ---------------------------------------------------- */
@@ -168,7 +183,8 @@ void alarm_engine_silence(const char *alm)
     size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
     for (size_t i = 0; i < n; i++) {
         if (strcmp(alarms[i].id, alm) == 0 && !alarms[i].require_exit) {
-            emit(CLOCK_ALARM_SILENCED, &alarms[i], NULL, (uint32_t)clock_time_epoch());
+            emit(CLOCK_ALARM_SILENCED, &alarms[i], ring_date_of(alm),
+                 (uint32_t)clock_time_epoch());
             for (int j = 0; j < ESCALATION_SLOTS; j++) {
                 if (g_eng.esc[j].active && strcmp(g_eng.esc[j].alm, alm) == 0) {
                     g_eng.esc[j].active = false;
@@ -195,7 +211,8 @@ void alarm_engine_snooze(const char *alm, uint16_t minutes)
     size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
     for (size_t i = 0; i < n; i++) {
         if (strcmp(alarms[i].id, alm) == 0 && !alarms[i].require_exit) {
-            emit(CLOCK_ALARM_SNOOZED, &alarms[i], NULL, (uint32_t)clock_time_epoch());
+            emit(CLOCK_ALARM_SNOOZED, &alarms[i], ring_date_of(alm),
+                 (uint32_t)clock_time_epoch());
             for (int j = 0; j < CLOCK_ALARM_MAX; j++) {
                 if (!g_snooze[j].active || strcmp(g_snooze[j].alm, alm) == 0) {
                     size_t aln = strlen(alm);
@@ -297,6 +314,10 @@ static void escalation_tick(void)
 
 static SemaphoreHandle_t s_lock;
 static char s_ring[RING_SLOTS][48];     /* alarm ids currently ringing */
+static char s_ring_date[RING_SLOTS][11]; /* occurrence date of each ring
+                                          * (§10: occ binds alm+date, so
+                                          * silenced/snoozed must carry
+                                          * the ring's date, not "") */
 static int s_ring_n;
 static bool s_person_present = true;
 static bool s_presence_known = true;    /* false = radar off/disconnected
@@ -305,10 +326,13 @@ static uint32_t s_absent_since;          /* epoch the LD2450 said "gone" */
 static bool s_absent_latched;            /* N s of absence => person left */
 
 /* Called from ring() — always inside the locked tick. */
-static void ring_track(const clock_alarm_t *a)
+static void ring_track(const clock_alarm_t *a, const char *date)
 {
     for (int i = 0; i < s_ring_n; i++) {
         if (strcmp(s_ring[i], a->id) == 0) {
+            if (date && date[0]) {
+                snprintf(s_ring_date[i], sizeof(s_ring_date[i]), "%s", date);
+            }
             return;
         }
     }
@@ -319,8 +343,22 @@ static void ring_track(const clock_alarm_t *a)
         }
         memcpy(s_ring[s_ring_n], a->id, aln);
         s_ring[s_ring_n][aln] = 0;
+        snprintf(s_ring_date[s_ring_n], sizeof(s_ring_date[s_ring_n]), "%s",
+                 date ? date : "");
         s_ring_n++;
     }
+}
+
+/* Occurrence date a ringing alarm rang on (for the §10 event payloads:
+ * ring/silenced/snoozed occ keys on alm+date). "" when unknown. */
+static const char *ring_date_of(const char *alm)
+{
+    for (int i = 0; i < s_ring_n; i++) {
+        if (strcmp(s_ring[i], alm) == 0) {
+            return s_ring_date[i];
+        }
+    }
+    return "";
 }
 
 static void ring_untrack(const char *alm)
@@ -345,7 +383,11 @@ bool alarm_is_active(void)
  * Caller holds s_lock. */
 static void end_one(const clock_alarm_t *a, clock_alarm_event_kind_t kind)
 {
-    emit(kind, a, "", (uint32_t)clock_time_epoch());
+    /* The §10 payload needs the occurrence date (occ = HMAC over
+     * alm+date): use the date the alarm RANG on, not today (a snooze
+     * or absence-proof after midnight still belongs to the ring's
+     * occurrence). */
+    emit(kind, a, ring_date_of(a->id), (uint32_t)clock_time_epoch());
     for (int j = 0; j < ESCALATION_SLOTS; j++) {
         if (g_eng.esc[j].active && strcmp(g_eng.esc[j].alm, a->id) == 0) {
             g_eng.esc[j].active = false;

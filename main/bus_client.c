@@ -204,8 +204,19 @@ static void handle_frame(const bus_frame_t *f)
         alarm_engine_ring_seen(&ev);
         break;
     }
-    case BUS_T_SAS_SHOW: {
-        /* 6 setup digits + NUL: display in a modal (bootstrap §8.5). */
+    case BUS_T_EXIT_PROOF_SEALED: {
+        /* v5.6 §10/§11: the C61 sealed + validated an exit proof (WS
+         * frame from the ui, or this chip's own EXIT_PROOF sealed under
+         * K_c2u) against the outstanding require_exit occurrence —
+         * stop the escalation where it lives (here). */
+        if (f->len >= sizeof(bus_exit_proof_t)) {
+            bus_exit_proof_t p;
+            memcpy(&p, f->body, sizeof(p));
+            alarm_engine_notify_exit_proof(p.alm, p.date);
+        }
+        break;
+    }
+    case BUS_T_SAS_SHOW: {        /* 6 setup digits + NUL: display in a modal (bootstrap §8.5). */
         ESP_LOGI(TAG, "SAS digits: %.6s", (const char *)f->body);
         break;
     }
@@ -373,17 +384,41 @@ static void send_frame(uint8_t type, const void *body, uint16_t len)
     if (s_tx_lock) { xSemaphoreGive(s_tx_lock); }
 }
 
-void bus_client_suspend_engine(bool suspend)
+void bus_client_telemetry(uint8_t mode)
 {
-    /* TELEMETRY carries the app mode; the engine quiesces its radios
-     * when it sees a NIGHT mode (§18.4 list). */
+    /* TELEMETRY carries the REAL app mode (was: only night/active —
+     * DAY_IDLE and ALARM collapsed into ACTIVE, so the C61 could not
+     * build an honest §10 status "state"); the engine quiesces its
+     * radios when it sees a NIGHT mode (§18.4 list) and maps the mode
+     * to present/away/night for the WS status frames. */
     bus_telemetry_t t = {
         .battery = 0xFF,
         .charging = 0,
-        .state = suspend ? (uint8_t)CLOCK_MODE_NIGHT_SLEEP
-                         : (uint8_t)CLOCK_MODE_ACTIVE,
+        .state = mode,
     };
     send_frame(BUS_T_TELEMETRY, &t, sizeof(t));
+}
+
+/* §10/§11 wiring: every alarm-engine emission (ring/silenced/snoozed/
+ * missed) relays to the C61 for the WS radar. occ stays empty — the
+ * C61 seals it under K_c2u (the P4 holds no keys, §18.2). Never
+ * blocks (send_frame is a bounded UART write under the TX mutex). */
+static void alarm_ws_relay(const clock_alarm_event_t *ev)
+{
+    bus_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.kind = (uint8_t)ev->kind;
+    e.ts = ev->ts;
+    if (ev->alarm.require_exit) {
+        e.flags |= BUS_EVENT_F_REQUIRE_EXIT;
+    }
+    size_t al = strlen(ev->alarm.id);
+    if (al >= sizeof(e.alm)) al = sizeof(e.alm) - 1;
+    memcpy(e.alm, ev->alarm.id, al);
+    size_t dl = strlen(ev.date);
+    if (dl >= sizeof(e.date)) dl = sizeof(e.date) - 1;
+    memcpy(e.date, ev.date, dl);
+    send_frame(BUS_T_ALARM_EVENT, (const uint8_t *)&e, sizeof(e));
 }
 
 void bus_client_send_exit_proof(const char *alm, const char *date)
@@ -438,6 +473,11 @@ void bus_client_ota_ack(const bus_ota_ack_t *a)
 
 esp_err_t bus_client_start(void)
 {
+    /* §10 wiring FIRST (before any early return) so every personality
+     * — including the S3 hw tester with no bus at all — installs the
+     * alarm-engine -> WS emission sink; send_frame degrades to a no-op
+     * when no wire is up (L4: alarms never block on the bus). */
+    alarm_engine_set_ws_sink(alarm_ws_relay);
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
     /* v5.2 setup watcher runs FIRST so it also fires on the S3 hw
      * tester (which has no bus and returns right below): the panel
@@ -480,6 +520,10 @@ esp_err_t bus_client_start(void)
         return ESP_ERR_NO_MEM;
     }
 
+    /* Report the boot mode once so the C61's §10 status "state" is
+     * honest from the first frame (TELEMETRY otherwise fires only on
+     * transitions). */
+    bus_client_telemetry((uint8_t)power_modes_get());
 
 #if defined(CONFIG_CLOCK_SENSOR_SIM) && CONFIG_CLOCK_SENSOR_SIM
     /* Engine simulation: a local task that emits heartbeats so the

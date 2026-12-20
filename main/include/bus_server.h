@@ -39,6 +39,14 @@ void bus_server_ota_block(uint32_t seq, const uint8_t *data, uint16_t len);
 void bus_server_ota_commit(const bus_ota_commit_t *c);
 void bus_server_ota_abort(uint8_t reason);
 
+/* v5.6 §10/§11: relay a sealed + validated exit proof to the P4 —
+ * BUS_T_EXIT_PROOF_SEALED; the P4 stops the escalation (alarm_engine_
+ * notify_exit_proof). Called by ws_client.c when a ui exit_proof WS
+ * frame (or the local EXIT_PROOF sealed under K_c2u) matches the
+ * outstanding require_exit occurrence. */
+void bus_server_exit_proof_sealed(const char *alm, const char *date,
+                                  const char *occ);
+
 #ifdef __cplusplus
 }
 #endif

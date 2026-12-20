@@ -56,6 +56,16 @@ void alarm_engine_presence_unknown(void);
  * escalation slot for require_exit alarms). */
 void alarm_engine_ring_seen(const clock_alarm_event_t *ev);
 
+/* ---- WS radar emission sink (§10/§11: ring/silenced/snoozed/missed
+ * "flow back as clock events, WS only") ----------------------------------
+ * Registered ONCE by the personality that owns the transport: the P4
+ * registers the bus relay (BUS_T_ALARM_EVENT -> C61 -> WS); a future
+ * monolithic build registers the local ws emitter instead. Called from
+ * the alarm engine's emit() on the alarm task / UI tasks — must never
+ * block (L4). */
+typedef void (*alarm_engine_ws_sink_t)(const clock_alarm_event_t *ev);
+void alarm_engine_set_ws_sink(alarm_engine_ws_sink_t sink);
+
 /* last_fired persistence (NVS): survives reboot per §11. */
 void alarm_state_save(const char *alm_id, const char *date);
 void alarm_state_load_all(void);
