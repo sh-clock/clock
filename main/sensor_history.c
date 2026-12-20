@@ -139,7 +139,15 @@ typedef struct {
     uint16_t count;
 } hist_ring_t;
 
-static hist_ring_t s_ring[SENSOR_HIST_KIND_COUNT];
+#if defined(CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY)
+#include "esp_attr.h"
+/* 113 KB of rings: internal SRAM is scarce (S3 dram0_0_seg overflowed by
+ * 1920 B in CI); every PSRAM target moves the rings to external RAM. */
+#define HIST_RING_ATTR EXT_RAM_BSS_ATTR
+#else
+#define HIST_RING_ATTR
+#endif
+HIST_RING_ATTR static hist_ring_t s_ring[SENSOR_HIST_KIND_COUNT];
 static uint32_t s_cur_min;    /* last minute recorded live (0 = none) */
 
 typedef struct {
