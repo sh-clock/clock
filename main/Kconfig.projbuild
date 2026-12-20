@@ -212,7 +212,7 @@ menu "Clock configuration"
 
     config CLOCK_SD_HISTORY_RAM_HOURS
         int "Hours of minute samples kept in RAM for graph queries"
-        range 24 168
+        range 12 168
         default 48
         help
             Size of the per-sensor-kind RAM ring (samples are 8 bytes:

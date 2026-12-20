@@ -202,7 +202,14 @@ static void sync_rows(void)
                                         const char *id, uint32_t ver, uint32_t ep);
             net_rows_ingest(env, elen, id, ver, ep);
         }
-        p = v_s;   // advance
+        /* advance past THIS row's closing brace; anchoring on the row's
+         * own "ver" token re-finds it (strstr is inclusive) and re-fetches
+         * the same row with the previous row's ver/ep forever */
+        char *nx = strchr(e_s, '}');
+        if (!nx) {
+            break;
+        }
+        p = nx + 1;
         if (p >= manifest + len) {
             break;
         }
