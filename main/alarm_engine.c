@@ -28,6 +28,11 @@
 #include "pps_time.h"
 #include "bus_client.h"
 
+/* §10 occurrence-date helper: defined below the emitters; forward-
+ * declared because target builds use -std=gnu23 (implicit decls are
+ * errors, unlike the gnu11 host selftest builds). */
+static const char *ring_date_of(const char *alm);
+
 static const char *TAG = "alarm";
 
 /* ---- date helpers (fixed home-TZ offset; no DST) --------------------- */
