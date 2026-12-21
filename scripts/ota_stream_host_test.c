@@ -103,7 +103,11 @@ static int hmac_ok(const uint8_t key[32], const uint8_t *msg, size_t len,
 
 static void layout_tests(void)
 {
-    check(BUS_PROTO_VER == 0x0505, "BUS_PROTO_VER is v5.5 (0x0505)");
+    /* revision tripwire: bumped per protocol revision. v5.5 -> v5.8
+     * (0x0508): v5.6 WS-radar frames, v5.7 chunked ROWS_BATCH, v5.8
+     * §8.5 setup-channel rewrite — all additive, no OTA body changed
+     * (the K_ota_bus un-enrollability is documented in bus_proto.h). */
+    check(BUS_PROTO_VER == 0x0508, "BUS_PROTO_VER is v5.8 (0x0508)");
     check(sizeof(bus_ota_begin_t) == 104 &&
           offsetof(bus_ota_begin_t, sig) == 8 &&
           offsetof(bus_ota_begin_t, hmac) == 72,

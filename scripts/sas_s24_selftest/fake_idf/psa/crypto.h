@@ -17,6 +17,7 @@ typedef int psa_status_t;
 #define PSA_SUCCESS 0
 #define PSA_ERROR_GENERIC_ERROR -132
 #define PSA_ERROR_NOT_SUPPORTED -134
+#define PSA_ERROR_INVALID_ARGUMENT -135
 #define PSA_ERROR_BUFFER_TOO_SMALL -136
 #define PSA_ERROR_INVALID_SIGNATURE -149
 
@@ -57,6 +58,8 @@ typedef struct {
     uint8_t info[256]; size_t info_len;
     uint8_t salt[256]; size_t salt_len; int has_salt;
 } psa_key_derivation_operation_t;
+/* the real psa/crypto.h zero-initializer for the op above */
+#define PSA_KEY_DERIVATION_OPERATION_INIT { 0 }
 
 typedef struct { int used; int is_x25519; uint8_t key[32]; uint8_t pub[32]; }
     fake_slot_t;

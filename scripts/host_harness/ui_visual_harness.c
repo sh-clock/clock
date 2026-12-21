@@ -5,7 +5,27 @@
  * managed component), renders at the LOGICAL landscape canvas 800x480,
  * and writes PPM snapshots for pixel peeping.
  *
- * Usage: ./ui_visual_harness <out_prefix>
+ * Usage: ./ui_visual_harness <out_prefix> [WxH] [faults]
+ *
+ *   argv[2] (optional) "WxH": logical canvas size. Default 800x480 (the
+ *     P4 DSI landscape panel). "480x320" = the S3 tester's ILI9488
+ *     ROTATION_90 logical canvas — audit 2b: the layout was previously
+ *     only ever verified at 800x480 while the s3hw panel runs 480x320.
+ *     Static buffers are sized for the 800x480 maximum; smaller
+ *     canvases render into the same pools. EVERY snapshot page is
+ *     layout-gated: each VISIBLE root object of the active screen must
+ *     lie fully inside the canvas (s3hw geometry gate).
+ *
+ *   argv[3] (optional) "faults": run ONLY the sensor-fault scenario
+ *     (audit 2c). The REAL main/sensors_sim.c poll path with injected
+ *     SCD30 DISCONNECTED + LD6003 TIMEOUT + GPS DISCONNECTED faults:
+ *     baseline happy-path poll, honest-snapshot asserts (watchdog
+ *     windows, no fabricated data), the clock-face chips falling back
+ *     to "----", the statusbar GPS line -> "GPS:---- (disconn)", and a
+ *     faults-cleared recovery poll. Renders snap_faults_* PPMs. Run it
+ *     into its OWN directory: the golden gate fails on extra pages in
+ *     build/render/ (see Makefile render-faults).
+ *
  * Writes: <prefix>_active.ppm, <prefix>_night.ppm, <prefix>_calendar.ppm,
  *         <prefix>_settings.ppm (top of the list: SCHEDULE + DISPLAY),
  *         <prefix>_settings_p2/p3/...ppm (each scrolled settings page:
@@ -17,6 +37,7 @@
  *         <prefix>_settings_qr.ppm, <prefix>_settings_nav.ppm (settings
  *         reached via the real two-swipe view cycle),
  *         <prefix>_statusbar.ppm
+ *         (+ <prefix>_faults_*.ppm in "faults" mode)
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -41,6 +62,7 @@
 #include "status_display.h"
 #include "status_font.h"
 #include "sensor_hal.h"
+#include "sensors_sim.h"
 
 /* fake-app API (ui_model_fake.c) */
 extern void harness_set_fake_sensors(void);
@@ -58,10 +80,23 @@ extern void harness_history_no_storage(void);
 extern bool sensor_history_storage_ok(void);
 
 static lv_display_t *s_disp;
-#define HW_W 800   /* logical landscape canvas (panel: 480x800 portrait) */
-#define HW_H 480
-static uint8_t s_fb[HW_W * HW_H * 3];
-static uint8_t s_draw[HW_W * 16 * 3];
+/* logical landscape canvas, runtime-settable (argv[2] "WxH"; default
+ * 800x480 = the P4 DSI panel rotated, physical 480x800 portrait). The
+ * static frame/draw buffers are sized for the 800x480 maximum — a
+ * smaller canvas (480x320 s3hw ILI9488, 240x160 QEMU sim panel) simply
+ * renders into the same pools. */
+#define FB_MAX_W 800
+#define FB_MAX_H 480
+static int hw_w = FB_MAX_W;
+static int hw_h = FB_MAX_H;
+static uint8_t s_fb[FB_MAX_W * FB_MAX_H * 3];
+static uint8_t s_draw[FB_MAX_W * 16 * 3];
+
+/* Frozen-uptime override read by fake_idf/esp_timer.h (-1 = real
+ * monotonic clock). sensors_sim.c's scripted timeline (presence, lux
+ * day curve, GPS) is derived from esp_timer_get_time(); the fault
+ * scenario freezes it so its PPMs are byte-reproducible. */
+int64_t g_host_uptime_us = -1;
 
 static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
 {
@@ -80,14 +115,14 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
     if (w > 0 && h > 0) {
         const uint16_t *p16 = (const uint16_t *)px;
         for (int row = 0; row < h; row++) {
-            if (area->y1 + row >= HW_H) {
+            if (area->y1 + row >= hw_h) {
                 break;
             }
             uint8_t *dst = s_fb +
-                ((size_t)(area->y1 + row) * HW_W + area->x1) * 3;
+                ((size_t)(area->y1 + row) * hw_w + area->x1) * 3;
             int cols = w;
-            if (area->x1 + w > HW_W) {
-                cols = HW_W - area->x1;
+            if (area->x1 + w > hw_w) {
+                cols = hw_w - area->x1;
             }
             for (int x = 0; x < cols; x++) {
                 uint16_t v = p16[(size_t)row * w + x];
@@ -112,15 +147,58 @@ static void pump(int ms)
     }
 }
 
+/* ---- layout gate (audit 2b fix: "all root objects fit the active
+ * canvas") ---------------------------------------------------------------
+ * Walks the ACTIVE screen's ROOT children before every snapshot page.
+ * LVGL clips children to their parent's box by default
+ * (LV_OBJ_FLAG_OVERFLOW_VISIBLE is off), so a deep object that exceeds
+ * its parent is handled by that parent — the defect class that can
+ * actually corrupt a smaller-canvas render (the s3hw 480x320 ILI9488)
+ * is a ROOT object whose box runs past the display edge: the display
+ * is the only thing that clips it, so the widget is silently cut off.
+ * Hidden objects are skipped (nothing renders). Violations are fatal:
+ * the harness exits non-zero, failing the render pass. */
+static int s_layout_violations;
+static int s_layout_gated_pages;
+
+static void layout_gate(const char *page)
+{
+    lv_obj_t *scr = lv_screen_active();
+    if (!scr) {
+        return;
+    }
+    s_layout_gated_pages++;
+    int bad = 0;
+    uint32_t n = lv_obj_get_child_count(scr);
+    for (uint32_t i = 0; i < n; i++) {
+        lv_obj_t *o = lv_obj_get_child(scr, i);
+        if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) {
+            continue;   /* not rendered — nothing to gate */
+        }
+        lv_area_t c;
+        lv_obj_get_coords(o, &c);
+        if (c.x1 < 0 || c.y1 < 0 || c.x2 >= hw_w || c.y2 >= hw_h) {
+            printf("LAYOUT VIOLATION [%s]: root child #%u at "
+                   "(%d,%d)-(%d,%d) exceeds the %dx%d canvas\n",
+                   page, i, c.x1, c.y1, c.x2, c.y2, hw_w, hw_h);
+            s_layout_violations++;
+            bad++;
+        }
+    }
+    printf("layout gate [%s]: %s (%u root children, canvas %dx%d)\n",
+           page, bad ? "FAIL" : "PASS", n, hw_w, hw_h);
+}
+
 static void write_ppm(const char *path)
 {
+    layout_gate(path);   /* every snapshot page is layout-gated */
     FILE *f = fopen(path, "wb");
     if (!f) {
         fprintf(stderr, "cannot write %s\n", path);
         exit(1);
     }
-    fprintf(f, "P6\n%d %d\n255\n", HW_W, HW_H);
-    fwrite(s_fb, 1, sizeof(s_fb), f);
+    fprintf(f, "P6\n%d %d\n255\n", hw_w, hw_h);
+    fwrite(s_fb, 1, (size_t)hw_w * hw_h * 3, f);
     fclose(f);
     printf("wrote %s\n", path);
 }
@@ -306,13 +384,242 @@ static void dump_tree(lv_obj_t *o, int d)
 }
 #endif
 
+/* ---- SSD1306 statusbar renderer (128x32 GDDRAM -> 4x upscale PPM) ----
+ * Shared by the golden page (section 6 below) and the fault scenario
+ * (which renders it twice: healthy baseline + faulted snapshot).
+ * Deterministic: the same status seed every call, sensors from the
+ * CURRENT clock_sensors_load() snapshot. gddram_out (optional) receives
+ * the raw GDDRAM so callers can compare two renders in C. */
+static void render_statusbar_ppm(const char *path, uint8_t *gddram_out)
+{
+    clock_status_t st = {
+        .net = CLOCK_NET_UP,
+        .wifi_rssi = -58,
+        .c61_up = true,
+        /* ~7h in the future so the ALARM:HH:MM countdown branch
+         * renders (0 would show "ALARM:none"). */
+        .next_alarm_ts = (uint32_t)(clock_time_epoch() + 7 * 3600),
+    };
+    clock_sensors_t sn;
+    clock_sensors_load(&sn);
+    /* This 0.91" module is 128x32 = 4 pages (see status_display.c).
+     * The render function needs a target GDDRAM; provide one here. */
+    uint8_t gddram[128 * 4] = { 0 };
+    extern void status_display_target_gddram_set(uint8_t *g);
+    status_display_target_gddram_set(gddram);
+    status_display_render(&st, &sn);
+    /* 128x32 1bpp -> PPM with 4x upscale (512x128) for visibility */
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "cannot write %s\n", path);
+        exit(1);
+    }
+    fprintf(f, "P6\n512 128\n255\n");
+    for (int y = 0; y < 32; y++) {
+        for (int rep = 0; rep < 4; rep++) {
+            for (int x = 0; x < 128; x++) {
+                uint8_t page_byte = gddram[(y / 8) * 128 + x];
+                int on = (page_byte >> (y % 8)) & 1;
+                /* Initialize ALL THREE channels ({v,v,v}): the old
+                 * single-element initializer left px[1]/px[2] at 0
+                 * and rendered the statusbar background RED
+                 * (235,0,0). */
+                unsigned char v = (unsigned char)(on ? 0 : 235);
+                unsigned char px[3] = { v, v, v };
+                for (int r = 0; r < 4; r++) {
+                    fwrite(px, 1, 3, f);
+                }
+            }
+        }
+    }
+    fclose(f);
+    printf("wrote %s\n", path);
+    if (gddram_out) {
+        memcpy(gddram_out, gddram, sizeof(gddram));
+    }
+}
+
+/* ---- sensor-fault scenario (audit 2c fix; argv[3] == "faults") -------
+ * Runs the REAL main/sensors_sim.c poll path with its fault-injection
+ * knobs (sensors_sim_inject_fault) and proves the honest degraded
+ * states end to end:
+ *   - the snapshot flags the drivers' failure paths produce (probe
+ *     fail = immediate disconnect; TIMEOUT = the real watchdog window
+ *     first — connected but no data — then the honest disconnect);
+ *   - the clock-face chips falling back to "----" (no fabricated data);
+ *   - the statusbar GPS line switching to "GPS:---- (disconn)".
+ * The sim timeline is FROZEN (g_host_uptime_us, t=400 s: day window,
+ * person present) so every value and PPM is byte-reproducible. */
+static int s_fault_fail;
+
+static void fault_assert_(const char *what, bool ok)
+{
+    printf("fault-assert: %s %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) {
+        s_fault_fail++;
+    }
+}
+#define FAULT_ASSERT(cond) fault_assert_(#cond, (cond))
+
+static void run_fault_scenario(const char *prefix)
+{
+    char path[256];
+    /* the chip label prefixes ui_clock_face.c builds ("CO2 <val>"...) */
+    static const char *const chip_prefix[4] = { "CO2 ", "HR ", "TMP ", "HUM " };
+    printf("== fault scenario: REAL sensors_sim.c poll path "
+           "(frozen t=400 s: day, present) ==\n");
+
+    /* ACTIVE day face, seeded time — the same seed the golden ACTIVE
+     * page uses, so the only variable is the sensor state. */
+    seed_time(7, 30, 0);
+    power_modes_set(CLOCK_MODE_ACTIVE);
+    g_host_uptime_us = 400 * 1000000LL;
+    ui_clock_face_init();
+
+    /* (1) baseline: one poll with NO fault injected — the pre-existing
+     * happy path (the knobs are no-ops unless used): everything
+     * connected and valid, and the I2C probe succeeds. */
+    sensor_hal_poll_all();
+    clock_sensors_t sn;
+    clock_sensors_load(&sn);
+    FAULT_ASSERT(sn.scd30_connected && sn.co2_valid);
+    FAULT_ASSERT(sn.ld6003_connected && sn.presence && sn.hr_valid);
+    FAULT_ASSERT(sn.veml7700_connected && sn.lux_valid);
+    FAULT_ASSERT(sn.ld2450_connected && sn.ld2450_present);
+    FAULT_ASSERT(sn.gps_connected && sn.gps_fix);
+    FAULT_ASSERT(sensor_hal_probe_i2c_devices());
+    ui_clock_face_tick();
+    pump(500);
+    mem_page_begin();
+    snprintf(path, sizeof(path), "%s_faults_baseline.ppm", prefix);
+    write_ppm(path);
+    mem_page_end("faults_baseline");
+
+    /* chips BEFORE faults: live values, no "----" placeholders */
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *l = find_label_starting(lv_screen_active(), chip_prefix[i]);
+        const char *t = l ? lv_label_get_text(l) : NULL;
+        printf("chips before faults: [%d] \"%s\"\n", i, t ? t : "(missing)");
+        FAULT_ASSERT(t && !strstr(t, "----"));
+    }
+
+    /* baseline statusbar: GPS line with a live fix */
+    mem_page_begin();
+    uint8_t gd_ok[128 * 4];
+    snprintf(path, sizeof(path), "%s_faults_statusbar_ok.ppm", prefix);
+    render_statusbar_ppm(path, gd_ok);
+    mem_page_end("faults_statusbar_ok");
+
+    /* (2) inject the three failure classes (audit 2c): SCD30 absent
+     * since boot (probe fails), LD6003 wire cut (3-poll watchdog then
+     * disconnect), GPS module missing (probe fails). */
+    sensors_sim_inject_fault(SENSORS_SIM_SCD30,
+                             SENSORS_SIM_FAULT_DISCONNECTED);
+    sensors_sim_inject_fault(SENSORS_SIM_LD6003,
+                             SENSORS_SIM_FAULT_TIMEOUT);
+    sensors_sim_inject_fault(SENSORS_SIM_GPS,
+                             SENSORS_SIM_FAULT_DISCONNECTED);
+    FAULT_ASSERT(sensors_sim_fault_of(SENSORS_SIM_SCD30) ==
+                 SENSORS_SIM_FAULT_DISCONNECTED);
+    FAULT_ASSERT(sensors_sim_fault_of(SENSORS_SIM_LD6003) ==
+                 SENSORS_SIM_FAULT_TIMEOUT);
+    FAULT_ASSERT(sensors_sim_fault_of(SENSORS_SIM_GPS) ==
+                 SENSORS_SIM_FAULT_DISCONNECTED);
+    FAULT_ASSERT(!sensor_hal_probe_i2c_devices());
+
+    /* (3) first poll after injection: the DISCONNECTED faults are
+     * immediate (probe fail); the LD6003 TIMEOUT is still INSIDE its
+     * 3-poll watchdog window — connected but honestly no data (the
+     * real ld6003.c "link up, nothing parseable" state). */
+    sensor_hal_poll_all();
+    clock_sensors_load(&sn);
+    FAULT_ASSERT(!sn.scd30_connected && !sn.co2_valid);
+    FAULT_ASSERT(!sn.gps_connected && !sn.gps_fix && sn.gps_signal == 0);
+    FAULT_ASSERT(sn.ld6003_connected && !sn.presence && !sn.hr_valid);
+
+    /* (4) polls 2..4: the watchdog window elapses -> the honest
+     * disconnect ld6003.c reports (no fabricated presence/HR). */
+    for (int i = 0; i < 3; i++) {
+        sensor_hal_poll_all();
+    }
+    clock_sensors_load(&sn);
+    FAULT_ASSERT(!sn.ld6003_connected && !sn.presence && !sn.hr_valid
+                 && sn.heart_rate_bpm == 0);
+    /* un-faulted sensors keep reporting live data */
+    FAULT_ASSERT(sn.veml7700_connected && sn.lux_valid);
+    FAULT_ASSERT(sn.ld2450_connected);
+
+    /* (5) the face renders the honest "----" chips: CO2/TMP/HUM are
+     * fed by the SCD30 and HR by the LD6003, so ALL FOUR must fall
+     * back to "----" — none may keep a stale number. */
+    ui_clock_face_tick();
+    pump(500);
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *l = find_label_starting(lv_screen_active(), chip_prefix[i]);
+        const char *t = l ? lv_label_get_text(l) : NULL;
+        printf("chips with faults: [%d] \"%s\"\n", i, t ? t : "(missing)");
+        FAULT_ASSERT(t && strstr(t, "----"));
+    }
+    mem_page_begin();
+    snprintf(path, sizeof(path), "%s_faults_face.ppm", prefix);
+    write_ppm(path);
+    mem_page_end("faults_face");
+
+    /* (6) statusbar with the fault snapshot: the GPS line switches to
+     * its honest "GPS:---- (disconn)" branch (status_display.c) — the
+     * C-level proof is the GDDRAM delta vs the baseline; the pixel
+     * checks compare the bands of the two PPMs. */
+    mem_page_begin();
+    uint8_t gd_bad[128 * 4];
+    snprintf(path, sizeof(path), "%s_faults_statusbar.ppm", prefix);
+    render_statusbar_ppm(path, gd_bad);
+    mem_page_end("faults_statusbar");
+    FAULT_ASSERT(memcmp(gd_ok, gd_bad, sizeof(gd_ok)) != 0);
+
+    /* (7) faults cleared + one poll: the happy path returns exactly. */
+    sensors_sim_inject_fault(SENSORS_SIM_SCD30, SENSORS_SIM_FAULT_NONE);
+    sensors_sim_inject_fault(SENSORS_SIM_LD6003, SENSORS_SIM_FAULT_NONE);
+    sensors_sim_inject_fault(SENSORS_SIM_GPS, SENSORS_SIM_FAULT_NONE);
+    sensor_hal_poll_all();
+    clock_sensors_load(&sn);
+    FAULT_ASSERT(sn.scd30_connected && sn.co2_valid && sn.gps_connected
+                 && sn.gps_fix && sn.ld6003_connected && sn.hr_valid
+                 && sensor_hal_probe_i2c_devices());
+
+    g_host_uptime_us = -1;   /* restore the real monotonic clock */
+    printf("fault assertions: %d failure(s)\n", s_fault_fail);
+}
+
 int main(int argc, char **argv)
 {
     const char *prefix = argc > 1 ? argv[1] : "snap";
     char path[256];
 
+    /* argv[2] (optional) "WxH": logical canvas (default 800x480). */
+    if (argc > 2) {
+        int w = 0, h = 0;
+        if (sscanf(argv[2], "%dx%d", &w, &h) != 2 ||
+            w < 16 || h < 16 || w > FB_MAX_W || h > FB_MAX_H) {
+            fprintf(stderr,
+                    "bad canvas \"%s\" (want WxH, 16..%d x 16..%d)\n",
+                    argv[2], FB_MAX_W, FB_MAX_H);
+            return 2;
+        }
+        hw_w = w;
+        hw_h = h;
+    }
+    /* argv[3] (optional) "faults": run ONLY the sensor-fault scenario. */
+    bool faults_mode = argc > 3 && strcmp(argv[3], "faults") == 0;
+    if (argc > 3 && !faults_mode) {
+        fprintf(stderr, "unknown mode \"%s\" (the only mode is \"faults\")\n",
+                argv[3]);
+        return 2;
+    }
+    printf("harness canvas: %dx%d%s\n", hw_w, hw_h,
+           faults_mode ? " (fault scenario)" : "");
+
     lv_init();
-    s_disp = lv_display_create(HW_W, HW_H);
+    s_disp = lv_display_create(hw_w, hw_h);
     lv_display_set_flush_cb(s_disp, flush_cb);
     lv_display_set_buffers(s_disp, s_draw, NULL, sizeof(s_draw),
                             LV_DISPLAY_RENDER_MODE_PARTIAL);
@@ -320,6 +627,20 @@ int main(int argc, char **argv)
     harness_set_fake_sensors();
     harness_set_fake_cal();
     harness_set_fake_alarms();
+
+    if (faults_mode) {
+        /* fault scenario ONLY: the REAL sensors_sim.c poll path + fault
+         * PPMs, rendered into its own output directory (the golden
+         * gate fails on extra pages in build/render/). */
+        run_fault_scenario(prefix);
+        printf("layout gate: %d page(s) checked, %d violation(s)\n",
+               s_layout_gated_pages, s_layout_violations);
+        printf("VISUAL HARNESS COMPLETE\n");
+        printf("LVGL heap: peak ever used %zu of %zu bytes (%.1f%%)\n",
+               s_peak_global, (size_t)65536,
+               100.0 * (double)s_peak_global / 65536.0);
+        return (s_fault_fail || s_layout_violations) ? 1 : 0;
+    }
 
     /* ---- 1) ACTIVE mode face ---- */
     mem_page_begin();
@@ -391,10 +712,20 @@ int main(int argc, char **argv)
      * stops advancing (LVGL clamps at the content end). */
     {
         lv_obj_t *pan = settings_panel();
+        /* Scroll step from the LIVE viewport height (lv_obj_get_height
+         * = the panel's content area): 420 px on the classic 800x480
+         * card (444 px viewport — the exact old hardcoded value, so the
+         * goldens stay byte-identical), proportionally less on a
+         * smaller canvas (e.g. 480x320) so no section is ever skipped
+         * between two pages. */
+        int step = lv_obj_get_height(pan) - 24;
+        if (step < 40) {
+            step = 40;
+        }
         int prev_y = -1;
-        for (int page = 2; page <= 6; page++) {
+        for (int page = 2; page <= 12; page++) {
             mem_page_begin();
-            lv_obj_scroll_to_y(pan, (page - 1) * 420, LV_ANIM_OFF);
+            lv_obj_scroll_to_y(pan, (page - 1) * step, LV_ANIM_OFF);
             pump(100);
             int y = lv_obj_get_scroll_y(pan);
             if (y == prev_y) {
@@ -568,51 +899,14 @@ int main(int argc, char **argv)
     harness_alarm_set(false);
     ui_clock_face_tick();
 
-    /* ---- 6) SSD1306 statusbar (128x64 GDDRAM -> upscale PPM) ---- */
+    /* ---- 6) SSD1306 statusbar (128x32 GDDRAM -> upscale PPM) ----
+     * (render_statusbar_ppm: the shared renderer — the golden page
+     * renders the healthy fake-sensor snapshot; the fault scenario
+     * renders it for its baseline + faulted snapshots.) */
     {
         mem_page_begin();
-        clock_status_t st = {
-            .net = CLOCK_NET_UP,
-            .wifi_rssi = -58,
-            .c61_up = true,
-            /* ~7h in the future so the ALARM:HH:MM countdown branch
-             * renders (0 would show "ALARM:none"). */
-            .next_alarm_ts = (uint32_t)(clock_time_epoch() + 7 * 3600),
-        };
-        clock_sensors_t sn;
-        clock_sensors_load(&sn);
-        /* This 0.91" module is 128x32 = 4 pages (see status_display.c).
-         * The render function needs a target GDDRAM; provide one here. */
-        uint8_t gddram[128 * 4] = { 0 };
-        extern void status_display_target_gddram_set(uint8_t *g);
-        status_display_target_gddram_set(gddram);
-        status_display_render(&st, &sn);
-        /* 128x32 1bpp -> PPM with 4x upscale (512x128) for visibility */
         snprintf(path, sizeof(path), "%s_statusbar.ppm", prefix);
-        FILE *f = fopen(path, "wb");
-        if (!f) {
-            return 1;
-        }
-        fprintf(f, "P6\n512 128\n255\n");
-        for (int y = 0; y < 32; y++) {
-            for (int rep = 0; rep < 4; rep++) {
-                for (int x = 0; x < 128; x++) {
-                    uint8_t page_byte = gddram[(y / 8) * 128 + x];
-                    int on = (page_byte >> (y % 8)) & 1;
-                    /* Initialize ALL THREE channels ({v,v,v}): the old
-                     * single-element initializer left px[1]/px[2] at 0
-                     * and rendered the statusbar background RED
-                     * (235,0,0). */
-                    unsigned char v = (unsigned char)(on ? 0 : 235);
-                    unsigned char px[3] = { v, v, v };
-                    for (int r = 0; r < 4; r++) {
-                        fwrite(px, 1, 3, f);
-                    }
-                }
-            }
-        }
-        fclose(f);
-        printf("wrote %s\n", path);
+        render_statusbar_ppm(path, NULL);
         mem_page_end("statusbar");
     }
 
@@ -792,8 +1086,10 @@ int main(int argc, char **argv)
         mem_page_end("history_nav");
     }
 
+    printf("layout gate: %d page(s) checked, %d violation(s)\n",
+           s_layout_gated_pages, s_layout_violations);
     printf("VISUAL HARNESS COMPLETE\n");
     printf("LVGL heap: peak ever used %zu of %zu bytes (%.1f%%)\n",
            s_peak_global, (size_t)65536, 100.0 * (double)s_peak_global / 65536.0);
-    return 0;
+    return s_layout_violations ? 1 : 0;
 }

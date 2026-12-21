@@ -5,7 +5,11 @@
 #include <stdio.h>
 #include "esp_http_client.h"
 
-#define FAKE_MAX_ROUTES 200
+/* Route table cap: T5's oversized-manifest fixture serves 99 working-
+ * set rows + 260 filler rows + the /rows manifest itself = 360 routes
+ * (every run_sync() re-serves the whole table after a clear). 512
+ * leaves headroom for the row-pool cap (ROW_POOL 400) plus paths. */
+#define FAKE_MAX_ROUTES 512
 #define FAKE_URL_MAX 128
 
 struct route {

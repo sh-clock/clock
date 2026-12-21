@@ -34,6 +34,7 @@
 #include "sensors_sim.h"
 #include "pps_time.h"
 #include "sim_hw.h"
+#include "gt911.h"
 #include "power_modes.h"
 #include "alarm_engine.h"
 

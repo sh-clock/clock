@@ -19,6 +19,20 @@
 #   golden-init      render + REGENERATE the goldens + manifest. Only
 #                    for INTENDED UI changes; the new goldens + manifest
 #                    are then committed as the new reference.
+#   render-s3hw      build + render the full page set at the S3
+#                    tester's 480x320 logical canvas (audit 2b: the
+#                    layout was previously verified at 800x480 only) +
+#                    pixel checks (digits inside the canvas, statusbar
+#                    visible, every page layout-gated). Output dir
+#                    build/render_480x320/ — separate from build/render/
+#                    so the golden gate's extra-page check stays clean.
+#   render-faults    build + run the sensor-fault scenario (audit 2c:
+#                    REAL sensors_sim.c poll path, SCD30 DISCONNECTED +
+#                    LD6003 TIMEOUT + GPS DISCONNECTED injected, honest
+#                    snapshot/chip/statusbar asserts) + pixel checks.
+#                    Output dir build/render_faults/ — MUST stay a
+#                    separate dir (the golden gate fails on extra
+#                    pages in build/render/).
 #   pixel-checks     S18 spec position/tolerance checks re-run at the
 #                    16-bit fidelity (s18_pixel_checks_s20.py)
 #   memmon           print the per-page LVGL pool monitor table from the
@@ -36,9 +50,13 @@ GOLDEN_DIR := golden
 MANIFEST := golden_manifest.txt
 WORK := build/render
 LOG := build/render.log
+S3HW_WORK := build/render_480x320
+S3HW_LOG := build/render_480x320.log
+FAULT_WORK := build/render_faults
+FAULT_LOG := build/render_faults.log
 
 .PHONY: all build render verify-snapshots golden-init pixel-checks \
-        memmon color-delta qr-roundtrip
+        render-s3hw render-faults memmon color-delta qr-roundtrip
 
 all: verify-snapshots
 
@@ -58,6 +76,22 @@ verify-snapshots: render
 golden-init: render
 	python3 verify_snapshots.py --init --render-dir $(WORK) \
 	    --golden-dir $(GOLDEN_DIR) --manifest $(MANIFEST)
+
+render-s3hw: build
+	@mkdir -p $(S3HW_WORK)
+	@rm -f $(S3HW_WORK)/*.ppm
+	./$(HARNESS) $(S3HW_WORK)/snap 480x320 > $(S3HW_LOG) 2>&1 \
+	  || { cat $(S3HW_LOG); exit 1; }
+	@tail -3 $(S3HW_LOG)
+	python3 pixel_checks_480x320.py $(S3HW_WORK) --log $(S3HW_LOG)
+
+render-faults: build
+	@mkdir -p $(FAULT_WORK)
+	@rm -f $(FAULT_WORK)/*.ppm
+	./$(HARNESS) $(FAULT_WORK)/snap 800x480 faults > $(FAULT_LOG) 2>&1 \
+	  || { cat $(FAULT_LOG); exit 1; }
+	@tail -3 $(FAULT_LOG)
+	python3 pixel_checks_faults.py $(FAULT_WORK) --log $(FAULT_LOG)
 
 pixel-checks: render
 	python3 s18_pixel_checks_s20.py $(WORK)

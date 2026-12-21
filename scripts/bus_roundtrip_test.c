@@ -54,114 +54,131 @@ int main(void)
     u1 = bus_frame_parse(stream, n1 - 1, &g);
     assert(u1 == 0);
 
-    /* 6) v5.3 setup TLVs: encode/walk round-trip, empty value, unknown
-     * type skipped, truncated stream rejected, cap honored */
-    _Static_assert(sizeof(bus_setup_request_t) == 80, "v5.2 body is 80B");
-    _Static_assert(BUS_SETUP_TLV_AREA_MAX == 156, "v5.3 TLV area is 156B");
-    uint8_t area[BUS_SETUP_TLV_AREA_MAX];
-    size_t al = 0;
-    uint8_t ssid_blob[12 + 32 + 16];   /* fake sealed blob, max size */
-    for (size_t i = 0; i < sizeof(ssid_blob); i++) {
-        ssid_blob[i] = (uint8_t)(i * 7);
-    }
-    size_t w = bus_setup_tlv_encode(BUS_SETUP_TLV_WIFI_SSID, ssid_blob,
-                                    sizeof(ssid_blob), area + al,
-                                    sizeof(area) - al);
-    assert(w == 2 + sizeof(ssid_blob));
-    al += w;
-    w = bus_setup_tlv_encode(BUS_SETUP_TLV_WIFI_PASS, NULL, 0,
-                             area + al, sizeof(area) - al);   /* open net */
-    assert(w == 2);
-    al += w;
-    uint8_t tt; const uint8_t *vv; uint8_t vvl;
-    size_t woff = 0;
-    int found = 0;
-    while (woff < al) {
-        assert(bus_setup_tlv_next(area, al, &woff, &tt, &vv, &vvl) == 0);
-        if (tt == BUS_SETUP_TLV_WIFI_SSID) {
-            assert(vvl == sizeof(ssid_blob));
-            assert(memcmp(vv, ssid_blob, vvl) == 0);
-            found |= 1;
-        } else if (tt == BUS_SETUP_TLV_WIFI_PASS) {
-            assert(vvl == 0);
-            found |= 2;
-        }
-    }
-    assert(found == 3 && woff == al);   /* walk consumed exactly */
-
-    /* unknown TLV type: self-describing length -> skipped by walkers */
-    uint8_t unk[8];
-    size_t ul = bus_setup_tlv_encode(0x55, (const uint8_t *)"xyz", 3,
-                                     unk, sizeof(unk));
-    assert(ul == 5);
-    memcpy(area, unk, ul);
-    woff = 0;
-    assert(bus_setup_tlv_next(area, ul, &woff, &tt, &vv, &vvl) == 0);
-    assert(tt == 0x55 && vvl == 3 && vv[0] == 'x');
-    assert(woff == ul);
-
-    /* truncated value -> -1, off untouched */
-    uint8_t bad[3] = { 0x01, 0x05, 0xAA };
-    woff = 0;
-    assert(bus_setup_tlv_next(bad, 3, &woff, &tt, &vv, &vvl) == -1);
-    assert(woff == 0);
-    /* truncated header (1 trailing byte) -> -1 */
-    woff = 0;
-    assert(bus_setup_tlv_next(bad, 1, &woff, &tt, &vv, &vvl) == -1);
-    /* cap too small -> 0 written */
-    assert(bus_setup_tlv_encode(0x01, ssid_blob, sizeof(ssid_blob),
-                                area, 2 + sizeof(ssid_blob) - 1) == 0);
-
-    /* 7) full v5.3 SETUP_REQUEST: 80-byte v5.2 body + TLVs round-trips;
-     * the fixed struct is untouched and the TLV area survives the CRC.
-     * Max v5.3 frame = 10 + 80 + 156 = 246 bytes — fits both endpoints'
-     * 1104-byte RX buffers. */
-    assert(BUS_FRAME_OVERHEAD + 80 + BUS_SETUP_TLV_AREA_MAX <= 1104);
+    /* 6) v5.8 §8.5 setup shapes: SETUP_REQUEST's body is the CLI's
+     * 32-byte EPHEMERAL X25519 pub (the v5.3 TLV API is gone — wifi
+     * extras ride INSIDE the CLI's sealed JSON); SAS_SHOW carries 6
+     * digits + NUL; SAS_CONFIRM carries one u8. */
+    _Static_assert(sizeof(bus_setup_request_t) == 32, "v5.8 body is the 32B pub");
     bus_setup_request_t rq;
-    memset(&rq, 0x5C, sizeof(rq));
-    uint8_t body2[80 + BUS_SETUP_TLV_AREA_MAX];
-    memcpy(body2, &rq, 80);
-    /* build the two TLVs fresh (area was reused for the unknown test) */
-    al = 0;
-    al += bus_setup_tlv_encode(BUS_SETUP_TLV_WIFI_SSID, ssid_blob,
-                               sizeof(ssid_blob), body2 + 80 + al,
-                               BUS_SETUP_TLV_AREA_MAX - al);
-    al += bus_setup_tlv_encode(BUS_SETUP_TLV_WIFI_PASS, (const uint8_t *)"",
-                               1, body2 + 80 + al, BUS_SETUP_TLV_AREA_MAX - al);
-    static uint8_t big[BUS_FRAME_OVERHEAD + 80 + BUS_SETUP_TLV_AREA_MAX];
-    size_t n3 = bus_frame_encode(BUS_T_SETUP_REQUEST, body2, 80 + al, big);
+    for (size_t i = 0; i < sizeof(rq.pub); i++) {
+        rq.pub[i] = (uint8_t)(i * 7 + 1);
+    }
+    size_t n3 = bus_frame_encode(BUS_T_SETUP_REQUEST,
+                                 (const uint8_t *)&rq, sizeof(rq), enc);
     bus_frame_t f3;
-    int u3 = bus_frame_parse(big, n3, &f3);
+    int u3 = bus_frame_parse(enc, n3, &f3);
     assert(u3 == (int)n3 && f3.type == BUS_T_SETUP_REQUEST);
-    assert(f3.len == 80 + al);
+    assert(f3.len == sizeof(bus_setup_request_t));
     bus_setup_request_t rq2;
     memcpy(&rq2, f3.body, sizeof(rq2));
-    assert(memcmp(&rq2, &rq, sizeof(rq)) == 0);   /* fixed body intact */
-    woff = 80;
-    found = 0;
-    while (woff < f3.len) {
-        assert(bus_setup_tlv_next(f3.body, f3.len, &woff, &tt, &vv, &vvl) == 0);
-        if (tt == BUS_SETUP_TLV_WIFI_SSID) {
-            assert(vvl == sizeof(ssid_blob) && memcmp(vv, ssid_blob, vvl) == 0);
-            found |= 1;
-        } else if (tt == BUS_SETUP_TLV_WIFI_PASS) {
-            assert(vvl == 1 && vv[0] == 0);
-            found |= 2;
-        }
-    }
-    assert(found == 3);
+    assert(memcmp(&rq2, &rq, sizeof(rq)) == 0);   /* pub survives the CRC */
+    static const char sas7[7] = "012345";          /* 6 digits + NUL */
+    n3 = bus_frame_encode(BUS_T_SAS_SHOW, (const uint8_t *)sas7, 7, enc);
+    u3 = bus_frame_parse(enc, n3, &f3);
+    assert(u3 == (int)n3 && f3.type == BUS_T_SAS_SHOW && f3.len == 7);
+    assert(memcmp(f3.body, sas7, 7) == 0);
+    uint8_t ok1 = 1;
+    n3 = bus_frame_encode(BUS_T_SAS_CONFIRM, &ok1, 1, enc);
+    u3 = bus_frame_parse(enc, n3, &f3);
+    assert(u3 == (int)n3 && f3.type == BUS_T_SAS_CONFIRM &&
+           f3.len == 1 && f3.body[0] == 1);
 
-    /* 8) an old v5.2 app's bare 80-byte SETUP_REQUEST still parses and
-     * the TLV walk simply finds nothing (engine-side degradation) */
-    n3 = bus_frame_encode(BUS_T_SETUP_REQUEST, (const uint8_t *)&rq,
-                          sizeof(rq), big);
-    u3 = bus_frame_parse(big, n3, &f3);
-    assert(u3 == (int)n3 && f3.len == 80);
-    woff = 80;
-    while (woff < f3.len) {   /* zero iterations */
-        assert(bus_setup_tlv_next(f3.body, f3.len, &woff, &tt, &vv, &vvl) == 0);
+    /* 7) the CLI's sealed provisioning blob (nonce12 || ct || tag16,
+     * AES-256-GCM under K_setup — opaque to the P4) round-trips at its
+     * BUS_SETUP_SEALED_MAX cap; the wire budget still fits both
+     * endpoints' 1104-byte RX buffers. */
+    assert(BUS_FRAME_OVERHEAD + BUS_SETUP_SEALED_MAX <= 1104);
+    static uint8_t sealed_body[BUS_SETUP_SEALED_MAX];
+    static uint8_t big[BUS_FRAME_OVERHEAD + BUS_SETUP_SEALED_MAX];
+    for (size_t i = 0; i < sizeof(sealed_body); i++) {
+        sealed_body[i] = (uint8_t)(i * 3 + 5);
     }
-    assert(woff == 80);
+    n3 = bus_frame_encode(BUS_T_SETUP_SEALED, sealed_body,
+                          BUS_SETUP_SEALED_MAX, big);
+    u3 = bus_frame_parse(big, n3, &f3);
+    assert(u3 == (int)n3 && f3.type == BUS_T_SETUP_SEALED);
+    assert(f3.len == BUS_SETUP_SEALED_MAX);
+    for (size_t i = 0; i < BUS_SETUP_SEALED_MAX; i++) {
+        assert(f3.body[i] == (uint8_t)(i * 3 + 5));   /* blob bit-exact */
+    }
+    /* spec-minimal seal: empty plaintext = 12 + 0 + 16 = 28 bytes */
+    uint8_t tiny[12 + 16];
+    memset(tiny, 0xAB, sizeof(tiny));
+    n3 = bus_frame_encode(BUS_T_SETUP_SEALED, tiny, sizeof(tiny), enc);
+    u3 = bus_frame_parse(enc, n3, &f3);
+    assert(u3 == (int)n3 && f3.len == 28 && f3.body[0] == 0xAB);
+
+    /* 8) stale-peer tolerance at the FRAME layer: an old v5.2-era
+     * 80-byte SETUP_REQUEST body still frame-parses under BUS_VERSION
+     * 1 (bodies only ever grow by appending); the v5.8 engine reads
+     * the first 32 bytes as the pub and ignores the rest (receiver-
+     * side len handling is setup_channel.c's, proven by the §8.5
+     * selftest in scripts/sas_s24_selftest). */
+    uint8_t old80[80];
+    memset(old80, 0x5C, sizeof(old80));
+    n3 = bus_frame_encode(BUS_T_SETUP_REQUEST, old80, sizeof(old80), big);
+    u3 = bus_frame_parse(big, n3, &f3);
+    assert(u3 == (int)n3 && f3.type == BUS_T_SETUP_REQUEST && f3.len == 80);
+
+    /* 9) v5.7 chunked ROWS_BATCH codec round-trip: ONE chunk rides a
+     * BUS_T_ROWS_BATCH frame as count==BUS_ROWS_CHUNK_FLAG || bus_row_chunk_t
+     * || id[id_len] || data[]. The full reassembly state machine is
+     * row_json.c's (host-proven T9-T12 in scripts/net_selftest); what
+     * THIS test owns is the wire shape: the header fields survive the
+     * CRC, the id and chunk bytes are bit-exact, the worst-case body
+     * (2 + 10 + 64 + BUS_ROW_CHUNK_DATA_MAX = 1094) fits the 1104-byte
+     * RX body budget of both bus personalities, and the disambiguation
+     * rule holds (first u16 == 0x8000 for a chunk, <= 32 for plain). */
+    _Static_assert(sizeof(bus_row_chunk_t) == 10, "v5.7 chunk header is 10B");
+    assert(BUS_FRAME_OVERHEAD + 2 + sizeof(bus_row_chunk_t) + BUS_ROW_ID_MAX +
+           BUS_ROW_CHUNK_DATA_MAX <= 1104);   /* the documented budget */
+    static uint8_t chunk[2 + sizeof(bus_row_chunk_t) + 64 +
+                         BUS_ROW_CHUNK_DATA_MAX];
+    const char *cid = "cal:20261220";
+    bus_row_chunk_t ch = { .id_len = 12, .chunk_off = 1018,
+                          .blob_len = 2638, .ver = 4 };
+    chunk[0] = BUS_ROWS_CHUNK_FLAG & 0xFF;
+    chunk[1] = BUS_ROWS_CHUNK_FLAG >> 8;
+    memcpy(chunk + 2, &ch, sizeof(ch));
+    memcpy(chunk + 2 + sizeof(ch), cid, strlen(cid));
+    for (size_t i = 0; i < 300; i++) {
+        chunk[2 + sizeof(ch) + strlen(cid) + i] = (uint8_t)(i * 11 + 3);
+    }
+    size_t clen = 2 + sizeof(ch) + strlen(cid) + 300;
+    size_t n4 = bus_frame_encode(BUS_T_ROWS_BATCH, chunk, (uint16_t)clen, big);
+    bus_frame_t f4;
+    int u4 = bus_frame_parse(big, n4, &f4);
+    assert(u4 == (int)n4 && f4.type == BUS_T_ROWS_BATCH && f4.len == clen);
+    /* disambiguation: the receiver's first u16 read */
+    uint16_t count = f4.body[0] | ((uint16_t)f4.body[1] << 8);
+    assert(count == BUS_ROWS_CHUNK_FLAG && count > BUS_ROWS_BATCH_MAX);
+    bus_row_chunk_t ch2;
+    memcpy(&ch2, f4.body + 2, sizeof(ch2));
+    assert(ch2.id_len == 12 && ch2.chunk_off == 1018 && ch2.blob_len == 2638 &&
+           ch2.ver == 4);                            /* header survives CRC */
+    assert(memcmp(f4.body + 2 + sizeof(ch2), cid, 12) == 0);   /* id intact */
+    for (size_t i = 0; i < 300; i++) {               /* chunk bytes intact */
+        assert(f4.body[2 + sizeof(ch2) + 12 + i] == (uint8_t)(i * 11 + 3));
+    }
+    /* worst-case body at the wire budget: a BUS_ROW_ID_MAX (63) char
+     * id + a full 1018-byte chunk payload = 1093 bytes (bus_proto.h's
+     * "1094" is the loose id_len<=64 doc math; the receiver gate is 63
+     * and the sender's is 62 — both far inside the 1104 budget). */
+    static uint8_t worst[2 + sizeof(bus_row_chunk_t) + 64 +
+                         BUS_ROW_CHUNK_DATA_MAX];
+    bus_row_chunk_t cw = { .id_len = 63, .chunk_off = 1018,
+                           .blob_len = 8192, .ver = 1 };
+    worst[0] = BUS_ROWS_CHUNK_FLAG & 0xFF;
+    worst[1] = BUS_ROWS_CHUNK_FLAG >> 8;
+    memcpy(worst + 2, &cw, sizeof(cw));
+    memset(worst + 2 + sizeof(cw), 'a', 63);          /* 63-char id, no NUL */
+    memset(worst + 2 + sizeof(cw) + 63, 0x77, BUS_ROW_CHUNK_DATA_MAX);
+    size_t wlen = 2 + sizeof(cw) + 63 + BUS_ROW_CHUNK_DATA_MAX;
+    assert(wlen == 1093);                            /* the budget claim */
+    static uint8_t wframe[BUS_FRAME_OVERHEAD + 1094];  /* full budget */
+    n4 = bus_frame_encode(BUS_T_ROWS_BATCH, worst, (uint16_t)wlen, wframe);
+    u4 = bus_frame_parse(wframe, n4, &f4);
+    assert(u4 == (int)n4 && f4.len == wlen && f4.body[wlen - 1] == 0x77);
 
     printf("ALL BUS ROUND-TRIP TESTS PASS\n");
     return 0;

@@ -558,3 +558,31 @@ bool gt911_ready(void) { return false; }
 void harness_alarm_set(bool on) { (void)on; }
 void harness_set_fake_sensors(void) {}
 void harness_set_fake_alarms(void) {}
+
+
+/* ---- added by the §8.5 session to keep this suite linkable -------
+ * bus_client_send_sas_confirm: the v5.8 SAS UI hook — ui_settings.c's
+ * MATCH/NO MATCH buttons (§8.5 step 3) call it through bus_client.h.
+ * clock_row_cache_cal_events: the session-24 net-ingest stacked-day
+ * read path ui_calendar.c grew; the fake serves it from the same
+ * g_app.row_cache.cal_buckets mirror clock_row_cache_cal() reads
+ * (flattening one packed date across buckets, like clock_app.c). */
+void bus_client_send_sas_confirm(bool ok)
+{
+    printf("BUS sas-confirm %s\n", ok ? "match" : "mismatch");
+}
+
+size_t clock_row_cache_cal_events(uint16_t date_packed,
+                                   clock_cal_event_t *out, size_t cap)
+{
+    size_t n = 0;
+    for (size_t b = 0; b < g_app.row_cache.cal_bucket_count; b++) {
+        const clock_cal_bucket_t *kb = &g_app.row_cache.cal_buckets[b];
+        for (size_t e = 0; e < kb->count && n < cap; e++) {
+            if (kb->events[e].date_packed == date_packed) {
+                out[n++] = kb->events[e];
+            }
+        }
+    }
+    return n;
+}

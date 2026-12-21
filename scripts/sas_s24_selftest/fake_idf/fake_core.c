@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <time.h>
 #include "sdkconfig.h"
+#include "esp_err.h"
 #include "esp_timer.h"
 #include "esp_random.h"
 #include "nvs.h"
@@ -15,7 +16,7 @@
 #include "freertos/semphr.h"
 
 static pthread_mutex_t g_clk = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t g_nvs = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_nvs_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_ms;
 
 int64_t esp_timer_get_time(void)
@@ -45,12 +46,33 @@ void vTaskDelay(TickType_t ticks)
     usleep(200);
 }
 
+/* Trampoline so no function-pointer cast is needed (a direct cast
+ * void(*)(void*) -> void*(*)(void*) trips -Wcast-function-type under
+ * -Wextra; firmware tasks also never return — they vTaskDelete out,
+ * which pthread_exits this thread — so the spawn record is copied +
+ * freed BEFORE fn runs, leak-free on every exit path). */
+typedef struct { void (*fn)(void *); void *arg; } fake_spawn_t;
+static void *task_trampoline(void *p)
+{
+    fake_spawn_t s = *(fake_spawn_t *)p;
+    free(p);
+    s.fn(s.arg);
+    return NULL;
+}
+
 BaseType_t xTaskCreate(void (*fn)(void *), const char *name, int stack,
                        void *arg, int prio, TaskHandle_t *h)
 {
     (void)name; (void)stack; (void)prio;
+    fake_spawn_t *s = malloc(sizeof(*s));
+    if (!s) {
+        return pdFALSE;
+    }
+    s->fn = fn;
+    s->arg = arg;
     pthread_t t;
-    if (pthread_create(&t, NULL, (void *(*)(void *))fn, arg) != 0) {
+    if (pthread_create(&t, NULL, task_trampoline, s) != 0) {
+        free(s);
         return pdFALSE;
     }
     pthread_detach(t);
@@ -137,7 +159,7 @@ static int nvs_find(const char *ns, const char *key)
 int nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
 {
     (void)h;
-    pthread_mutex_lock(&g_nvs);
+    pthread_mutex_lock(&g_nvs_lock);
     int i = nvs_find("clock", key);
     int r = ESP_ERR_NVS_NOT_FOUND;
     if (i >= 0) {
@@ -149,7 +171,7 @@ int nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
             r = ESP_ERR_NVS_NOT_FOUND;
         }
     }
-    pthread_mutex_unlock(&g_nvs);
+    pthread_mutex_unlock(&g_nvs_lock);
     return r;
 }
 
@@ -177,14 +199,14 @@ int nvs_set_blob(nvs_handle_t h, const char *key, const void *v, size_t len)
     if (strlen(key) >= KEY_MAX || len > sizeof(g_nvs[0].val)) {
         return ESP_ERR_NVS_NOT_FOUND;
     }
-    pthread_mutex_lock(&g_nvs);
+    pthread_mutex_lock(&g_nvs_lock);
     int i = nvs_find("clock", key);
     if (i < 0) {
         for (int j = 0; j < NVS_MAX; j++) {
             if (!g_nvs[j].used) { i = j; break; }
         }
         if (i < 0) {
-            pthread_mutex_unlock(&g_nvs);
+            pthread_mutex_unlock(&g_nvs_lock);
             return ESP_ERR_NO_MEM;
         }
         g_nvs[i].used = 1;
@@ -193,7 +215,7 @@ int nvs_set_blob(nvs_handle_t h, const char *key, const void *v, size_t len)
     }
     memcpy(g_nvs[i].val, v, len);
     g_nvs[i].len = len;
-    pthread_mutex_unlock(&g_nvs);
+    pthread_mutex_unlock(&g_nvs_lock);
     return ESP_OK;
 }
 
@@ -212,7 +234,7 @@ int nvs_commit(nvs_handle_t h) { (void)h; return ESP_OK; }
 int fake_nvs_read(const char *ns, const char *key, void *out, size_t cap,
                   size_t *len)
 {
-    pthread_mutex_lock(&g_nvs);
+    pthread_mutex_lock(&g_nvs_lock);
     int i = nvs_find(ns, key);
     int r = ESP_ERR_NVS_NOT_FOUND;
     if (i >= 0 && cap >= g_nvs[i].len) {
@@ -220,6 +242,6 @@ int fake_nvs_read(const char *ns, const char *key, void *out, size_t cap,
         *len = g_nvs[i].len;
         r = ESP_OK;
     }
-    pthread_mutex_unlock(&g_nvs);
+    pthread_mutex_unlock(&g_nvs_lock);
     return r;
 }

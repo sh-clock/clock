@@ -605,6 +605,7 @@ static bool sealed_install(const char *js, size_t len)
 
 static void announce_task(void *arg)
 {
+    (void)arg;
     /* engine_main starts the bus server right after setup_channel —
      * give it a beat before the first TX (unchanged pattern). */
     vTaskDelay(pdMS_TO_TICKS(1000));

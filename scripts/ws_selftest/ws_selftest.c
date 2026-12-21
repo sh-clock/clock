@@ -537,11 +537,13 @@ int main(void)
     {
         int i = srv_find_pt(WS_KIND_STATUS, NULL);
         ws_frame_t p;
+        /* needle lengths are strlen(), NOT sizeof(): the literals' C
+         * NUL terminators are not part of the sealed plaintext */
         CHECK(i >= 0 && srv_open(i, &p) == 0 &&
-              memmem(p.pt, p.pt_len, "\"state\":null", 13) &&
-              memmem(p.pt, p.pt_len, "\"battery\":null", 15) &&
-              memmem(p.pt, p.pt_len, "\"charging\":null", 16) &&
-              memmem(p.pt, p.pt_len, "\"missed\":[]", 12),
+              memmem(p.pt, p.pt_len, "\"state\":null", 12) &&
+              memmem(p.pt, p.pt_len, "\"battery\":null", 14) &&
+              memmem(p.pt, p.pt_len, "\"charging\":null", 15) &&
+              memmem(p.pt, p.pt_len, "\"missed\":[]", 11),
               "status frame shape (src/battery/charging/state/missed) [pt=%.*s]",
               i >= 0 && srv_open(i, &p) == 0 ? (int)p.pt_len : 0,
               i >= 0 && srv_open(i, &p) == 0 ? (char *)p.pt : "");

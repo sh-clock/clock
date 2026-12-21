@@ -1,7 +1,10 @@
 #!/bin/bash
 # build_host_harness.sh — compile the host visual-audit harness:
 # real ui_*.c/status_*.c + real LVGL (managed component) + fake IDF headers
-# + the model fake. Produces scripts/host_harness/ui_visual_harness.
+# + the model fake + the REAL sensors_sim.c (its fault-injection knobs are
+# the harness's fault-scenario source) with sim_hw_host_stub.c standing in
+# for the sim_hw emulator API sensors_sim.c references.
+# Produces scripts/host_harness/ui_visual_harness.
 set -e
 cd "$(dirname "$0")/../.."   # repo root
 
@@ -58,6 +61,8 @@ gcc -std=gnu11 -O1 -D_DEFAULT_SOURCE -o "$OUT" $EXTRA_CFLAGS \
   -I "$LVGL/src" \
   scripts/host_harness/ui_visual_harness.c \
   scripts/host_harness/ui_model_fake.c \
+  scripts/host_harness/sim_hw_host_stub.c \
+  main/sensors_sim.c \
   main/ui_clock_face.c \
   main/ui_theme.c \
   main/ui_calendar.c \

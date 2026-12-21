@@ -1,5 +1,5 @@
 #pragma once
-#include "../FreeRTOS.h"
+#include "FreeRTOS.h"
 typedef void *SemaphoreHandle_t;
 SemaphoreHandle_t xSemaphoreCreateMutex(void);
 BaseType_t xSemaphoreTake(SemaphoreHandle_t m, TickType_t to);

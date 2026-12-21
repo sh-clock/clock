@@ -158,8 +158,19 @@ int fs_queue_try_recv(fs_queue_t *q, void *out, uint32_t timeout_ms)
         }
         pthread_mutex_unlock(&q->m);
         if ((dl && g_now_ms >= dl) || g_stop) {
+            int dying = g_stop;
             if (slot >= 0) g_sleeper_used[slot] = 0;
             fs_unlock();
+            if (dying) {
+                /* fs_stop_all() fired: the process is on its way out.
+                 * Returning instantly makes the caller (the ws task) hot-
+                 * loop — timeout -> keepalive tick -> send/log attempts
+                 * racing exit() teardown (observed SIGSEGV / ASan
+                 * double-free in stdio, ~hundreds of noise log lines).
+                 * Park 100 ms per wake so the dying task stops spinning
+                 * against process exit. */
+                usleep(100000);
+            }
             return 0;
         }
         clock_gettime(CLOCK_REALTIME, &ts);

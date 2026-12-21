@@ -604,11 +604,29 @@ void ui_settings_init(void)
      * light #F5F5F5 screen color around the dark panel. */
     ui_theme_apply(scr);
     panel = lv_obj_create(scr);
-    /* M3 card, same width idiom as ui_calendar's 720x420 panel. The
-     * settings list is longer than one card, so the card is taller and
-     * LVGL scrolls it natively (vertical drag; the screen-level swipe
-     * that cycles views only reacts to left/right). */
-    lv_obj_set_size(panel, 720, 460);
+    /* M3 card, same width idiom as ui_calendar's 720x420 panel
+     * (canvas-aware, audit 2b / s3hw layout gate: the classic 720x460
+     * card is kept byte-identically at >=800x480 — the golden gate
+     * pins it; a smaller canvas derives the card from the live display
+     * so it never runs past the panel edge). The settings list is
+     * longer than one card, so the card is taller and LVGL scrolls it
+     * natively (vertical drag; the screen-level swipe that cycles
+     * views only reacts to left/right). */
+    {
+        int32_t pw = 720, ph = 460;
+        lv_display_t *d = lv_display_get_default();
+        if (d) {
+            int32_t w = lv_display_get_horizontal_resolution(d);
+            int32_t h = lv_display_get_vertical_resolution(d);
+            if (w < 800 || h < 480) {
+                pw = w - 32;
+                ph = h - 20;
+                if (pw > 720) { pw = 720; }
+                if (ph > 460) { ph = 460; }
+            }
+        }
+        lv_obj_set_size(panel, pw, ph);
+    }
     lv_obj_align(panel, LV_ALIGN_BOTTOM_MID, 0, -10);
     lv_obj_set_style_bg_color(panel, ui_theme_palette()->surface, 0);
     lv_obj_set_style_radius(panel, 24, 0);

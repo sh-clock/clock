@@ -170,11 +170,21 @@ static bool read_null(scan_t *sc)
 /* §5 forward compat: skip ONE unknown field value — string (escape
  * aware), object/array (string-aware depth count so braces inside
  * quoted strings cannot corrupt it), true/false/null literal, or a
- * number. Returns false only on unknown non-literal garbage. */
+ * number. Returns false only on unknown non-literal garbage.
+ *
+ * PEEK at the string's opening quote instead of eating it: read_str's
+ * contract is a stream sitting ON the quote (it consumes the quote,
+ * the bounded copy, and the closing quote itself). The old
+ * `if (eat(sc, '"')) return read_str(...)` consumed the opening quote
+ * first, so read_str's own eat('"') matched the FIRST CONTENT CHAR —
+ * any unknown field with a string value then failed the whole row
+ * (for an empty string it swallowed the closing quote and desynced
+ * the scan even further), dropping every row a future writer grows a
+ * string field on, against §5 "unspecified fields are ignored". */
 static bool skip_value(scan_t *sc)
 {
     skip_ws(sc);
-    if (eat(sc, '"')) {
+    if (sc->i < sc->n && sc->s[sc->i] == '"') {
         char skip[64];
         return read_str(sc, skip, sizeof(skip));
     }

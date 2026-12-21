@@ -113,6 +113,38 @@ void clock_row_cache_cal(clock_cal_bucket_t *out, size_t *count_io)
     *count_io = n;
 }
 
+/* §12 stack-safe reader (session-25): events for ONE packed date
+ * across all buckets — same data the whole-bucket _cal fake above
+ * serves; the host has no lock to emulate. */
+size_t clock_row_cache_cal_events(uint16_t date_packed,
+                                  clock_cal_event_t *out, size_t cap)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < g_app.row_cache.cal_bucket_count && n < cap; i++) {
+        const clock_cal_bucket_t *b = &g_app.row_cache.cal_buckets[i];
+        for (size_t k = 0; k < b->count && n < cap; k++) {
+            if (b->events[k].date_packed == date_packed) {
+                out[n++] = b->events[k];
+            }
+        }
+    }
+    return n;
+}
+
+/* §8.5 step 3 host fake: the engine-side SAS confirm goes over the
+ * bus (bus_client.c is C61-side, not compiled here) — record the last
+ * answer so a harness proof could assert the UI wiring. */
+static bool s_sas_confirm_last;
+bool harness_sas_confirm_last(void)
+{
+    return s_sas_confirm_last;
+}
+void bus_client_send_sas_confirm(bool ok)
+{
+    s_sas_confirm_last = ok;
+    printf("I busfake: sas confirm %s\n", ok ? "MATCH" : "NO-MATCH");
+}
+
 void clock_settings_load(clock_settings_t *out)
 {
     *out = g_app.settings;

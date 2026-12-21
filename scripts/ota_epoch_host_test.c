@@ -8,7 +8,7 @@
  *
  * Covered:
  *   1. layout: bus_ota_key_t 96 -> 100 bytes (epoch appended at offset
- *      96), bus_ota_avail_t 36 bytes, BUS_PROTO_VER 0x0505.
+ *      96), bus_ota_avail_t 36 bytes, BUS_PROTO_VER 0x0508.
  *   2. bus_ota_key_mac_msg / bus_ota_avail_mac_msg byte layouts.
  *   3. bus_ota_epoch_ok matrix (strictly greater; fresh device >= 1).
  *   4. end-to-end D2 replay scenario with real HMACs (OpenSSL stands in
@@ -60,7 +60,10 @@ static int hmac_ok(const uint8_t key[32], const uint8_t *msg, size_t len,
 
 static void layout_tests(void)
 {
-    check(BUS_PROTO_VER == 0x0505, "BUS_PROTO_VER is v5.5 (0x0505)");
+    /* revision tripwire: bumped per protocol revision (v5.5 -> v5.8:
+     * additive WS-radar/chunked-ROWS/§8.5-setup changes, OTA bodies
+     * unchanged — see bus_proto.h). */
+    check(BUS_PROTO_VER == 0x0508, "BUS_PROTO_VER is v5.8 (0x0508)");
     check(sizeof(bus_ota_key_t) == 100,
           "sizeof(bus_ota_key_t) == 100 (was 96 in v5.4)");
     check(offsetof(bus_ota_key_t, epoch) == 96,

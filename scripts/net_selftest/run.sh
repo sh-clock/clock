@@ -38,12 +38,16 @@ echo "== host compile (real net_client/net_rows/crypto_engine/bus_proto/row_json
       "${SRC[@]}" -o "$WORK/net_selftest_asan" -lcrypto -lpthread
 echo "compiled clean"
 
+# Sandbox quirk: the ASan runtime must be FIRST in the library list or
+# the sanitizer interceptors do not engage; LD_PRELOAD guarantees it.
+ASAN_PRELOAD="$($CC -print-file-name=libasan.so)"
+
 echo
 echo "== plain run =="
 "$WORK/net_selftest" || RC=1
 echo
 echo "== ASan + UBSan run =="
-"$WORK/net_selftest_asan" || RC=1
+LD_PRELOAD="$ASAN_PRELOAD" "$WORK/net_selftest_asan" || RC=1
 echo
 if [ "$RC" -eq 0 ]; then
     echo "NET INGEST SELFTEST PASSED (plain + ASan/UBSan)"

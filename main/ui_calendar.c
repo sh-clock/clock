@@ -63,8 +63,28 @@ void ui_calendar_init(void)
     panel = lv_obj_create(scr);
     /* Real card size: an unsized panel falls back to LVGL's 130x130
      * default box (2.3% of the 800x480 canvas). M3 card pinned to the
-     * bottom with the same 16px margin the ALARM banner uses. */
-    lv_obj_set_size(panel, 720, 420);
+     * bottom with the same 16px margin the ALARM banner uses.
+     * Canvas-aware (audit 2b / s3hw layout gate): the classic 720x420
+     * card is kept byte-identically at >=800x480 (the golden gate pins
+     * it); a smaller canvas (the S3 tester's 480x320 ILI9488, the
+     * QEMU sim panel) derives the card from the live display
+     * resolution — the hardcoded 720 px clipped 240 px off each side
+     * there. */
+    {
+        int32_t pw = 720, ph = 420;
+        lv_display_t *d = lv_display_get_default();
+        if (d) {
+            int32_t w = lv_display_get_horizontal_resolution(d);
+            int32_t h = lv_display_get_vertical_resolution(d);
+            if (w < 800 || h < 480) {
+                pw = w - 32;
+                ph = h - 32;
+                if (pw > 720) { pw = 720; }
+                if (ph > 420) { ph = 420; }
+            }
+        }
+        lv_obj_set_size(panel, pw, ph);
+    }
     lv_obj_align(panel, LV_ALIGN_BOTTOM_MID, 0, -16);
     lv_obj_set_style_bg_color(panel, ui_theme_palette()->surface, 0);
     lv_obj_set_style_radius(panel, 24, 0);

@@ -65,6 +65,7 @@
  */
 
 #include <assert.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,10 +88,33 @@ static int s_checks, s_fails;
 static void check(int ok, const char *name)
 {
     printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+    fflush(stdout);
     s_checks++;
     if (!ok) {
         s_fails++;
     }
+}
+
+/* Bounded string append for the fixtures below. snprintf returns the
+ * WOULD-BE length, so the naive `o += snprintf(buf + o, cap - o, ...)`
+ * walks `o` past `cap` once the text no longer fits and `cap - o`
+ * underflows — exactly the first crash of this selftest (the 16-event
+ * long-title bucket is ~2.4 KB, the fixture buffer was 2048: snprintf
+ * wrote 176 B past the end of a stack array and segfaulted the plain
+ * build before the first check printed). Aborting loudly is the right
+ * failure mode here: fixture sizes are known-good, a silent truncation
+ * would corrupt the row under test instead. */
+__attribute__((format(printf, 4, 5)))
+static void sappend(char *buf, size_t cap, size_t *o, const char *fmt, ...)
+{
+    assert(buf != NULL && o != NULL && *o < cap);
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(buf + *o, cap - *o, fmt, ap);
+    va_end(ap);
+    assert(w >= 0);
+    *o += (size_t)w;
+    assert(*o < cap);   /* fixture JSON outgrew its buffer: grow it */
 }
 
 /* ---- test key material + independent crypto ---------------------------- */
@@ -208,12 +232,17 @@ static void row_add(const char *id, uint32_t ver, uint32_t ep, const char *pt)
     uint8_t ct[16384];
     size_t ct_len = aead_seal(nonce, aad, 9 + idn, (const uint8_t *)pt,
                               strlen(pt), ct);
-    char nb64[32], cb64[32768];
+    /* cb64 sized for the worst REAL seal (ct[16384] + 16 B tag -> 21872
+     * b64 chars), which provably fits r->env[24 KiB]: keeps gcc's
+     * format-truncation analysis honest instead of warning about a
+     * 32768-char cb64 that can never exist. */
+    char nb64[32], cb64[22000];
     b64_encode(nonce, 12, nb64);
     b64_encode(ct, ct_len, cb64);
-    snprintf(r->env, sizeof(r->env),
-             "{\"id\":\"%s\",\"ver\":%u,\"ep\":%u,\"nonce\":\"%s\",\"ct\":\"%s\"}",
-             id, (unsigned)ver, (unsigned)ep, nb64, cb64);
+    int wn = snprintf(r->env, sizeof(r->env),
+                      "{\"id\":\"%s\",\"ver\":%u,\"ep\":%u,\"nonce\":\"%s\",\"ct\":\"%s\"}",
+                      id, (unsigned)ver, (unsigned)ep, nb64, cb64);
+    assert(wn > 0 && (size_t)wn < sizeof(r->env));   /* envelope fits */
     snprintf(r->mrow, sizeof(r->mrow),
              "{\"id\":\"%s\",\"ver\":%u,\"ep\":%u}",
              id, (unsigned)ver, (unsigned)ep);
@@ -252,6 +281,22 @@ static void rows_reset(void)
 {
     s_rown = 0;
     fake_http_clear();
+}
+
+/* "/rows/{id}" — the registered row's envelope path. Built with a
+ * bounded copy, not a format call: gcc's format-truncation analysis
+ * reads `s_rows[i].id` (an array-of-struct member) as possibly
+ * spanning the whole enclosing 400-entry array, and that survives
+ * inlining into a helper — while the §6 contract is ids of 1..63
+ * chars, asserted here. */
+static void row_path(char *out, size_t cap, const char *id)
+{
+    size_t n = strlen(id);           /* §6 row ids: 1..63 chars */
+    assert(n > 0 && n <= 63);
+    assert(cap >= 6 + n + 1);
+    memcpy(out, "/rows/", 6);
+    memcpy(out + 6, id, n);
+    out[6 + n] = 0;
 }
 
 /* ---- the bus "wire": recorder + drain ----------------------------------- */
@@ -302,9 +347,9 @@ static void wire_drain(int skip_frame)
 
 static void caches_reset(void)
 {
-    clock_alarm_t a[1];
-    clock_cal_bucket_t b[1];
-    clock_todo_t t[1];
+    clock_alarm_t a[1] = { 0 };
+    clock_cal_bucket_t b[1] = { 0 };
+    clock_todo_t t[1] = { 0 };
     clock_row_cache_replace(a, 0);
     clock_row_cache_cal_replace(b, 0);
     clock_row_cache_todo_replace(t, 0);
@@ -363,9 +408,16 @@ static bool todo_find_text(const char *text, clock_todo_t *out)
 
 /* ---- working-set builders ----------------------------------------------- */
 
+/* The 16-event buckets' title. One macro for BOTH the builder and the
+ * T2 field check so they cannot drift — and it must stay <= 63 chars
+ * (clock_cal_event_t.title is CLOCK_ALARM_LABEL_MAX=64 incl. NUL;
+ * a longer title is legal JSON but the model's bounded copy truncates
+ * it, which is by design). */
+#define BIG_TITLE_FMT "Long event %d - padded title to measure one hundred bytes"
+
 static void working_set_add(void)
 {
-    char id[80], pt[2048];
+    char id[80], pt[4096];   /* 16-event long-title buckets are ~2.4 KB */
     /* 12 alarms */
     for (int i = 0; i < 12; i++) {
         snprintf(id, sizeof(id), "alm:aaaaaaaa-0000-4000-8000-%012d", i);
@@ -382,29 +434,29 @@ static void working_set_add(void)
         if (d == 20) {
             /* long titles: ~150 B/event -> ~2.4 KB -> 3 chunks */
             size_t o = 0;
-            o += (size_t)snprintf(pt + o, sizeof(pt) - o, "{\"events\":[");
+            sappend(pt, sizeof(pt), &o, "{\"events\":[");
             for (int e = 0; e < 16; e++) {
-                o += (size_t)snprintf(pt + o, sizeof(pt) - o,
+                sappend(pt, sizeof(pt), &o,
                     "%s{\"id\":\"d:cccccccc-0000-4000-8000-%012d\","
                     "\"date\":\"2026-12-20\",\"hh\":%d,\"mm\":%d,"
-                    "\"title\":\"Long event %d - padded title text to measure about one hundred bytes\","
-                    "\"priority\":%d}", e ? "," : "", e, e / 2, e * 4, e, e % 3);
+                    "\"title\":\"" BIG_TITLE_FMT "\","
+                    "\"priority\":%d}", e ? "," : "", e, e / 2, e * 3, e, e % 3);
             }
-            o += (size_t)snprintf(pt + o, sizeof(pt) - o, "]}");
+            sappend(pt, sizeof(pt), &o, "]}");
             assert(o > 2 * BUS_ROW_CHUNK_DATA_MAX);   /* really chunked */
             row_add(id, 4, 1, pt);
         } else if (d == 21) {
             /* short titles: ~110 B/event -> ~1.9 KB -> 2 chunks */
             size_t o = 0;
-            o += (size_t)snprintf(pt + o, sizeof(pt) - o, "{\"events\":[");
+            sappend(pt, sizeof(pt), &o, "{\"events\":[");
             for (int e = 0; e < 16; e++) {
-                o += (size_t)snprintf(pt + o, sizeof(pt) - o,
+                sappend(pt, sizeof(pt), &o,
                     "%s{\"id\":\"t:dddddddd-0000-4000-8000-%012d\","
                     "\"date\":\"2026-12-21\",\"hh\":%d,\"mm\":%d,"
                     "\"title\":\"Ev %d\",\"priority\":%d}",
-                    e ? "," : "", e, e / 2, e * 4, e, e % 3);
+                    e ? "," : "", e, e / 2, e * 3, e, e % 3);
             }
-            o += (size_t)snprintf(pt + o, sizeof(pt) - o, "]}");
+            sappend(pt, sizeof(pt), &o, "]}");
             assert(o > BUS_ROW_CHUNK_DATA_MAX);      /* really chunked */
             row_add(id, 4, 1, pt);
         } else {
@@ -440,7 +492,7 @@ static size_t run_sync(const char *mf, size_t mf_len)
     /* re-serve every registered row envelope */
     for (int i = 0; i < s_rown; i++) {
         char path[96];
-        snprintf(path, sizeof(path), "/rows/%s", s_rows[i].id);
+        row_path(path, sizeof(path), s_rows[i].id);
         fake_http_serve(path, 200, s_rows[i].env, strlen(s_rows[i].env));
     }
     fake_http_serve("/rows", 200, mf, mf_len);
@@ -452,8 +504,18 @@ static size_t run_sync_working_set(void)
     return run_sync(s_manifest, s_manifest_len);
 }
 
+/* Numbered section banner: unbuffered, so a crash anywhere inside a
+ * section names the section in the log (the first crash of this
+ * selftest lost its output to stdio buffering). */
+static void banner(const char *s)
+{
+    printf("\n=== %s ===\n", s);
+    fflush(stdout);
+}
+
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* crash output is never lost */
     /* provision the engine: AES1 + AUTH_CLOCK + ep in fake NVS, then
      * the real crypto_engine_init() derives K_data via PSA-HKDF */
     uint8_t auth[32];
@@ -470,6 +532,7 @@ int main(void)
     assert(clock_app_init() == ESP_OK);
 
     /* ================= T1/T2: the full §7 working set ================= */
+    banner("T1/T2 full 99-row working-set sync");
     working_set_add();
     manifest_build(0);
     size_t n = run_sync_working_set();
@@ -478,7 +541,7 @@ int main(void)
     int all_once = 1;
     for (int i = 0; i < s_rown; i++) {
         char path[96];
-        snprintf(path, sizeof(path), "/rows/%s", s_rows[i].id);
+        row_path(path, sizeof(path), s_rows[i].id);
         if (fake_http_get_count(path) != 1) {
             printf("  id fetched %d times: %s\n",
                    fake_http_get_count(path), s_rows[i].id);
@@ -504,12 +567,10 @@ int main(void)
             char want_id[64], want_title[80];
             snprintf(want_id, sizeof(want_id),
                      "d:cccccccc-0000-4000-8000-%012d", e);
-            snprintf(want_title, sizeof(want_title),
-                     "Long event %d - padded title text to measure about "
-                     "one hundred bytes", e);
+            snprintf(want_title, sizeof(want_title), BIG_TITLE_FMT, e);
             if (strcmp(big.events[e].id, want_id) != 0 ||
                 strcmp(big.events[e].title, want_title) != 0 ||
-                big.events[e].hh != e / 2 || big.events[e].mm != e * 4 ||
+                big.events[e].hh != e / 2 || big.events[e].mm != e * 3 ||
                 big.events[e].priority != e % 3 ||
                 big.events[e].date_packed != (uint16_t)((26u << 9) | (12u << 5) | 20u)) {
                 fields_ok = 0;
@@ -541,10 +602,12 @@ int main(void)
     /* frame shape: the two big buckets were chunked, every other row
      * plain — prove it via the recorder during a fresh sync */
     {
+        banner("T3 idempotent re-sync + T9 frame shape");
+        s_applied_rows = 0;   /* fresh count for THIS drain (T1 left 99) */
         fake_http_clear();
         for (int i = 0; i < s_rown; i++) {
             char path[96];
-            snprintf(path, sizeof(path), "/rows/%s", s_rows[i].id);
+            row_path(path, sizeof(path), s_rows[i].id);
             fake_http_serve(path, 200, s_rows[i].env, strlen(s_rows[i].env));
         }
         fake_http_serve("/rows", 200, s_manifest, s_manifest_len);
@@ -564,6 +627,7 @@ int main(void)
 
     /* ================= T4: truncated manifest ======================== */
     {
+        banner("T4 truncated manifest");
         caches_reset();
         s_applied_rows = 0;
         const char *mf = manifest_build(0);
@@ -581,6 +645,7 @@ int main(void)
 
     /* ================= T5: oversized manifest ========================= */
     {
+        banner("T5 oversized manifest (> 16 KiB)");
         caches_reset();
         s_applied_rows = 0;
         /* 260 extra rows -> manifest ~17 KB > the 16 KiB buffer */
@@ -611,6 +676,7 @@ int main(void)
 
     /* ================= T6: complete manifest exactly at cap =========== */
     {
+        banner("T6 manifest exactly at the 16382-byte read cap");
         caches_reset();
         s_applied_rows = 0;
         const char *mf = manifest_build(0);
@@ -633,6 +699,7 @@ int main(void)
 
     /* ================= T7: field-order robustness ===================== */
     {
+        banner("T7 reordered manifest keys");
         caches_reset();
         s_applied_rows = 0;
         manifest_build(1);   /* {"ep":N,"ver":N,"id":"..."} entries */
@@ -646,6 +713,7 @@ int main(void)
 
     /* ============ T8: envelope authority / AAD binding ================ */
     {
+        banner("T8 envelope authority / AAD binding");
         /* the manifest lies about ver/ep; the envelope tells the truth
          * and the ct is sealed under the envelope's values -> parses */
         rows_reset();
@@ -705,22 +773,24 @@ int main(void)
 
     /* ============ T9/T10/T11: chunk transport edge cases ============= */
     {
+        banner("T9/T10/T11 chunk transport: gap, recovery, replay");
         /* one 3-chunk bucket alone; drain with the MIDDLE frame lost */
         rows_reset();
         caches_reset();
         s_applied_rows = 0;
-        char id[80], pt[2048];
+        char id[80], pt[4096];
         snprintf(id, sizeof(id), "cal:20261231");
         size_t o = 0;
-        o += (size_t)snprintf(pt + o, sizeof(pt) - o, "{\"events\":[");
+        sappend(pt, sizeof(pt), &o, "{\"events\":[");
         for (int e = 0; e < 16; e++) {
-            o += (size_t)snprintf(pt + o, sizeof(pt) - o,
+            sappend(pt, sizeof(pt), &o,
                 "%s{\"id\":\"d:cccccccc-0000-4000-8000-%012d\","
                 "\"date\":\"2026-12-31\",\"hh\":%d,\"mm\":%d,"
-                "\"title\":\"Gap test event %d\",\"priority\":%d}",
-                e ? "," : "", e, e / 2, e * 4, e, e % 3);
+                "\"title\":\"Gap test event %d - padded title text to measure about one hundred bytes\","
+                "\"priority\":%d}",
+                e ? "," : "", e, e / 2, e * 3, e, e % 3);
         }
-        o += (size_t)snprintf(pt + o, sizeof(pt) - o, "]}");
+        sappend(pt, sizeof(pt), &o, "]}");
         row_add(id, 2, 1, pt);
         manifest_build(0);
         size_t chunks = (o + BUS_ROW_CHUNK_DATA_MAX - 1) / BUS_ROW_CHUNK_DATA_MAX;
@@ -759,10 +829,19 @@ int main(void)
             }
             s_wire_len = 0;
             check(idx == 3, "T11 fixture: 3 separate frames");
-            /* order: f0, f1, f0(replay), f2 */
+            /* order: f0, f1, f0(replay), f1, f2 — a mid-burst replay
+             * of chunk 0 RESTARTS the row per the v5.7 rule (bus_proto.h:
+             * "a chunk at chunk_off==0 (re)starts the row"), so the
+             * reassembly wipes f1's earlier progress and the remaining
+             * chunks must arrive CONTIGUOUSLY from the restart — exactly
+             * like an engine that re-bursts the row from the top. The
+             * row then completes exactly once. (f0,f1,f0,f2 would be a
+             * GAP after the restart — that drop is T10's job, not a
+             * completion.) */
             memcpy(s_wire + s_wire_len, f0, l0); s_wire_len += l0;
             memcpy(s_wire + s_wire_len, f1, l1); s_wire_len += l1;
             memcpy(s_wire + s_wire_len, f0, l0); s_wire_len += l0;
+            memcpy(s_wire + s_wire_len, f1, l1); s_wire_len += l1;
             memcpy(s_wire + s_wire_len, f2, l2); s_wire_len += l2;
         }
         caches_reset();
@@ -777,6 +856,7 @@ int main(void)
 
     /* ============ T12: forged chunk admission ========================== */
     {
+        banner("T12 forged chunk admission");
         caches_reset();
         uint8_t body[2 + sizeof(bus_row_chunk_t) + 64 + BUS_ROW_CHUNK_DATA_MAX];
         size_t base = 2 + sizeof(bus_row_chunk_t) + 12;   /* id "cal:20261220" */
@@ -825,9 +905,13 @@ int main(void)
             check(!rows_batch_apply(body, (uint16_t)(2 + sizeof(h) + 64)),
                   "T12 oversized id_len refused (no size_t underflow)");
         }
-        /* chunk past blob_len refused */
+        /* chunk past blob_len refused: 1901 + 100 data = 2001 > 2000 —
+         * the admission gate itself must refuse this BEFORE any copy
+         * (chunk_off 900 with blob_len 2000 would instead be caught by
+         * the inactive-reassembly rule, proving nothing about the
+         * admission bounds). */
         {
-            bus_row_chunk_t h = { .id_len = 12, .chunk_off = 900,
+            bus_row_chunk_t h = { .id_len = 12, .chunk_off = 1901,
                                  .blob_len = 2000, .ver = 1 };
             memcpy(body + 2, &h, sizeof(h));
             body[0] = BUS_ROWS_CHUNK_FLAG & 0xFF;
@@ -843,6 +927,7 @@ int main(void)
 
     /* ============ T13: malformed rows never poison the cache =========== */
     {
+        banner("T13 malformed-row matrix");
         /* a good bucket, then progressively broken variants of the SAME
          * row id: each must be dropped and the good version must
          * survive in the cache */
@@ -880,6 +965,14 @@ int main(void)
         };
         int all_bad_dropped = 1;
         for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            /* Phase 1 — sync the GOOD bucket (v2) and let it land in
+             * the cache. Phase 2 — the SAME row id arrives again as a
+             * malformed rewrite (v3): fetched, decrypted, parse-FAILED
+             * -> dropped whole -> the good v2 must survive. (One sync
+             * cannot carry both: the fake server is path-keyed, so it
+             * holds exactly ONE envelope per id — which is also the
+             * real §9 server shape: one envelope per id, rewritten by
+             * ver.) */
             rows_reset();
             caches_reset();
             s_applied_rows = 0;
@@ -887,17 +980,19 @@ int main(void)
                     "{\"events\":[{\"id\":\"d:abababab-0000-4000-8000-000000000001\","
                     "\"date\":\"2026-12-15\",\"hh\":9,\"mm\":30,"
                     "\"title\":\"Good\",\"priority\":1}]}");
-            row_add("cal:20261215", 2, 1, bad[i].pt);   /* same id, bad blob */
+            manifest_build(0);
+            (void)run_sync_working_set();
+            wire_drain(-1);
+            rows_reset();
+            row_add("cal:20261215", 3, 1, bad[i].pt);   /* same id, bad blob */
             manifest_build(0);
             (void)run_sync_working_set();
             wire_drain(-1);
             clock_cal_bucket_t b;
             int survived = bucket_find("cal:20261215", &b) && b.count == 1 &&
                            strcmp(b.events[0].title, "Good") == 0;
-            /* note: row order in the manifest decides which envelope
-             * lands last; both envelopes share the id, and the BAD one
-             * must never apply, so the Good one is what remains in all
-             * orders — assert the invariant directly */
+            /* the good sync applied the row; the malformed rewrite
+             * must never apply — assert both invariants directly */
             if (!survived || s_applied_rows < 1) {
                 printf("  poison via: %s\n", bad[i].name);
                 all_bad_dropped = 0;
@@ -993,6 +1088,7 @@ int main(void)
 
     /* ============ T14: todo parse matrix + caps ======================== */
     {
+        banner("T14 todo parse matrix + caps");
         rows_reset();
         caches_reset();
         s_applied_rows = 0;
@@ -1050,6 +1146,7 @@ int main(void)
 
     /* ============ T15: last_fired survives a row refresh =============== */
     {
+        banner("T15 last_fired preservation");
         rows_reset();
         caches_reset();
         s_applied_rows = 0;
