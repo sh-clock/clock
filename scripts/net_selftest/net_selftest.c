@@ -60,6 +60,34 @@
  *       refused (cap 64); 24th bucket refused (cap 23).
  *   T15 alarm re-sync preserves last_fired (runtime state survives a
  *       row refresh).
+ *   T16 §7 live-set: a row DELETEd server-side (absent from a complete
+ *       manifest) is removed from the cache and stops rendering; a
+ *       new-day bucket in the same session replaces it (rotation).
+ *   T17 §12 window slide WITHOUT the session marker (direct merge):
+ *       >23 distinct bucket-days -> oldest evicted, new accepted,
+ *       out-of-window old dates refused, today+7 still renders.
+ *   T18 §13 roll-off eviction at cap: the done todo with the smallest
+ *       done_at is evicted for a new id; all-open cache still refuses.
+ *   T19 §5 number forward-compat: unknown fields with 1.5 / 2e3 /
+ *       -1.5E-3 / nested arrays of floats ingest fine; malformed
+ *       number tokens and float values in KNOWN fields still drop.
+ *   T20 done_at full u32: 4294967295 and 2000000001 round-trip exact;
+ *       4294967296 and negatives rejected.
+ *   T21 net_task cadence (virtual clock): association -> sync -> 300 s
+ *       -> sync AGAIN on the same association (the bit is no longer
+ *       cleared by the wait); SNTP runs on the first online pass and
+ *       re-runs only after 7 virtual days; disconnect clears the bit
+ *       and the loop falls back to the 60 s down heartbeat.
+ *   T22 §10 replay predicate (wrap-safe): in-window future/old ts
+ *       pass, out-of-window both ways fail — the exact rule the
+ *       ws_send_event stale-drop now uses (audit P2-3); a real sealed
+ *       frame with a future in-window ts round-trips through the
+ *       actual crypto pipeline.
+ *   T23 PENDING deviation documentation (audit P2-2): a §6-legal
+ *       64-char row id is still refused at the manifest walk — the
+ *       63 cap spans net_rows.c/bus_proto.h/P4 id buffers (fix out of
+ *       this session's file set). Executable tripwire: flip when the
+ *       chain is widened.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -79,7 +107,9 @@
 #include "crypto_engine.h"
 #include "clock_app.h"
 #include "row_json.h"
+#include "ws_frame.h"
 #include "fake_idf/esp_http_client.h"
+#include "fake_idf/fake_time.h"
 
 /* the REAL engine net client, single-TU (drives its static sync_rows) */
 #include "net_client.c"
@@ -315,7 +345,18 @@ void bus_server_rows_batch(const uint8_t *body, uint16_t len)
 }
 
 void bus_server_config_ver(uint32_t ep) { (void)ep; }
-void bus_server_net_state(bool up, int8_t rssi) { (void)up; (void)rssi; }
+
+/* NET_STATE recorder: the net_task cadence test (T21) asserts the P4
+ * is never told "down" while the association is up, and that the 60 s
+ * down-heartbeat resumes after a disconnect. */
+static int s_net_down_reports;
+void bus_server_net_state(bool up, int8_t rssi)
+{
+    (void)rssi;
+    if (!up) {
+        s_net_down_reports++;
+    }
+}
 void ota_engine_config_relay(const char *cfg, size_t len)
 {
     (void)cfg; (void)len;
@@ -404,6 +445,87 @@ static bool todo_find_text(const char *text, clock_todo_t *out)
         }
     }
     return false;
+}
+
+static bool todo_find_id(const char *id, clock_todo_t *out)
+{
+    static clock_todo_t t[CLOCK_TODO_MAX];
+    size_t n = CLOCK_TODO_MAX;
+    clock_row_cache_todo(t, &n);
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(t[i].id, id) == 0) {
+            *out = t[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- T17/T18 helpers: direct-merge fixtures + render oracles --------- */
+
+/* (y-2000)<<9|m<<5|d — the same pack rule the parser enforces. */
+static uint16_t pack_date(int y, int m, int d)
+{
+    return (uint16_t)(((y - 2000) << 9) | (m << 5) | d);
+}
+
+/* Render oracle: how many events the UI would draw for that date
+ * (§12: the reader path ui_calendar uses). */
+static size_t day_events(int y, int m, int d)
+{
+    clock_cal_event_t ev[CLOCK_CAL_EVENTS_MAX];
+    return clock_row_cache_cal_events(pack_date(y, m, d), ev,
+                                      CLOCK_CAL_EVENTS_MAX);
+}
+
+/* "cal:{yyyymmdd}" for base date + add days (mktime normalizes the
+ * rollover — the T17 window crosses New Year on purpose, proving the
+ * yyyymmdd-as-integer compare is monotone across it). */
+static void day_id(char *out, size_t cap, int y, int m, int d, int add)
+{
+    struct tm t = { 0 };
+    t.tm_year = y - 1900;
+    t.tm_mon = m - 1;
+    t.tm_mday = d + add;
+    t.tm_isdst = -1;
+    mktime(&t);
+    snprintf(out, cap, "cal:%04d%02d%02d",
+             t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+}
+
+/* A minimal one-event bucket whose event date IS the bucket day (so
+ * day_events() is the render oracle for it). */
+static clock_cal_bucket_t mk_bucket(const char *id, const char *title)
+{
+    clock_cal_bucket_t b;
+    memset(&b, 0, sizeof(b));
+    snprintf(b.id, sizeof(b.id), "%s", id);
+    int y, m, d;
+    sscanf(id + 4, "%4d%2d%2d", &y, &m, &d);
+    b.count = 1;
+    b.events[0].date_packed = pack_date(y, m, d);
+    snprintf(b.events[0].id, sizeof(b.events[0].id),
+             "d:direct000-0000-4000-8000-%010u",
+             (unsigned)b.events[0].date_packed);
+    b.events[0].hh = 8;
+    b.events[0].mm = 0;
+    snprintf(b.events[0].title, sizeof(b.events[0].title), "%s", title);
+    b.events[0].priority = 0;
+    return b;
+}
+
+/* A todo row for direct clock_row_cache_todo_merge calls. */
+static clock_todo_t mk_todo(const char *id, const char *text, bool done,
+                           uint32_t done_at)
+{
+    clock_todo_t t;
+    memset(&t, 0, sizeof(t));
+    snprintf(t.id, sizeof(t.id), "%s", id);
+    snprintf(t.text, sizeof(t.text), "%s", text);
+    t.done = done;
+    t.done_at = done_at;
+    t.pri = 0;
+    return t;
 }
 
 /* ---- working-set builders ----------------------------------------------- */
@@ -614,10 +736,11 @@ int main(void)
         size_t got = sync_rows();
         check(got == 99, "T3 re-sync walks all rows again");
         /* frame math: 97 plain rows + 3 + 2 chunk frames for the two
-         * oversized buckets */
-        check(s_wire_frames == 97 + 3 + 2,
+         * oversized buckets + 1 session marker (count==0, §7 live-set
+         * reset — every complete manifest walk leads with one) */
+        check(s_wire_frames == 97 + 3 + 2 + 1,
               "T9 oversized rows chunked (3+2 frames), all others plain "
-              "(efficiency law)");
+              "+ 1 session marker (efficiency law)");
         wire_drain(-1);
         check(s_applied_rows == 99, "T3 re-sync applies 99 rows again");
         check(alarm_count() == 12 && bucket_count() == 23 &&
@@ -797,8 +920,9 @@ int main(void)
         check(chunks == 3, "T10 fixture: the gap-test bucket is 3 chunks");
 
         (void)run_sync_working_set();
-        check(s_wire_frames == 3, "T10 3 chunk frames captured");
-        wire_drain(1);   /* lose the middle frame */
+        /* wire: [session marker, chunk0, chunk1, chunk2] */
+        check(s_wire_frames == 4, "T10 marker + 3 chunk frames captured");
+        wire_drain(2);   /* lose the middle CHUNK (index 2 after the marker) */
         check(s_applied_rows == 0 && !bucket_find("cal:20261231", &(clock_cal_bucket_t){0}),
               "T10 a lost middle chunk drops the row (no splice)");
         /* a fresh full burst recovers cleanly */
@@ -810,7 +934,9 @@ int main(void)
         /* replayed chunk 0 mid-row restarts and still completes */
         (void)run_sync_working_set();
         {
-            /* split the 3 captured frames, replay frame 0 twice */
+            /* split the 3 captured CHUNK frames apart, replay frame 0
+             * twice (the session marker frame is not a chunk and is
+             * left out of the replay) */
             static uint8_t f0[2048], f1[2048], f2[2048];
             size_t l0 = 0, l1 = 0, l2 = 0, off = 0;
             int idx = 0;
@@ -818,17 +944,23 @@ int main(void)
                 bus_frame_t f;
                 int used = bus_frame_parse(s_wire + off, s_wire_len - off, &f);
                 assert(used > 0);
-                size_t dst = idx == 0 ? l0 : idx == 1 ? l1 : l2;
-                uint8_t *d = idx == 0 ? f0 : idx == 1 ? f1 : f2;
-                memcpy(d + dst, s_wire + off, (size_t)used);
-                if (idx == 0) { l0 += (size_t)used; }
-                if (idx == 1) { l1 += (size_t)used; }
-                if (idx == 2) { l2 += (size_t)used; }
+                uint16_t cnt = f.len >= 2
+                    ? (uint16_t)(f.body[0] | ((uint16_t)f.body[1] << 8))
+                    : 0;
+                if (f.type == BUS_T_ROWS_BATCH && (cnt & BUS_ROWS_CHUNK_FLAG)) {
+                    assert(idx < 3);
+                    size_t dst = idx == 0 ? l0 : idx == 1 ? l1 : l2;
+                    uint8_t *d = idx == 0 ? f0 : idx == 1 ? f1 : f2;
+                    memcpy(d + dst, s_wire + off, (size_t)used);
+                    if (idx == 0) { l0 += (size_t)used; }
+                    if (idx == 1) { l1 += (size_t)used; }
+                    if (idx == 2) { l2 += (size_t)used; }
+                    idx++;
+                }
                 off += (size_t)used;
-                idx++;
             }
             s_wire_len = 0;
-            check(idx == 3, "T11 fixture: 3 separate frames");
+            check(idx == 3, "T11 fixture: 3 separate chunk frames");
             /* order: f0, f1, f0(replay), f1, f2 — a mid-burst replay
              * of chunk 0 RESTARTS the row per the v5.7 rule (bus_proto.h:
              * "a chunk at chunk_off==0 (re)starts the row"), so the
@@ -968,11 +1100,15 @@ int main(void)
             /* Phase 1 — sync the GOOD bucket (v2) and let it land in
              * the cache. Phase 2 — the SAME row id arrives again as a
              * malformed rewrite (v3): fetched, decrypted, parse-FAILED
-             * -> dropped whole -> the good v2 must survive. (One sync
-             * cannot carry both: the fake server is path-keyed, so it
-             * holds exactly ONE envelope per id — which is also the
-             * real §9 server shape: one envelope per id, rewritten by
-             * ver.) */
+             * -> dropped whole. v5.8 §7 live-set semantics: the rewrite
+             * session's marker CLEARED the cache first, and the bad row
+             * never re-populates it, so the honest end state is the
+             * bucket being ABSENT (the server's current row IS the bad
+             * blob — the old merge-only "good version survives" is
+             * superseded by mirror-the-manifest). (One sync cannot
+             * carry both: the fake server is path-keyed, so it holds
+             * exactly ONE envelope per id — which is also the real §9
+             * server shape: one envelope per id, rewritten by ver.) */
             rows_reset();
             caches_reset();
             s_applied_rows = 0;
@@ -989,17 +1125,22 @@ int main(void)
             (void)run_sync_working_set();
             wire_drain(-1);
             clock_cal_bucket_t b;
-            int survived = bucket_find("cal:20261215", &b) && b.count == 1 &&
-                           strcmp(b.events[0].title, "Good") == 0;
+            /* the load-bearing invariant: the malformed variant must
+             * NEVER land in the cache. The deterministic end state
+             * under the session marker is "absent". */
+            int absent = !bucket_find("cal:20261215", &b);
+            int poisoned = !absent && b.count == 1 &&
+                           strcmp(b.events[0].title, "X") == 0;
             /* the good sync applied the row; the malformed rewrite
              * must never apply — assert both invariants directly */
-            if (!survived || s_applied_rows < 1) {
+            if (poisoned || !absent || s_applied_rows < 1) {
                 printf("  poison via: %s\n", bad[i].name);
                 all_bad_dropped = 0;
             }
         }
         check(all_bad_dropped,
-              "T13 malformed bucket variants dropped, good version survives");
+              "T13 malformed bucket variants dropped whole — the cache "
+              "mirrors the manifest (absent), never the bad blob");
 
         /* unknown fields (incl. braces inside a string value) parse */
         rows_reset();
@@ -1115,7 +1256,8 @@ int main(void)
         check(defaults_ok && full_ok && todo_count() == 2,
               "T14 todo matrix: defaults, full row, missing-text rejected");
 
-        /* cap 64: a 65th DISTINCT todo is refused */
+        /* cap 64: a 65th DISTINCT todo — all 64 cached rows are OPEN,
+         * so nothing is rolled off to evict: still refused */
         rows_reset();
         for (int i = 0; i < 65; i++) {
             snprintf(id, sizeof(id), "todo:efefefef-0000-4000-8000-%012d", i);
@@ -1125,9 +1267,14 @@ int main(void)
         manifest_build(0);
         (void)run_sync_working_set();
         wire_drain(-1);
-        check(todo_count() == 64, "T14 todo cache capped at 64 (§13)");
+        check(todo_count() == 64 && !todo_find_text("C 64", &(clock_todo_t){0}),
+              "T14 todo cache capped at 64 (§13) — no rolled-off row to "
+              "evict, the 65th OPEN id is refused");
 
-        /* cap 23: a 24th DISTINCT bucket is refused */
+        /* cap 23: a 24th DISTINCT bucket-day — the window slid, so the
+         * oldest cached bucket is the one the rotation DELETEd
+         * server-side: evict it, keep the newest 23 (was: flat refusal
+         * — the frozen-calendar P0) */
         rows_reset();
         caches_reset();
         for (int d = 1; d <= 24; d++) {
@@ -1141,7 +1288,11 @@ int main(void)
         manifest_build(0);
         (void)run_sync_working_set();
         wire_drain(-1);
-        check(bucket_count() == 23, "T14 cal cache capped at 23 buckets (§12)");
+        check(bucket_count() == 23 &&
+              !bucket_find("cal:20270101", &(clock_cal_bucket_t){0}) &&
+              bucket_find("cal:20270124", &(clock_cal_bucket_t){0}),
+              "T14 cal cache capped at 23 (§12) — the slide evicts the "
+              "oldest bucket and keeps the NEWEST window");
     }
 
     /* ============ T15: last_fired survives a row refresh =============== */
@@ -1175,6 +1326,485 @@ int main(void)
             }
         }
         check(kept, "T15 last_fired survives a row refresh (§11 merge)");
+    }
+
+    /* ============ T16: §7 live-set — DELETE stops rendering ========== */
+    {
+        banner("T16 manifest live-set (§7): DELETE + rotation");
+        rows_reset();
+        caches_reset();
+        s_applied_rows = 0;
+        char id[80], pt[256];
+        /* 23 buckets [2026-12-01 .. 2026-12-23] + 5 todos, all live */
+        for (int d = 1; d <= 23; d++) {
+            snprintf(id, sizeof(id), "cal:202612%02d", d);
+            snprintf(pt, sizeof(pt),
+                     "{\"events\":[{\"id\":\"d:11111111-0000-4000-8000-%08d\","
+                     "\"date\":\"2026-12-%02d\",\"hh\":7,\"mm\":30,"
+                     "\"title\":\"Live %d\",\"priority\":1}]}", d, d, d);
+            row_add(id, 1, 1, pt);
+        }
+        for (int i = 0; i < 5; i++) {
+            snprintf(id, sizeof(id), "todo:22222222-0000-4000-8000-%08d", i);
+            snprintf(pt, sizeof(pt), "{\"text\":\"T16 todo %d\",\"done\":false}", i);
+            row_add(id, 1, 1, pt);
+        }
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(bucket_count() == 23 && todo_count() == 5,
+              "T16 fixture: 23 buckets + 5 todos live");
+        check(bucket_find("cal:20261201", &(clock_cal_bucket_t){0}) &&
+              day_events(2026, 12, 1) == 1,
+              "T16 fixture: oldest bucket cached and renders");
+
+        /* next day: the server DELETEs cal:20261201 (rotation) and
+         * todo 1 (rolled off), rotates in cal:20261224 */
+        rows_reset();
+        for (int d = 2; d <= 23; d++) {
+            snprintf(id, sizeof(id), "cal:202612%02d", d);
+            snprintf(pt, sizeof(pt),
+                     "{\"events\":[{\"id\":\"d:11111111-0000-4000-8000-%08d\","
+                     "\"date\":\"2026-12-%02d\",\"hh\":7,\"mm\":30,"
+                     "\"title\":\"Live %d\",\"priority\":1}]}", d, d, d);
+            row_add(id, 1, 1, pt);
+        }
+        snprintf(pt, sizeof(pt),
+                 "{\"events\":[{\"id\":\"d:11111111-0000-4000-8000-00000024\","
+                 "\"date\":\"2026-12-24\",\"hh\":9,\"mm\":0,"
+                 "\"title\":\"New day\",\"priority\":1}]}");
+        row_add("cal:20261224", 1, 1, pt);
+        for (int i = 0; i < 5; i++) {
+            if (i == 1) {
+                continue;   /* rolled off (DELETEd server-side) */
+            }
+            snprintf(id, sizeof(id), "todo:22222222-0000-4000-8000-%08d", i);
+            snprintf(pt, sizeof(pt), "{\"text\":\"T16 todo %d\",\"done\":false}", i);
+            row_add(id, 1, 1, pt);
+        }
+        manifest_build(0);
+        (void)run_sync_working_set();
+        /* the marker leads every sync burst — prove the wire shape */
+        {
+            bus_frame_t f;
+            int used = bus_frame_parse(s_wire, s_wire_len, &f);
+            assert(used > 0);
+            check(f.type == BUS_T_ROWS_BATCH && f.len == 2 &&
+                  f.body[0] == 0 && f.body[1] == 0,
+                  "T16 the §7 session marker (count==0, 2-byte body) "
+                  "leads the sync burst");
+        }
+        wire_drain(-1);
+        check(!bucket_find("cal:20261201", &(clock_cal_bucket_t){0}) &&
+              day_events(2026, 12, 1) == 0,
+              "T16 DELETEd bucket removed from cache AND stops rendering (§7)");
+        check(bucket_find("cal:20261224", &(clock_cal_bucket_t){0}) &&
+              bucket_count() == 23,
+              "T16 the rotation's new bucket caches — no 'cache full' "
+              "refusal (§12 slide)");
+        check(!todo_find_text("T16 todo 1", &(clock_todo_t){0}) &&
+              todo_count() == 4,
+              "T16 rolled-off (DELETEd) todo removed from cache (§13)");
+        clock_cal_bucket_t nb;
+        check(bucket_find("cal:20261224", &nb) && nb.count == 1 &&
+              strcmp(nb.events[0].title, "New day") == 0,
+              "T16 the new bucket's content is intact");
+    }
+
+    /* ============ T17: §12 window slide WITHOUT the marker ============ */
+    {
+        banner("T17 cal window slide at cap (direct merge, no marker)");
+        caches_reset();
+        char bid[16];
+        clock_cal_bucket_t b;
+        /* today = 2026-12-21; the honest window [today-1 .. today+21]
+         * crosses New Year — the yyyymmdd compare must stay monotone */
+        for (int d = -1; d <= 21; d++) {
+            day_id(bid, sizeof(bid), 2026, 12, 21, d);
+            b = mk_bucket(bid, "win");
+            clock_row_cache_cal_merge(&b);
+        }
+        check(bucket_count() == 23,
+              "T17 fixture: the 23-bucket window cached (today-1..today+21)");
+        /* slide 1: rotation DELETEs today-1, adds today+22 */
+        day_id(bid, sizeof(bid), 2026, 12, 21, 22);
+        b = mk_bucket(bid, "new22");
+        clock_row_cache_cal_merge(&b);
+        check(bucket_count() == 23,
+              "T17 slide keeps the cache at 23 (no refusal — the P0 fix)");
+        char old1[16], old2[16];
+        day_id(old1, sizeof(old1), 2026, 12, 21, -1);
+        day_id(old2, sizeof(old2), 2026, 12, 21, 0);
+        check(!bucket_find(old1, &(clock_cal_bucket_t){0}) &&
+              bucket_find(bid, &(clock_cal_bucket_t){0}),
+              "T17 oldest out-of-window bucket evicted, new in-window "
+              "bucket accepted");
+        /* slide 2 */
+        day_id(bid, sizeof(bid), 2026, 12, 21, 23);
+        b = mk_bucket(bid, "new23");
+        clock_row_cache_cal_merge(&b);
+        check(bucket_count() == 23 && !bucket_find(old2, &(clock_cal_bucket_t){0}) &&
+              bucket_find(bid, &(clock_cal_bucket_t){0}),
+              "T17 second slide evicts the next-oldest, keeps the newest");
+        /* the render contract survives both slides: today+7 exact */
+        check(day_events(2026, 12, 28) == 1,
+              "T17 today+7 still renders exactly after two slides (§12)");
+        /* an out-of-window OLD arrival (long-DELETEd day) is refused */
+        day_id(bid, sizeof(bid), 2026, 12, 21, -10);
+        b = mk_bucket(bid, "ghost");
+        clock_row_cache_cal_merge(&b);
+        check(!bucket_find(bid, &(clock_cal_bucket_t){0}) &&
+              bucket_count() == 23,
+              "T17 a long-DELETEd (out-of-window) bucket is still refused");
+        /* re-delivery of an EXISTING id merges (replace, no growth) */
+        day_id(bid, sizeof(bid), 2026, 12, 21, 5);
+        b = mk_bucket(bid, "updated");
+        clock_row_cache_cal_merge(&b);
+        {
+            clock_cal_bucket_t b;
+            check(bucket_count() == 23 && bucket_find(bid, &b) &&
+                  b.count == 1 && strcmp(b.events[0].title, "updated") == 0,
+                  "T17 an existing id still merges by id (replace, no growth)");
+        }
+    }
+
+    /* ============ T18: §13 roll-off eviction at cap 64 ================ */
+    {
+        banner("T18 todo roll-off eviction at cap (direct merge)");
+        caches_reset();
+        char id[48];
+        clock_todo_t td;
+        /* 60 open + 4 done with staggered done_at */
+        for (int i = 0; i < 60; i++) {
+            snprintf(id, sizeof(id), "todo:op000000-0000-4000-8000-%08d", i);
+            td = mk_todo(id, "open", false, 0);
+            clock_row_cache_todo_merge(&td);
+        }
+        for (int k = 0; k < 4; k++) {
+            snprintf(id, sizeof(id), "todo:dn000000-0000-4000-8000-%08d", k);
+            clock_todo_t dn = mk_todo(id, "done", true, (uint32_t)(100u + 100u * k));
+            clock_row_cache_todo_merge(&dn);
+        }
+        check(todo_count() == 64, "T18 fixture: 64 todos (60 open + 4 done)");
+        /* a NEW id at cap evicts the done todo with the SMALLEST
+         * done_at — the most rolled-off row (§13) */
+        clock_todo_t n1 = mk_todo("todo:new00000-0000-4000-8000-00000001",
+                                  "newcomer", false, 0);
+        clock_row_cache_todo_merge(&n1);
+        {
+            clock_todo_t t;
+            check(todo_count() == 64 &&
+                  !todo_find_id("todo:dn000000-0000-4000-8000-00000000", &t) &&
+                  todo_find_id("todo:dn000000-0000-4000-8000-00000001", &t) &&
+                  todo_find_id("todo:dn000000-0000-4000-8000-00000003", &t) &&
+                  todo_find_id("todo:new00000-0000-4000-8000-00000001", &t),
+                  "T18 the oldest rolled-off todo is evicted for the new id "
+                  "(§13) — newer completions survive");
+        }
+        /* the remaining done rows evict in done_at order */
+        clock_todo_t n2 = mk_todo("todo:new00000-0000-4000-8000-00000002", "n2", false, 0);
+        clock_todo_t n3 = mk_todo("todo:new00000-0000-4000-8000-00000003", "n3", false, 0);
+        clock_todo_t n4 = mk_todo("todo:new00000-0000-4000-8000-00000004", "n4", false, 0);
+        clock_row_cache_todo_merge(&n2);
+        clock_row_cache_todo_merge(&n3);
+        clock_row_cache_todo_merge(&n4);
+        check(todo_count() == 64 &&
+              !todo_find_id("todo:dn000000-0000-4000-8000-00000001", &(clock_todo_t){0}) &&
+              !todo_find_id("todo:dn000000-0000-4000-8000-00000002", &(clock_todo_t){0}) &&
+              !todo_find_id("todo:dn000000-0000-4000-8000-00000003", &(clock_todo_t){0}),
+              "T18 further new ids evict the remaining done rows in "
+              "done_at order");
+        /* all 64 now OPEN: nothing rolled off to evict -> refused */
+        clock_todo_t n5 = mk_todo("todo:new00000-0000-4000-8000-00000005",
+                                  "n5", false, 0);
+        clock_row_cache_todo_merge(&n5);
+        check(todo_count() == 64 &&
+              !todo_find_id("todo:new00000-0000-4000-8000-00000005", &(clock_todo_t){0}),
+              "T18 at cap with all rows OPEN there is nothing rolled off "
+              "to evict — the new id is refused (no live row dropped)");
+    }
+
+    /* ============ T19: §5 unknown-field numbers ======================= */
+    {
+        banner("T19 unknown-field JSON numbers (skip_value, §5)");
+        rows_reset();
+        caches_reset();
+        s_applied_rows = 0;
+        char id[80];
+        snprintf(id, sizeof(id), "todo:33333333-0000-4000-8000-%08d", 1);
+        row_add(id, 1, 1, "{\"text\":\"F1\",\"zz\":1.5}");
+        snprintf(id, sizeof(id), "todo:33333333-0000-4000-8000-%08d", 2);
+        row_add(id, 1, 1, "{\"text\":\"F2\",\"zz\":2e3}");
+        snprintf(id, sizeof(id), "todo:33333333-0000-4000-8000-%08d", 3);
+        row_add(id, 1, 1, "{\"text\":\"F3\",\"zz\":-1.5E-3}");
+        snprintf(id, sizeof(id), "todo:33333333-0000-4000-8000-%08d", 4);
+        row_add(id, 1, 1,
+                "{\"text\":\"F4\",\"zz\":[1.5,{\"w\":[2e3,-0.5E+2]}]}");
+        snprintf(id, sizeof(id), "todo:33333333-0000-4000-8000-%08d", 5);
+        row_add(id, 1, 1, "{\"zz\":1.5,\"text\":\"F5\",\"done\":false}");
+        snprintf(id, sizeof(id), "todo:33333333-0000-4000-8000-%08d", 6);
+        row_add(id, 1, 1,
+                "{\"text\":\"F6\",\"huge\":123456789012345678901234567890}");
+        snprintf(id, sizeof(id), "todo:33333333-0000-4000-8000-%08d", 7);
+        row_add(id, 1, 1, "{\"text\":\"F7\",\"neg\":-42}");
+        /* the same bug class on the other two parsers */
+        row_add("alm:33333333-0000-4000-8000-000000000001", 1, 1,
+                "{\"kind\":\"weekly\",\"days\":1,\"hh\":6,\"mm\":0,"
+                "\"label\":\"A\",\"enabled\":true,\"meta\":0.5}");
+        row_add("cal:20261218", 1, 1,
+                "{\"events\":[{\"id\":\"d:33333333-0000-4000-8000-000000000002\","
+                "\"date\":\"2026-12-18\",\"hh\":8,\"mm\":0,\"title\":\"C\","
+                "\"priority\":2,\"w\":2e-2}]}");
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        {
+            clock_todo_t t;
+            check(todo_count() == 7 &&
+                  todo_find_text("F1", &t) && todo_find_text("F2", &t) &&
+                  todo_find_text("F3", &t) && todo_find_text("F4", &t) &&
+                  todo_find_text("F5", &t) && todo_find_text("F6", &t) &&
+                  todo_find_text("F7", &t),
+                  "T19 unknown fields with 1.5 / 2e3 / -1.5E-3 / nested "
+                  "floats ingest (§5; was: whole row dropped)");
+        }
+        check(alarm_count() == 1 &&
+              bucket_find("cal:20261218", &(clock_cal_bucket_t){0}),
+              "T19 the alarm and cal parsers take the same fixed skip "
+              "(unknown float fields ignored)");
+
+        /* strictness preserved: malformed numbers still drop the row */
+        rows_reset();
+        caches_reset();
+        s_applied_rows = 0;
+        snprintf(id, sizeof(id), "todo:4444aaaa-0000-4000-8000-%08d", 1);
+        row_add(id, 1, 1, "{\"text\":\"OK\",\"done\":false}");
+        snprintf(id, sizeof(id), "todo:4444aaaa-0000-4000-8000-%08d", 2);
+        row_add(id, 1, 1, "{\"text\":\"P\",\"pri\":1.5}");      /* known field */
+        snprintf(id, sizeof(id), "todo:4444aaaa-0000-4000-8000-%08d", 3);
+        row_add(id, 1, 1, "{\"text\":\"Q\",\"zz\":1.}");        /* dangling dot */
+        snprintf(id, sizeof(id), "todo:4444aaaa-0000-4000-8000-%08d", 4);
+        row_add(id, 1, 1, "{\"text\":\"R\",\"zz\":1e}");        /* dangling exp */
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(todo_count() == 1 && todo_find_text("OK", &(clock_todo_t){0}),
+              "T19 float in a KNOWN field and malformed number tokens "
+              "still drop the row (§5 strict)");
+    }
+
+    /* ============ T20: done_at full u32 round-trip (P2-1) ============= */
+    {
+        banner("T20 done_at u32 fidelity");
+        rows_reset();
+        caches_reset();
+        s_applied_rows = 0;
+        char id[80], pt[128];
+        snprintf(id, sizeof(id), "todo:5555aaaa-0000-4000-8000-%08d", 1);
+        snprintf(pt, sizeof(pt),
+                 "{\"text\":\"Max\",\"done\":true,\"done_at\":4294967295,"
+                 "\"pri\":1}");
+        row_add(id, 1, 1, pt);
+        snprintf(id, sizeof(id), "todo:5555aaaa-0000-4000-8000-%08d", 2);
+        snprintf(pt, sizeof(pt),
+                 "{\"text\":\"Over2e9\",\"done\":true,\"done_at\":2000000001,"
+                 "\"pri\":1}");
+        row_add(id, 1, 1, pt);
+        snprintf(id, sizeof(id), "todo:5555aaaa-0000-4000-8000-%08d", 3);
+        snprintf(pt, sizeof(pt),
+                 "{\"text\":\"TooBig\",\"done\":true,\"done_at\":4294967296,"
+                 "\"pri\":1}");
+        row_add(id, 1, 1, pt);
+        snprintf(id, sizeof(id), "todo:5555aaaa-0000-4000-8000-%08d", 4);
+        snprintf(pt, sizeof(pt),
+                 "{\"text\":\"Neg\",\"done\":true,\"done_at\":-5,\"pri\":1}");
+        row_add(id, 1, 1, pt);
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        clock_todo_t t;
+        check(todo_find_text("Max", &t) && t.done_at == 4294967295u,
+              "T20 done_at 4294967295 round-trips EXACT (was: saturated "
+              "to 2000000000)");
+        check(todo_find_text("Over2e9", &t) && t.done_at == 2000000001u,
+              "T20 done_at 2000000001 round-trips exact (past the old "
+              "read_int saturation)");
+        check(!todo_find_text("TooBig", &(clock_todo_t){0}) &&
+              !todo_find_text("Neg", &(clock_todo_t){0}) && todo_count() == 2,
+              "T20 done_at above u32 / negative still rejected (§5 strict)");
+    }
+
+    /* ============ T21: net_task cadence on a virtual clock ============ */
+    {
+        banner("T21 net_task: association, 300 s cadence, SNTP duty");
+        rows_reset();
+        caches_reset();
+        s_applied_rows = 0;
+        row_add("todo:55555555-0000-4000-8000-000000000001", 1, 1,
+                "{\"text\":\"Cadence\",\"done\":false}");
+        manifest_build(0);
+        fake_http_clear();
+        for (int i = 0; i < s_rown; i++) {
+            char path[96];
+            row_path(path, sizeof(path), s_rows[i].id);
+            fake_http_serve(path, 200, s_rows[i].env, strlen(s_rows[i].env));
+        }
+        fake_http_serve("/rows", 200, s_manifest, s_manifest_len);
+        fake_http_serve("/config", 200, "{\"ep\":1}", strlen("{\"ep\":1}"));
+
+        fake_time_enable();
+        fake_sntp_init_calls = 0;
+        fake_sntp_stop_calls = 0;
+        fake_delay_calls = 0;
+        s_net_down_reports = 0;
+        check(net_client_start() == ESP_OK,
+              "T21 fixture: net client started (event group up)");
+        /* association: the got-IP handler sets the bit */
+        xEventGroupSetBits(s_events, WIFI_CONNECTED_BIT);
+        net_task_step();
+        wire_drain(-1);
+        check(fake_http_get_count("/config") == 1 &&
+              fake_http_get_count("/rows") == 1,
+              "T21 first online pass: /config (§3) + the sync");
+        check(todo_count() == 1,
+              "T21 the session's row reached the cache");
+        check(fake_sntp_init_calls == 1,
+              "T21 fresh boot: the weekly SNTP duty runs on the FIRST "
+              "online pass (never-synced sentinel)");
+        check(fake_delay_calls == 1 &&
+              fake_last_delay_ticks == NET_SYNC_PERIOD_S * 1000 &&
+              fake_time_now_us() == 300000000u,
+              "T21 the pass ends in the 300 s sync delay");
+
+        /* 300 s later, SAME association: the wait must not have eaten
+         * the bit (the P1-2 regression — pre-fix this timed out after
+         * 60 s, reported net down, and never synced again) */
+        net_task_step();
+        wire_drain(-1);
+        check(fake_http_get_count("/config") == 2 &&
+              fake_http_get_count("/rows") == 2,
+              "T21 the 300 s sync cadence holds across the association "
+              "lifetime");
+        check(s_net_down_reports == 0,
+              "T21 no NET_STATE(down) reported while associated (the old "
+              "loop said 'net down' every 60 s)");
+        check(fake_sntp_init_calls == 1,
+              "T21 within 7 days the SNTP duty does not re-run");
+        check(todo_count() == 1,
+              "T21 re-sync is idempotent (replace-by-id, live-set)");
+        check(fake_time_now_us() == 600000000u,
+              "T21 the second pass also paced itself at 300 s");
+
+        /* a virtual week passes mid-association */
+        fake_time_advance_ms(7u * 24u * 3600u * 1000u);
+        net_task_step();
+        wire_drain(-1);
+        check(fake_sntp_init_calls == 2,
+              "T21 the weekly SNTP duty re-runs on the 300 s cadence "
+              "(§11 'when online'), not once per association");
+
+        /* dissociation: the handler clears the bit + reports down */
+        wifi_event(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
+        check(s_net_down_reports == 1,
+              "T21 STA_DISCONNECTED reports down and clears the "
+              "association bit");
+        uint64_t t_before = fake_time_now_us();
+        net_task_step();
+        check(fake_http_get_count("/config") == 3,
+              "T21 no further sync while down");
+        check(s_net_down_reports == 2,
+              "T21 the 60 s down-heartbeat reports net down");
+        check(fake_time_now_us() - t_before == 60000000u,
+              "T21 the down wait timed out after exactly 60 s");
+    }
+
+    /* ============ T22: §10 replay predicate (wrap-safe) =============== */
+    {
+        banner("T22 ws stale-drop predicate (wrap-safe, §10)");
+        uint32_t now = 4000000000u;   /* near the u32 wrap */
+        check(ws_replay_ok(now - 60, now) == 1,
+              "T22 in-window OLD ts passes");
+        check(ws_replay_ok(now + 60, now) == 1,
+              "T22 in-window FUTURE ts passes (P4 clock ahead of the "
+              "engine — the old now-ts compare underflowed here)");
+        check(ws_replay_ok(now - (WS_REPLAY_WINDOW_S + 1), now) == 0,
+              "T22 stale ts (queued through an outage) is out of window");
+        check(ws_replay_ok(now + (WS_REPLAY_WINDOW_S + 1), now) == 0,
+              "T22 far-future ts is out of window too");
+        /* document the old broken expression against the fixed one */
+        check(now - (now + 60) > WS_REPLAY_WINDOW_S,
+              "T22 the OLD `now - ts > window` underflowed for a future "
+              "ts (wrap -> ~4.29e9)");
+        {
+            uint32_t ts = now + 60;
+            check(!(ts && !ws_replay_ok(ts, now)),
+                  "T22 the fixed ws_send_event rule SENDS an in-window "
+                  "future event");
+        }
+        {
+            uint32_t ts = now - (WS_REPLAY_WINDOW_S + 1);
+            check(ts && !ws_replay_ok(ts, now),
+                  "T22 the fixed ws_send_event rule still drops a stale "
+                  "event");
+        }
+        /* a real sealed frame with a future in-window ts round-trips
+         * through the actual crypto pipeline */
+        {
+            const char *evpt =
+                "{\"event\":\"ring\","
+                "\"alm\":\"alm:44444444-0000-4000-8000-000000000001\","
+                "\"date\":\"2026-12-21\",\"occ\":\"0123456789abcdef\"}";
+            uint8_t frame[5 + 12 + 256 + 16];
+            size_t n = ws_frame_build(WS_KIND_EVENT, now + 60,
+                                      (const uint8_t *)evpt, strlen(evpt),
+                                      frame, sizeof(frame));
+            check(n > 0, "T22 fixture: future-ts ring event sealed");
+            ws_frame_t out;
+            check(n > 0 && ws_frame_parse(frame, n, &out) == 0 &&
+                  out.ts == now + 60 && ws_replay_ok(out.ts, now) == 1,
+                  "T22 a future-ts event round-trips and passes the "
+                  "wrap-safe window (the §10 nudge is not lost)");
+        }
+    }
+
+    /* ============ T23: PENDING deviation doc (audit P2-2) ============= */
+    {
+        banner("T23 pending: §6 64-char ids still refused (cap 63)");
+        rows_reset();
+        caches_reset();
+        s_applied_rows = 0;
+        row_add("todo:66666666-0000-4000-8000-000000000001", 1, 1,
+                "{\"text\":\"Legal\",\"done\":false}");
+        /* a §6-legal 64-char id: charset [a-z0-9:-], 1..64 chars —
+         * built char-by-char so the length cannot drift */
+        char id64[80];
+        memcpy(id64, "todo:", 5);
+        memset(id64 + 5, 'b', 64 - 5);
+        id64[64] = 0;
+        assert(strlen(id64) == 64);
+        /* hand-serve: the manifest lists BOTH rows; the 64-char
+         * envelope is served at its own path so a fetch would succeed
+         * if it were attempted — proving the walk SKIPS it. */
+        char mf[512];
+        int m = snprintf(mf, sizeof(mf),
+                         "{\"rows\":[{\"id\":\"%s\",\"ver\":1,\"ep\":1},"
+                         "{\"id\":\"%s\",\"ver\":1,\"ep\":1}]}",
+                         s_rows[0].id, id64);
+        fake_http_clear();
+        char p0[96];
+        row_path(p0, sizeof(p0), s_rows[0].id);
+        fake_http_serve(p0, 200, s_rows[0].env, strlen(s_rows[0].env));
+        char p64[96];
+        snprintf(p64, sizeof(p64), "/rows/%s", id64);
+        fake_http_serve(p64, 200, "{\"never\":\"fetched\"}", 18);
+        fake_http_serve("/rows", 200, mf, (size_t)m);
+        size_t got = sync_rows();
+        wire_drain(-1);
+        check(got == 1 && fake_http_get_count(p64) == 0 && todo_count() == 1,
+              "T23 PENDING (audit P2-2, documented): a §6-legal 64-char "
+              "id is still skipped at the manifest walk — the 63 cap "
+              "spans manifest_id_ok/row_id_ok/BUS_ROW_ID_MAX and the P4 "
+              "id buffers; flip this check when that chain is fixed");
     }
 
     printf("\n%d checks, %d failures\n", s_checks, s_fails);

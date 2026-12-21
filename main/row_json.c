@@ -12,10 +12,11 @@
  *
  * Also owns rows_batch_apply() — the P4's ROWS_BATCH ingest (plain
  * multi-row bodies §18.3 + v5.7 chunked single-row transport,
- * bus_proto.h) — because it is the row-ingest unit: bus bodies in,
- * row cache out. Living here (not bus_client.c) lets the host selftest
- * (scripts/net_selftest) compile the exact firmware ingest path with
- * no LVGL/UART shims.
+ * bus_proto.h, + the v5.8 count==0 session marker that resets the
+ * §12/§13 caches to the manifest's live set, §7) — because it is the
+ * row-ingest unit: bus bodies in, row cache out. Living here (not
+ * bus_client.c) lets the host selftest (scripts/net_selftest)
+ * compile the exact firmware ingest path with no LVGL/UART shims.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -140,6 +141,74 @@ static bool read_int(scan_t *sc, long *out)
     return true;
 }
 
+/* Full-range u32 reader (§13 done_at is u32: legal values run to
+ * 4294967295). read_int saturates at 2e9 to keep its 32-bit `long'
+ * accumulation from wrapping on small-field inputs — which silently
+ * corrupted large done_at values (4294967295 became 2000000000,
+ * session-27 audit P2-1). This reader accumulates in uint32_t with an
+ * overflow check and REJECTS anything above 0xFFFFFFFF as malformed
+ * (§5 strict) instead of saturating. */
+static bool read_u32(scan_t *sc, uint32_t *out)
+{
+    skip_ws(sc);
+    if (sc->i < sc->n && sc->s[sc->i] == '-') {
+        return false;   /* u32 per §13: negatives are malformed */
+    }
+    if (sc->i >= sc->n || sc->s[sc->i] < '0' || sc->s[sc->i] > '9') {
+        return false;
+    }
+    uint32_t v = 0;
+    while (sc->i < sc->n && sc->s[sc->i] >= '0' && sc->s[sc->i] <= '9') {
+        uint32_t d = (uint32_t)(sc->s[sc->i] - '0');
+        if (v > (0xFFFFFFFFu - d) / 10u) {
+            return false;   /* above u32: malformed, not saturated */
+        }
+        v = v * 10u + d;
+        sc->i++;
+    }
+    *out = v;
+    return true;
+}
+
+/* Consume ONE complete JSON number token: the integer digits, an
+ * optional fraction ".digits", and an optional exponent "[eE][+-]
+ * digits" — all in one bounded scan (no value is accumulated). */
+static bool read_number_token(scan_t *sc)
+{
+    skip_ws(sc);
+    if (sc->i < sc->n && (sc->s[sc->i] == '-' || sc->s[sc->i] == '+')) {
+        sc->i++;
+    }
+    if (sc->i >= sc->n || sc->s[sc->i] < '0' || sc->s[sc->i] > '9') {
+        return false;
+    }
+    while (sc->i < sc->n && sc->s[sc->i] >= '0' && sc->s[sc->i] <= '9') {
+        sc->i++;
+    }
+    if (sc->i < sc->n && sc->s[sc->i] == '.') {
+        sc->i++;
+        if (sc->i >= sc->n || sc->s[sc->i] < '0' || sc->s[sc->i] > '9') {
+            return false;   /* "." with no digits is malformed JSON */
+        }
+        while (sc->i < sc->n && sc->s[sc->i] >= '0' && sc->s[sc->i] <= '9') {
+            sc->i++;
+        }
+    }
+    if (sc->i < sc->n && (sc->s[sc->i] == 'e' || sc->s[sc->i] == 'E')) {
+        sc->i++;
+        if (sc->i < sc->n && (sc->s[sc->i] == '+' || sc->s[sc->i] == '-')) {
+            sc->i++;
+        }
+        if (sc->i >= sc->n || sc->s[sc->i] < '0' || sc->s[sc->i] > '9') {
+            return false;   /* "1e" with no digits is malformed JSON */
+        }
+        while (sc->i < sc->n && sc->s[sc->i] >= '0' && sc->s[sc->i] <= '9') {
+            sc->i++;
+        }
+    }
+    return true;
+}
+
 /* returns: 0 = false, 1 = true, -1 = not a bool */
 static int read_bool(scan_t *sc)
 {
@@ -170,7 +239,7 @@ static bool read_null(scan_t *sc)
 /* §5 forward compat: skip ONE unknown field value — string (escape
  * aware), object/array (string-aware depth count so braces inside
  * quoted strings cannot corrupt it), true/false/null literal, or a
- * number. Returns false only on unknown non-literal garbage.
+ * NUMBER. Returns false only on unknown non-literal garbage.
  *
  * PEEK at the string's opening quote instead of eating it: read_str's
  * contract is a stream sitting ON the quote (it consumes the quote,
@@ -180,7 +249,16 @@ static bool read_null(scan_t *sc)
  * any unknown field with a string value then failed the whole row
  * (for an empty string it swallowed the closing quote and desynced
  * the scan even further), dropping every row a future writer grows a
- * string field on, against §5 "unspecified fields are ignored". */
+ * string field on, against §5 "unspecified fields are ignored"
+ * (fixed in e77951a).
+ *
+ * Numbers have the SAME failure class and the matching fix: read_int
+ * consumes only [+-]?digits and stops at '.'/'e', so an unknown field
+ * carrying 1.5, 2e3 or -1.5E-3 left the scan mid-token — the field
+ * loop then expected ',' or '}' and found the leftover fraction or
+ * exponent, dropping the whole row (session-27 audit P1-1). skip_value
+ * now consumes the COMPLETE number token (integer part, optional
+ * fraction, optional exponent) via read_number_token. */
 static bool skip_value(scan_t *sc)
 {
     skip_ws(sc);
@@ -220,8 +298,7 @@ static bool skip_value(scan_t *sc)
         match_lit(sc, "null")) {
         return true;         /* literals consumed */
     }
-    long v;
-    return read_int(sc, &v);
+    return read_number_token(sc);
 }
 
 /* "YYYY-MM-DD" -> date_packed, with range validation (y 2000..2127,
@@ -535,11 +612,12 @@ static bool parse_todo(scan_t *sc, clock_todo_t *t)
             t->done = b == 1;
         } else if (strcmp(key, "done_at") == 0) {
             if (!read_null(sc)) {
-                long v;
-                if (!read_int(sc, &v) || v < 0) {
-                    return false;   /* §5: u32|null — negatives are malformed */
+                /* full u32 range (§13): read_u32 rejects negatives and
+                 * values above 0xFFFFFFFF instead of saturating them
+                 * down to 2e9 like read_int did (audit P2-1) */
+                if (!read_u32(sc, &t->done_at)) {
+                    return false;   /* §5: u32|null — malformed value */
                 }
-                t->done_at = (uint32_t)v;
             }
         } else if (strcmp(key, "pri") == 0) {
             long p;
@@ -643,13 +721,36 @@ bool rows_batch_apply(const uint8_t *body, uint16_t len)
      * v5.7: count with BUS_ROWS_CHUNK_FLAG set is ONE CHUNK of a
      * single oversized row (bus_proto.h) — reassembled. Returns true
      * iff at least one COMPLETE row was applied, so the caller
-     * refreshes dependent UI once per row, not once per chunk. */
+     * refreshes dependent UI once per row, not once per chunk.
+     *
+     * v5.8 session marker: a plain body of EXACTLY 2 bytes (count ==
+     * 0) is the "sync session begins" signal the engine emits once per
+     * COMPLETE manifest walk (after its §7 completeness gate). The
+     * manifest IS the live set, so the P4's §12/§13 caches start the
+     * session empty and re-populate from the rows that follow — a row
+     * the server DELETEd (§9) is absent from the manifest and
+     * therefore stops rendering (§7 live-set semantics; session-27
+     * audit P0). Wire-compatible with older P4s: a count of 0 simply
+     * applies no rows there. Any other count-0 body is not the
+     * marker (hostile or truncated) and stays a no-op. */
     if (len < 2) {
         return false;
     }
     uint16_t count = body[0] | ((uint16_t)body[1] << 8);
     if (count & BUS_ROWS_CHUNK_FLAG) {
         return rows_chunk_apply(body, len);
+    }
+    if (count == 0) {
+        if (len == 2) {
+            clock_row_cache_session_begin();
+            /* a reassembly left pending by the PREVIOUS session is
+             * void: its remaining chunks never arrive (the engine
+             * bursts one row's chunks back-to-back; a gap meant the
+             * session ended). The row re-bursts from chunk 0 if it is
+             * still live in the new manifest. */
+            s_reasm.active = false;
+        }
+        return false;
     }
     bool applied = false;
     size_t off = 2;

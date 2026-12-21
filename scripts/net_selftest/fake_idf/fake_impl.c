@@ -19,6 +19,7 @@
 #include "esp_netif.h"
 #include "mbedtls/base64.h"
 #include "lwip/apps/sntp.h"
+#include "fake_time.h"
 
 /* ---- compat: IDF's strlcpy (glibc has none) --------------------------- */
 size_t strlcpy(char *dst, const char *src, size_t size)
@@ -30,6 +31,37 @@ size_t strlcpy(char *dst, const char *src, size_t size)
         dst[n] = 0;
     }
     return sl;
+}
+
+/* ---- virtual time (net_task loop test; see fake_time.h) ---------------- */
+static bool g_vtime;
+static uint64_t g_vtime_us;
+uint32_t fake_delay_calls;
+uint32_t fake_last_delay_ticks;
+
+void fake_time_enable(void)
+{
+    g_vtime = true;
+}
+void fake_time_advance_ms(uint32_t ms)
+{
+    if (g_vtime) {
+        g_vtime_us += (uint64_t)ms * 1000u;
+    }
+}
+uint64_t fake_time_now_us(void)
+{
+    return g_vtime ? g_vtime_us : 0;
+}
+
+int64_t esp_timer_get_time(void)
+{
+    if (g_vtime) {
+        return (int64_t)g_vtime_us;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
 }
 
 /* ---- mutexes ------------------------------------------------------------ */
@@ -72,10 +104,33 @@ EventBits_t xEventGroupSetBits(EventGroupHandle_t g, EventBits_t bits)
     pthread_mutex_unlock(&g->m);
     return b;
 }
+void xEventGroupClearBits(EventGroupHandle_t g, EventBits_t bits)
+{
+    pthread_mutex_lock(&g->m);
+    g->bits &= ~bits;
+    pthread_mutex_unlock(&g->m);
+}
 EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits,
                                 BaseType_t clear_on_exit, BaseType_t wait_all,
                                 TickType_t ticks)
 {
+    if (g_vtime) {
+        /* virtual time: never block for real. A hit returns at once;
+         * a miss consumes the timeout on the virtual clock and returns
+         * 0 (the net_task down-heartbeat path). */
+        pthread_mutex_lock(&g->m);
+        EventBits_t hit = g->bits & bits;
+        if (hit && (!wait_all || hit == bits)) {
+            if (clear_on_exit) {
+                g->bits &= ~bits;
+            }
+            pthread_mutex_unlock(&g->m);
+            return hit;
+        }
+        pthread_mutex_unlock(&g->m);
+        g_vtime_us += (uint64_t)ticks * 1000u;
+        return 0;
+    }
     TickType_t waited = 0;
     for (;;) {
         pthread_mutex_lock(&g->m);
@@ -96,7 +151,8 @@ EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits,
     }
 }
 
-/* ---- tasks (never created by this selftest; symbols must exist) -------- */
+/* ---- tasks (net_selftest steps net_task_step() directly; the create
+ * shim only has to satisfy the linker for net_client_start) ------------ */
 BaseType_t xTaskCreate(void (*fn)(void *), const char *name, int stack,
                        void *arg, UBaseType_t prio, TaskHandle_t *h)
 {
@@ -107,7 +163,16 @@ BaseType_t xTaskCreate(void (*fn)(void *), const char *name, int stack,
     return pdPASS;   /* pretend; nothing reads the handle */
 }
 void vTaskDelete(TaskHandle_t h) { (void)h; }
-void vTaskDelay(TickType_t ticks) { (void)ticks; }
+void vTaskDelay(TickType_t ticks)
+{
+    if (g_vtime) {
+        fake_delay_calls++;
+        fake_last_delay_ticks = (uint32_t)ticks;
+        g_vtime_us += (uint64_t)ticks * 1000u;   /* time passes, no sleep */
+        return;
+    }
+    (void)ticks;
+}
 
 /* ---- deterministic rand ------------------------------------------------ */
 static uint32_t g_seed = 0x1234ABCD;
@@ -145,8 +210,12 @@ esp_err_t esp_event_handler_register(esp_event_base_t base, int32_t id,
 }
 esp_err_t esp_netif_init(void) { return ESP_OK; }
 void esp_netif_create_default_wifi_sta(void) {}
-void sntp_stop(void) {}
-void sntp_init(void) {}
+/* SNTP stubs COUNT calls: the net_task weekly-duty test observes the
+ * duty without any real server. */
+int fake_sntp_init_calls;
+int fake_sntp_stop_calls;
+void sntp_stop(void) { fake_sntp_stop_calls++; }
+void sntp_init(void) { fake_sntp_init_calls++; }
 void sntp_setservername(unsigned int idx, const char *server)
 {
     (void)idx; (void)server;

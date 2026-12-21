@@ -28,6 +28,7 @@ SRC=("$REPO/main/net_rows.c"
      "$REPO/main/bus_proto.c"
      "$REPO/main/row_json.c"
      "$REPO/main/clock_app.c"
+     "$REPO/main/ws_frame.c"
      "$SELF/fake_idf/fake_impl.c"
      "$SELF/fake_idf/esp_http_client.c"
      "$SELF/net_selftest.c")

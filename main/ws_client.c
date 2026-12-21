@@ -295,9 +295,17 @@ static void ws_send_event(const char *event, const char *alm, const char *date,
     if (now < WS_TIME_FLOOR_S) {
         return;   /* unsynced clock: frames would fail the peer window */
     }
-    if (ts && now - ts > WS_REPLAY_WINDOW_S) {
-        ESP_LOGI(TAG, "drop stale %s event for %s (queued through an outage)",
-                 event, alm);
+    /* Wrap-safe §10 window check (ws_replay_ok, the same predicate
+     * the RX path uses): the old `now - ts > WS_REPLAY_WINDOW_S`
+     * underflowed when the P4's GPS-PPS clock ran AHEAD of the
+     * engine's SNTP time (ts > now wrapped the u32 difference to
+     * ~4.29e9 and dropped every event from that alarm). Now an event
+     * is dropped only when its ts is outside the ±120 s window in
+     * EITHER direction — exactly what the ui's RX replay check would
+     * accept (session-27 audit P2-3). */
+    if (ts && !ws_replay_ok(ts, now)) {
+        ESP_LOGI(TAG, "drop out-of-window %s event for %s (queued through "
+                 "an outage)", event, alm);
         return;   /* queued while down: the ui would reject it anyway */
     }
     char occ[17];

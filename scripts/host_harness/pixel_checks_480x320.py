@@ -112,12 +112,16 @@ def main():
         return 1
     names = [os.path.basename(p) for p in ppms]
 
-    # (1) canvas size + non-blank on every page (statusbar is 512x128)
+    # (1) canvas size + non-blank on every page (statusbar is 512x128:
+    #     PPM shape is (height, width) = (128, 512) — the axis order of
+    #     the original `(512, 128)` want was flipped, so the statusbar
+    #     page could never pass; never caught because render-s3hw
+    #     segfaulted (F1) from the day this script landed)
     size_ok = True
     nonblank_ok = True
     for n in names:
         img = read_ppm(os.path.join(d, n))
-        want = (512, 128) if n == "snap_statusbar.ppm" else (CANVAS_H, CANVAS_W)
+        want = (128, 512) if n == "snap_statusbar.ppm" else (CANVAS_H, CANVAS_W)
         if img.shape[:2] != want:
             size_ok = False
         if int(ink(img).sum()) < 50:
@@ -157,17 +161,27 @@ def main():
               f"y {y0}..{y1} (h={y1 - y0 + 1}) of {CANVAS_W}x{CANVAS_H}")
 
     # (3) ACTIVE face: whole-ink bbox (chips included) clears the edges
+    #     — nothing is cut at a screen edge. "Ink" here must be
+    #     BRIGHT ink (text/buttons), not the raw any-nonzero mask: the
+    #     themed screen surface (#131318, sums to 56) legitimately
+    #     shows through at the wallpaper object's rounded corners —
+    #     a look pinned by the 800x480 goldens themselves (golden
+    #     snap_active corners are exactly that surface color), so it
+    #     is design, not clipping. A clipping bug would cut the TIME
+    #     text, chip text or buttons — all bright (>= 100 channel
+    #     sum); the near-black corner surface stays background.
     act = read_ppm(os.path.join(d, "snap_active.ppm"))
-    am = ink(act)
+    am = act.sum(axis=2) > 100
     ys, xs = np.where(am)
-    ok = (int(xs.min()) >= INK_MARGIN
-          and int(xs.max()) <= CANVAS_W - 1 - INK_MARGIN
-          and int(ys.min()) >= INK_MARGIN
-          and int(ys.max()) <= CANVAS_H - 1 - INK_MARGIN)
+    ok = bool(xs.size) and (int(xs.min()) >= INK_MARGIN
+                            and int(xs.max()) <= CANVAS_W - 1 - INK_MARGIN
+                            and int(ys.min()) >= INK_MARGIN
+                            and int(ys.max()) <= CANVAS_H - 1 - INK_MARGIN)
     check(ok, "active face: no ink touches a canvas edge "
           f"(>= {INK_MARGIN}px clear — nothing cut off)",
-          f"ink bbox x {int(xs.min())}..{int(xs.max())}, "
-          f"y {int(ys.min())}..{int(ys.max())}")
+          f"bright-ink bbox x {int(xs.min())}..{int(xs.max())}, "
+          f"y {int(ys.min())}..{int(ys.max())} of {CANVAS_W}x{CANVAS_H} "
+          f"({int(am.sum())} bright px; near-black theme corners excluded)")
 
     # (4) statusbar visible: 3 text lines -> ink in each of 3 bands
     sb = read_ppm(os.path.join(d, "snap_statusbar.ppm"))

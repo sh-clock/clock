@@ -60,11 +60,18 @@ size_t clock_row_cache_cal_events(uint16_t date_packed,
 /* §12/§13 ingest: replace-or-append ONE bucket/todo by row id, in
  * place under the cache lock (row_json.c calls these per decrypted
  * row; the whole-cache _replace variants are too stack-hungry for the
- * bus rx task at cal/todo sizes). */
+ * bus rx task at cal/todo sizes). At cap the merges evict: the oldest
+ * cached bucket for a newer bucket-day (§12 slide) / the rolled-off
+ * done todo (§13), instead of refusing. */
 void clock_row_cache_cal_merge(const clock_cal_bucket_t *bucket);
 void clock_row_cache_todo(clock_todo_t *out, size_t *count_io);
 void clock_row_cache_todo_replace(const clock_todo_t *todos, size_t count);
 void clock_row_cache_todo_merge(const clock_todo_t *todo);
+/* §7 live-set reset for ONE sync session (rows_batch_apply calls it on
+ * the engine's session marker): cal/todo caches start the session empty
+ * and re-populate from the walk's rows, so rows absent from the
+ * complete manifest stop rendering. Alarms are NOT cleared (L4/NVS). */
+void clock_row_cache_session_begin(void);
 
 void clock_settings_load(clock_settings_t *out);
 void clock_settings_store(const clock_settings_t *in);

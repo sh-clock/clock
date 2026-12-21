@@ -49,9 +49,16 @@ static EventGroupHandle_t s_events;
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id,
                        void *data)
 {
+    (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();   /* IDF does not auto-connect the station */
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        /* The bit mirrors the ASSOCIATION state (got-IP sets it,
+         * disconnect clears it) — net_task's wait never clears it
+         * itself, so the 300 s sync cadence holds for the whole
+         * association lifetime instead of collapsing to one sync per
+         * got-IP event (session-27 audit P1-2). */
+        xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT);
         bus_server_net_state(false, INT8_MIN);
         esp_wifi_connect();   // auto-reconnect, net loop applies backoff
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -374,6 +381,22 @@ static size_t sync_rows(void)
         return 0;
     }
 
+    /* PASS 1.5 — §7 live-set marker: the completeness gate above just
+     * proved this manifest IS the full live set, so tell the P4 a
+     * fresh reader session begins NOW. The marker is a plain
+     * ROWS_BATCH with count == 0 (body exactly 2 bytes): the P4
+     * clears its §12/§13 caches (rows_batch_apply ->
+     * clock_row_cache_session_begin) and the rows fetched below
+     * re-populate them — a row the server DELETEd (§9 rotation /
+     * roll-off) is absent here and therefore stops rendering.
+     * Wire-compatible with older P4s (a count of 0 applies no rows).
+     * NOT sent when the gate fails: a truncated/oversized manifest
+     * must leave the previous session's cache untouched. */
+    {
+        uint8_t marker[2] = { 0, 0 };
+        bus_server_rows_batch(marker, sizeof(marker));
+    }
+
     /* PASS 2 — walk the row objects and fetch each one's envelope. */
     size_t p = lb_i + 1;
     size_t fetched = 0, skipped = 0;
@@ -450,50 +473,78 @@ void net_client_set_radios(bool on)
 
 #define NET_SYNC_PERIOD_S 300   /* 5 min cadence: no 30s request storm */
 
+/* One pass of the net loop. Factored out of net_task (and out of the
+ * `while (1)` shell) so the host selftest — which links this file as a
+ * single TU and cannot run a FreeRTOS task — can step the loop with a
+ * VIRTUAL clock (scripts/net_selftest: association -> sync -> 300 s ->
+ * sync again, the P1-2 cadence regression).
+ *
+ * WIFI_CONNECTED_BIT is a LEVEL, not a one-shot: the wait does NOT
+ * clear it on exit (pdFALSE), got-IP sets it and STA_DISCONNECTED
+ * clears it. The old pdTRUE clear-on-exit consumed the bit on the
+ * first pass, so every later wait timed out after 60 s, reported
+ * NET_STATE(down) to the P4 while actually associated, and /config +
+ * sync_rows + the weekly SNTP duty only ever ran again on a NEW
+ * got-IP — once per association instead of the 300 s cadence
+ * (session-27 audit P1-2). With the bit held, the wait returns
+ * immediately while associated (the 300 s vTaskDelay below paces the
+ * cadence) and the 60 s timeout is the true-down heartbeat. */
+static void net_task_step(void)
+{
+    static int backoff_s = 30;
+    EventBits_t bits = xEventGroupWaitBits(s_events, WIFI_CONNECTED_BIT,
+                                           pdFALSE, pdTRUE,
+                                           pdMS_TO_TICKS(60000));
+    if (!(bits & WIFI_CONNECTED_BIT)) {
+        bus_server_net_state(false, INT8_MIN);   /* still down: 60 s heartbeat */
+        return;
+    }
+    /* Connected: refresh /config (every sync session, §3). */
+    static char cfg[2048];
+    size_t clen = 0;
+    if (net_get("/config", cfg, sizeof(cfg) - 1, &clen) == ESP_OK) {
+        extern void net_config_ingest(const char *cfg, size_t len);
+        net_config_ingest(cfg, clen);
+        /* v5.4: the same /config body may carry OTA material
+         * ("otapub" hex key from the phone app, "ota_ver" offer);
+         * ota_engine.c relays it to the P4 over the bus. */
+        extern void ota_engine_config_relay(const char *cfg, size_t len);
+        ota_engine_config_relay(cfg, clen);
+    } else {
+        /* backoff with jitter (30 -> 600s) */
+        int jitter = esp_random() % 30;
+        int wait = backoff_s + jitter;
+        vTaskDelay(pdMS_TO_TICKS(wait * 1000));
+        backoff_s = backoff_s * 2 > 600 ? 600 : backoff_s * 2;
+        return;
+    }
+    backoff_s = 30;   // reset on success
+
+    sync_rows();
+
+    /* SNTP weekly duty (engine clock hygiene for TLS + WS ts). -1
+     * means "never synced": a fresh boot syncs on its FIRST online
+     * pass (TLS cert validation needs sane time immediately), then
+     * the duty re-runs only when the last sync is over 7 days old —
+     * checked on every 300 s pass, not once per association. */
+    static int64_t s_last_sntp_us = -1;
+    int64_t now_us = esp_timer_get_time();
+    if (s_last_sntp_us < 0 ||
+        now_us - s_last_sntp_us > 7LL * 24 * 3600 * 1000000LL) {
+        s_last_sntp_us = now_us;
+        sntp_stop();
+        sntp_setservername(0, "pool.ntp.org");
+        sntp_init();
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(NET_SYNC_PERIOD_S * 1000));
+}
+
 static void net_task(void *arg)
 {
-    int backoff_s = 30;
+    (void)arg;
     while (1) {
-        EventBits_t bits = xEventGroupWaitBits(s_events, WIFI_CONNECTED_BIT,
-                                                pdTRUE, pdTRUE,
-                                                pdMS_TO_TICKS(60000));
-        if (!(bits & WIFI_CONNECTED_BIT)) {
-            bus_server_net_state(false, INT8_MIN);
-            continue;
-        }
-        /* Connected: refresh /config (every sync session, §3). */
-        static char cfg[2048];
-        size_t clen = 0;
-        if (net_get("/config", cfg, sizeof(cfg) - 1, &clen) == ESP_OK) {
-            extern void net_config_ingest(const char *cfg, size_t len);
-            net_config_ingest(cfg, clen);
-            /* v5.4: the same /config body may carry OTA material
-             * ("otapub" hex key from the phone app, "ota_ver" offer);
-             * ota_engine.c relays it to the P4 over the bus. */
-            extern void ota_engine_config_relay(const char *cfg, size_t len);
-            ota_engine_config_relay(cfg, clen);
-        } else {
-            /* backoff with jitter (30 -> 600s) */
-            int jitter = esp_random() % 30;
-            int wait = backoff_s + jitter;
-            vTaskDelay(pdMS_TO_TICKS(wait * 1000));
-            backoff_s = backoff_s * 2 > 600 ? 600 : backoff_s * 2;
-            continue;
-        }
-        backoff_s = 30;   // reset on success
-
-        sync_rows();
-
-        /* SNTP once per week (engine clock hygiene for TLS + WS ts). */
-        static int64_t s_last_sntp_us;
-        if (esp_timer_get_time() - s_last_sntp_us > 7LL * 24 * 3600 * 1000000LL) {
-            s_last_sntp_us = esp_timer_get_time();
-            sntp_stop();
-            sntp_setservername(0, "pool.ntp.org");
-            sntp_init();
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(NET_SYNC_PERIOD_S * 1000));
+        net_task_step();
     }
 }
 

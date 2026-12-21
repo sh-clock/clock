@@ -21,8 +21,13 @@ Checks (pixel level, this script):
   2. NO FAKE DATA on the face: the classic-layout chip column
      (x 660..788, y 8..208 — the top-right sensor chips) DIFFERS
      between baseline and fault renders (the live "618ppm"-style
-     values are replaced by "----"), and still contains ink in the
-     fault render (the chips themselves did not disappear);
+     values are replaced by "----"), every one of the four chip rows
+     changed, and the fault render still contains ink in the box
+     (the chips themselves did not disappear). NOTE: this compares
+     the ACTUAL RGB pixels — an ink-mask (any-nonzero) diff is
+     vacuous here because the chip cards' non-black background makes
+     every pixel "ink" in both renders (the original F2 failure was
+     the check, not the product);
   3. statusbar honesty, band-exact: line 1 (page 0 = the GPS line)
      CHANGES between the two statusbar renders (live "GPS:xx% +-ym"
      -> "GPS:---- (disconn)"), while lines 2 and 3 (C61/WIFI and the
@@ -31,8 +36,10 @@ Checks (pixel level, this script):
      fabricated;
   4. the harness log: every fault-assert PASS (zero FAIL lines), the
      "fault assertions: 0 failure(s)" summary, chip texts before the
-     faults carry live values (no "----") and all four chips with the
-     faults read "----", no LAYOUT VIOLATION, and the run completed.
+     faults carry live values (no "----"), all four chips with the
+     faults read "----", all four chips AFTER the faults clear read
+     live values again (no latched "----"), no LAYOUT VIOLATION, and
+     the run completed.
 
 Usage: python3 pixel_checks_faults.py <render_dir> --log <render_log>
 Exit 0 iff all checks pass.
@@ -103,16 +110,30 @@ def main():
 
     # (2) no fake data on the face: the chip column changes baseline ->
     #     fault (values replaced by "----") but keeps rendering
+    #     IMPORTANT: compare the ACTUAL RGB pixels, NOT ink() masks.
+    #     The ink mask (any channel > 0) is degenerate in the chip box:
+    #     the M3 chip cards are filled with the non-black surface
+    #     color (ui_style_chip: bg = palette surface 0x1D1B20), so
+    #     every pixel of the box is "ink" in BOTH renders and an
+    #     ink-mask diff is identically 0 no matter what the chips say
+    #     (the F2 audit failure: the product rendered "----" fine —
+    #     the check itself was vacuous). A true RGB comparison is the
+    #     honest test and catches the text change.
     y0, x0, y1, x1 = CHIP_BOX
-    chip_ok = ink(imgs["snap_faults_baseline.ppm"])[y0:y1, x0:x1]
-    chip_bad = ink(imgs["snap_faults_face.ppm"])[y0:y1, x0:x1]
-    ndiff = int((chip_ok != chip_bad).sum())
+    chip_ok = imgs["snap_faults_baseline.ppm"][y0:y1, x0:x1]
+    chip_bad = imgs["snap_faults_face.ppm"][y0:y1, x0:x1]
+    ndiff = int((chip_ok != chip_bad).any(axis=2).sum())
+    per_row = [int((chip_ok[i * 52:i * 52 + 44] != chip_bad[i * 52:i * 52 + 44])
+                   .any(axis=2).sum()) for i in range(4)]
     check(ndiff >= 200,
           "chip column differs baseline vs fault (live values -> '----')",
-          f"{ndiff} differing px in the chip box")
-    check(int(chip_bad.sum()) >= 200,
+          f"{ndiff} differing px in the chip box (per chip row: {per_row})")
+    check(all(r > 0 for r in per_row),
+          "EVERY chip row changed (all four live values -> '----')",
+          f"per chip row: {per_row}")
+    check(int(ink(imgs["snap_faults_face.ppm"][y0:y1, x0:x1]).sum()) >= 200,
           "chips still render with faults (ink present, not blanked)",
-          f"{int(chip_bad.sum())} ink px")
+          f"{int(ink(imgs['snap_faults_face.ppm'][y0:y1, x0:x1]).sum())} ink px")
 
     # (3) statusbar honesty, band-exact: page 0 (GPS) changes; pages
     #     1-2 (C61/WIFI, ALARM countdown) identical
@@ -146,6 +167,11 @@ def main():
     check(len(after) == 4 and all("----" in ln for ln in after),
           "chips WITH faults: all four honest '----'",
           "; ".join(ln.split('"')[1] if '"' in ln else ln for ln in after))
+    recovered = [ln for ln in log.splitlines()
+                 if ln.startswith("chips after recovery:")]
+    check(len(recovered) == 4 and all("----" not in ln for ln in recovered),
+          "chips AFTER faults cleared: live values again (no latched '----')",
+          "; ".join(ln.split('"')[1] if '"' in ln else ln for ln in recovered))
     check("harness canvas: 800x480 (fault scenario)" in log,
           "log says canvas 800x480 fault scenario")
     check("LAYOUT VIOLATION" not in log

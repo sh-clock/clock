@@ -169,8 +169,8 @@ void clock_row_cache_cal(clock_cal_bucket_t *out, size_t *count_io)
 
 void clock_row_cache_cal_replace(const clock_cal_bucket_t *buckets, size_t count)
 {
-    if (count > 23) {
-        count = 23;
+    if (count > CLOCK_CAL_BUCKETS_MAX) {
+        count = CLOCK_CAL_BUCKETS_MAX;
     }
     xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
     memcpy(g_app.row_cache.cal_buckets, buckets, count * sizeof(clock_cal_bucket_t));
@@ -178,13 +178,42 @@ void clock_row_cache_cal_replace(const clock_cal_bucket_t *buckets, size_t count
     xSemaphoreGive(g_app.row_cache_lock);
 }
 
+/* "cal:{yyyymmdd}" -> the yyyymmdd digits as one integer. yyyymmdd as
+ * a plain number is monotone in the calendar date across month and
+ * year boundaries (20261231 < 20270101), so it orders buckets exactly
+ * like time does. row_json.c's ingest has already validated the full
+ * id shape (cal_bucket_id_ok); this re-check is defensive only. */
+static bool cal_id_date(const char *id, uint32_t *out)
+{
+    if (strlen(id) != 12 || strncmp(id, "cal:", 4) != 0) {
+        return false;
+    }
+    uint32_t v = 0;
+    for (size_t k = 4; k < 12; k++) {
+        if (id[k] < '0' || id[k] > '9') {
+            return false;
+        }
+        v = v * 10u + (uint32_t)(id[k] - '0');
+    }
+    *out = v;
+    return true;
+}
+
 /* §12 ingest merge: replace-or-append ONE bucket by row id (the alarm
  * cache's per-row merge, done in place under the lock — the whole-cache
- * copy-in/copy-out of clock_row_cache_replace would need ~40 KB of
- * stack for 23 buckets, far beyond the 4 KB bus rx task). A 24th
- * distinct bucket is refused with a log: the spec window is exactly 23
- * buckets, so this only ever fires on a misbehaving server (T2: the
- * honest reaction is to not cache it, like an alarm beyond cap 12). */
+ * copy-in/copy-out of clock_row_cache_cal_replace would need ~40 KB of
+ * stack for 23 buckets, far beyond the 4 KB bus rx task).
+ *
+ * At cap (23 distinct ids cached) a NEW bucket-day is no longer
+ * refused: §12's window is a sliding 23 buckets [today-1 .. today+21]
+ * whose rotation DELETEs the oldest bucket and adds a new one EVERY
+ * DAY, so a new-day bucket at cap means the window slid forward —
+ * evict the OLDEST cached bucket (the one the rotation just DELETEd
+ * server-side) and cache the new one. The old refusal froze the
+ * calendar after 23 distinct bucket-days of normal operation
+ * (session-27 audit P0). A bucket NOT newer than the oldest cached
+ * one is out-of-window (a long-DELETEd day re-served by a stale or
+ * hostile server) and is still refused. */
 void clock_row_cache_cal_merge(const clock_cal_bucket_t *bucket)
 {
     xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
@@ -197,12 +226,33 @@ void clock_row_cache_cal_merge(const clock_cal_bucket_t *bucket)
         }
     }
     if (i == n) {
-        if (n < 23) {
+        if (n < CLOCK_CAL_BUCKETS_MAX) {
             g_app.row_cache.cal_buckets[n] = *bucket;
             g_app.row_cache.cal_bucket_count = n + 1;
         } else {
-            ESP_LOGW(TAG, "cal cache full (23) — bucket %s not cached",
-                     bucket->id);
+            /* window slid: evict the lowest-date cached bucket when
+             * the arriving bucket is newer than it */
+            uint32_t in_date, lo_date = 0;
+            size_t lo = 0;
+            bool have_lo = false;
+            for (size_t k = 0; k < n; k++) {
+                uint32_t d;
+                if (cal_id_date(g_app.row_cache.cal_buckets[k].id, &d) &&
+                    (!have_lo || d < lo_date)) {
+                    lo = k;
+                    lo_date = d;
+                    have_lo = true;
+                }
+            }
+            if (have_lo && cal_id_date(bucket->id, &in_date) &&
+                in_date > lo_date) {
+                ESP_LOGI(TAG, "cal cache: %s evicted for %s (§12 slide)",
+                         g_app.row_cache.cal_buckets[lo].id, bucket->id);
+                g_app.row_cache.cal_buckets[lo] = *bucket;
+            } else {
+                ESP_LOGW(TAG, "cal cache full (%d) — out-of-window bucket "
+                         "%s not cached", CLOCK_CAL_BUCKETS_MAX, bucket->id);
+            }
         }
     }
     xSemaphoreGive(g_app.row_cache_lock);
@@ -256,7 +306,19 @@ void clock_row_cache_todo_replace(const clock_todo_t *todos, size_t count)
 
 /* §13 ingest merge: replace-or-append ONE todo by row id (same
  * in-place-under-lock pattern as clock_row_cache_cal_merge — a full
- * 64-todo copy would also be too much stack for the bus rx task). */
+ * 64-todo copy would also be too much stack for the bus rx task).
+ *
+ * At cap (64 distinct ids) a NEW id is no longer flatly refused: §13's
+ * working set is open todos PLUS done ones from the last 7 days, and
+ * the writer rolls the older completed todos OFF via ver-conditioned
+ * DELETE — so a new id arriving at cap evicts the most-rolled-off
+ * CACHED row, the done one with the smallest done_at. If every
+ * cached row is open (an honest writer never exceeds 64 live rows),
+ * nothing is evictable and the new id is refused as before (dropping
+ * a live open todo to make room would be worse than not caching the
+ * newcomer). The old refusal froze the todo list — and kept deleted
+ * rows rendering — after one working-set turnover (session-27 audit
+ * P0). */
 void clock_row_cache_todo_merge(const clock_todo_t *todo)
 {
     xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
@@ -273,9 +335,48 @@ void clock_row_cache_todo_merge(const clock_todo_t *todo)
             g_app.row_cache.todos[n] = *todo;
             g_app.row_cache.todo_count = n + 1;
         } else {
-            ESP_LOGW(TAG, "todo cache full (64) — %s not cached", todo->id);
+            size_t victim = (size_t)-1;
+            uint32_t victim_done_at = 0;
+            for (size_t k = 0; k < n; k++) {
+                const clock_todo_t *t = &g_app.row_cache.todos[k];
+                if (t->done && (victim == (size_t)-1 ||
+                                t->done_at < victim_done_at)) {
+                    victim = k;
+                    victim_done_at = t->done_at;
+                }
+            }
+            if (victim != (size_t)-1) {
+                ESP_LOGI(TAG, "todo cache: rolled-off %s evicted for %s (§13)",
+                         g_app.row_cache.todos[victim].id, todo->id);
+                g_app.row_cache.todos[victim] = *todo;
+            } else {
+                ESP_LOGW(TAG, "todo cache full (%d) — %s not cached (no "
+                         "rolled-off row to evict)", CLOCK_TODO_MAX, todo->id);
+            }
         }
     }
+    xSemaphoreGive(g_app.row_cache_lock);
+}
+
+/* §7 live-set reset: one COMPLETE manifest walk = one reader session.
+ * Called by rows_batch_apply when the engine's session marker arrives
+ * (a plain ROWS_BATCH with count == 0, emitted after the manifest
+ * completeness gate — see net_client.c sync_rows). The §12/§13 caches
+ * start the session EMPTY and re-populate from the rows the walk then
+ * delivers, so a row the server DELETEd (§9 rotation / roll-off) is
+ * absent from the manifest and therefore STOPS RENDERING instead of
+ * lingering until reboot (session-27 audit P0).
+ *
+ * The ALARM cache is deliberately NOT cleared: it is L4-critical
+ * (§18.3 fires from the local plaintext cache with the engine dead or
+ * unpowered; boot is instant from NVS) and its writer keeps it at cap
+ * 12 by evicting the oldest disabled row (§11). Cal/todo are pure
+ * read caches that re-fetch every session. */
+void clock_row_cache_session_begin(void)
+{
+    xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
+    g_app.row_cache.cal_bucket_count = 0;
+    g_app.row_cache.todo_count = 0;
     xSemaphoreGive(g_app.row_cache_lock);
 }
 

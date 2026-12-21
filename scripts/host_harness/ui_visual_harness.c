@@ -73,11 +73,29 @@ extern bool alarm_is_active(void);
 extern void harness_setup_fake_announce(char qr[128], char pass[33]);
 extern bool alarm_opts_load(const char *alm_id, alarm_opts_t *out);
 extern int harness_backlight_pct(void);
+/* fake bus_client §8.5 step-3 confirm (ui_model_fake.c): records the
+ * last MATCH/NO-MATCH answer for the SAS lifecycle proof. */
+extern bool harness_sas_confirm_last(void);
 /* fake sensor-history store (pinned API; ui_model_fake.c) */
 extern void harness_history_gen(void);
 extern void harness_history_empty(void);
 extern void harness_history_no_storage(void);
 extern bool sensor_history_storage_ok(void);
+
+/* ---- generic harness assertion -----------------------------------------
+ * Aggregated into the exit code (like the layout gate). Used by the
+ * golden-run sections whose proofs are C-level (the §8.5 SAS lifecycle
+ * + pool-headroom proof in section 4c-2). */
+static int s_assert_fail;
+
+static void harness_assert_(const char *what, bool ok)
+{
+    printf("assert: %s %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) {
+        s_assert_fail++;
+    }
+}
+#define HARNESS_ASSERT(cond) harness_assert_(#cond, (cond))
 
 static lv_display_t *s_disp;
 /* logical landscape canvas, runtime-settable (argv[2] "WxH"; default
@@ -586,6 +604,19 @@ static void run_fault_scenario(const char *prefix)
                  && sn.gps_fix && sn.ld6003_connected && sn.hr_valid
                  && sensor_hal_probe_i2c_devices());
 
+    /* (8) recovery is bidirectional: one tick after the faults clear,
+     * the chips must show LIVE values again — no latched "----" (the
+     * same find_label path that proved the faulted state; pixel level:
+     * the next baseline-vs-recovered render would be identical again). */
+    ui_clock_face_tick();
+    pump(500);
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *l = find_label_starting(lv_screen_active(), chip_prefix[i]);
+        const char *t = l ? lv_label_get_text(l) : NULL;
+        printf("chips after recovery: [%d] \"%s\"\n", i, t ? t : "(missing)");
+        FAULT_ASSERT(t && !strstr(t, "----"));
+    }
+
     g_host_uptime_us = -1;   /* restore the real monotonic clock */
     printf("fault assertions: %d failure(s)\n", s_fault_fail);
 }
@@ -712,13 +743,18 @@ int main(int argc, char **argv)
      * stops advancing (LVGL clamps at the content end). */
     {
         lv_obj_t *pan = settings_panel();
-        /* Scroll step from the LIVE viewport height (lv_obj_get_height
-         * = the panel's content area): 420 px on the classic 800x480
-         * card (444 px viewport — the exact old hardcoded value, so the
-         * goldens stay byte-identical), proportionally less on a
-         * smaller canvas (e.g. 480x320) so no section is ever skipped
-         * between two pages. */
-        int step = lv_obj_get_height(pan) - 24;
+        /* Scroll step from the LIVE content viewport: content height
+         * (panel box minus its padding) minus a 12 px overlap so no
+         * section is ever skipped between two pages. On the classic
+         * 800x480 card: 460 - 8 - 20 = 432 px viewport - 12 = 420 —
+         * the exact old hardcoded value, so the goldens stay
+         * byte-identical (the session-26 "canvas-aware" rewrite used
+         * `lv_obj_get_height(pan) - 24` = 436: lv_obj_get_height is
+         * the OUTER box (460), so p2 scrolled 16 px past the golden
+         * viewport — caught now that the F1 segfault no longer hides
+         * the gate). Proportionally less on a smaller canvas (e.g.
+         * 480x320) for the same no-skip guarantee. */
+        int step = lv_obj_get_content_height(pan) - 12;
         if (step < 40) {
             step = 40;
         }
@@ -873,6 +909,93 @@ int main(int argc, char **argv)
             write_ppm(path);
             mem_page_end("settings_qr");
         }
+    }
+
+    /* ---- 4c-2) §8.5 step-3 SAS lifecycle + pool-headroom proof -----
+     * The SAS comparison surface is LAZY (session-28 pool fix for the
+     * F1 exhaustion): the label + MATCH/NO-MATCH buttons must NOT
+     * exist until the engine relays digits, must be DELETED (not
+     * hidden) once answered, and the settings screen must leave the
+     * 64 KB pool with >=3000 B free — the eager always-resident
+     * surface left free=48 B here and the golden gate then SEGV'd in
+     * lv_flex.c:463 (children_repos dereferenced the NULL grow_dsc a
+     * failed lv_realloc returns). All steps use the real §8.5 calls
+     * (the same ones setup_channel.c's bus-rx path makes); the state
+     * is restored afterwards so every later settings golden page is
+     * unaffected. */
+    {
+        lv_mem_monitor_t mm;
+        lv_mem_monitor(&mm);
+        size_t free_before = mm.free_size;
+        printf("pool after settings init: free=%u biggest_free=%u "
+               "(gate: >=3000 free)\n",
+               (unsigned)mm.free_size, (unsigned)mm.free_biggest_size);
+        HARNESS_ASSERT(mm.free_size >= 3000);
+
+        /* (a) digits arrive: the surface is built lazily, visible. */
+        ui_settings_setup_sas("123456");
+        pump(200);
+        lv_obj_t *sas = find_label_starting(lv_screen_active(),
+                                             "Pairing code:");
+        HARNESS_ASSERT(sas != NULL
+                       && strcmp(lv_label_get_text(sas),
+                                 "Pairing code: 123456") == 0);
+        HARNESS_ASSERT(sas != NULL
+                       && !lv_obj_has_flag(sas, LV_OBJ_FLAG_HIDDEN));
+        lv_mem_monitor(&mm);
+        printf("pool with SAS surface live: free=%u biggest_free=%u "
+               "(~2.4 KB transient; steady-state biggest_free with all "
+               "screens is ~2 KB — the S3 wallpaper transform's 4800 B "
+               "fits only at boot/face-only moments, as at the "
+               "session-22 baseline this fix restores)\n",
+               (unsigned)mm.free_size, (unsigned)mm.free_biggest_size);
+        /* window floor: the pending-SAS pool must still service
+         * small allocations (label text, flex relayout) — a second
+         * accidental build or a ballooned surface drops this below
+         * the floor. */
+        HARNESS_ASSERT(mm.free_size >= 1500
+                       && mm.free_biggest_size >= 1024);
+
+        /* (b) MATCH via a REAL button event (the same CLICKED
+         * dispatch the touch indev performs): the confirm reaches
+         * bus_client with the answer TRUE (the old wiring inverted
+         * the buttons — MATCH reported a mismatch) and the surface
+         * is deleted, not hidden. */
+        lv_obj_t *btns[8];
+        int nb = collect_class(lv_screen_active(), &lv_button_class,
+                               btns, 8, 0);
+        lv_obj_t *match = NULL;
+        for (int i = 0; i < nb && !match; i++) {
+            lv_obj_t *fc = lv_obj_get_child(btns[i], 0);
+            if (fc && lv_obj_check_type(fc, &lv_label_class)
+                && strcmp(lv_label_get_text(fc), "MATCH") == 0) {
+                match = btns[i];
+            }
+        }
+        HARNESS_ASSERT(match != NULL);
+        if (match) {
+            lv_obj_send_event(match, LV_EVENT_CLICKED, NULL);
+            pump(100);
+        }
+        HARNESS_ASSERT(harness_sas_confirm_last());
+        HARNESS_ASSERT(find_label_starting(lv_screen_active(),
+                                           "Pairing code:") == NULL);
+        lv_mem_monitor(&mm);
+        printf("pool after SAS teardown (deleted): free=%u "
+               "biggest_free=%u\n",
+               (unsigned)mm.free_size, (unsigned)mm.free_biggest_size);
+        /* the lazy surface must be FULLY transient: teardown gives
+         * every byte back (no permanent residency — the F1 defect). */
+        HARNESS_ASSERT(mm.free_size >= free_before);
+
+        /* (c) restore the unpaired announce state (state 1) so the
+         * later settings goldens are pixel-unaffected. */
+        char qr2[128], pass2[33];
+        harness_setup_fake_announce(qr2, pass2);
+        ui_settings_setup_update(1, qr2, pass2);
+        pump(100);
+        HARNESS_ASSERT(find_label_starting(lv_screen_active(),
+                                            "Pairing code:") == NULL);
     }
 #endif
 
@@ -1088,8 +1211,9 @@ int main(int argc, char **argv)
 
     printf("layout gate: %d page(s) checked, %d violation(s)\n",
            s_layout_gated_pages, s_layout_violations);
+    printf("assert gate: %d failure(s)\n", s_assert_fail);
     printf("VISUAL HARNESS COMPLETE\n");
     printf("LVGL heap: peak ever used %zu of %zu bytes (%.1f%%)\n",
            s_peak_global, (size_t)65536, 100.0 * (double)s_peak_global / 65536.0);
-    return s_layout_violations ? 1 : 0;
+    return (s_layout_violations || s_assert_fail) ? 1 : 0;
 }
