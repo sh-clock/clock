@@ -20,3 +20,5 @@ download_visual/
 build-*/
 __pycache__/
 scripts/host_harness/ui_visual_harness
+scripts/host_harness/ui_visual_harness_asan
+scripts/host_harness/core
