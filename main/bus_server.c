@@ -141,13 +141,39 @@ static void handle_frame(const bus_frame_t *f)
         }
         break;
     case BUS_T_SAS_CONFIRM:
+        /* §8.5 step 3: the user compared the digits (SAS_SHOW) on the
+         * clock display and the CLI and answered. ok=1 arms the
+         * sealed-payload phase; ok=0 tears the session down with a
+         * fresh ephemeral. */
+        if (f->len >= 1) {
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+            setup_channel_on_confirm(!!f->body[0]);
+#else
+            ESP_LOGW(TAG, "SAS_CONFIRM ignored (CLOCK_SETUP_CHANNEL off)");
+#endif
+        }
+        break;
+    case BUS_T_SETUP_SEALED:
+        /* §8.5 step 4: the CLI's sealed {"aes1","auth_clock"} blob
+         * (AES-256-GCM under K_setup, AAD "setup"), relayed OPAQUELY by
+         * the P4 — it holds no key that could open it. A failed GCM
+         * tag / malformed payload / wrong state is dropped inside,
+         * never acknowledged. */
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+        setup_channel_on_sealed(f->body, f->len);
+#else
+        ESP_LOGW(TAG, "SETUP_SEALED ignored (CLOCK_SETUP_CHANNEL off)");
+#endif
+        break;
     case BUS_T_ROWS_ACK:
-        ESP_LOGI(TAG, "frame type %02x received (handled in ota/setup pass)",
-                 f->type);
+        /* Reserved §18.4 sketch slot: no engine consumer exists (rows
+         * are fire-and-forget; the P4's cache is its own authority). */
+        ESP_LOGI(TAG, "ROWS_ACK received (no consumer)");
         break;
     case BUS_T_SETUP_REQUEST:
-        /* v5.2 setup channel: X25519 + HKDF + HMAC verify; a failed MAC
-         * is dropped inside, never acknowledged. */
+        /* §8.5 step 1: the CLI's EPHEMERAL X25519 public, relayed by
+         * the P4 as a courier — the engine derives K_setup + the SAS
+         * digits and relays them to the display. */
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
         setup_channel_on_request(f->body, f->len);
 #else
@@ -280,6 +306,16 @@ void bus_server_rows_batch(const uint8_t *body, uint16_t len)
 void bus_server_setup_announce(const bus_setup_announce_t *a)
 {
     send_frame(BUS_T_SETUP_ANNOUNCE, (const uint8_t *)a, sizeof(*a));
+}
+
+/* §8.5 step 3 (split clock): relay the engine's SAS digits to the P4
+ * display. Body = 6 ASCII digits + NUL (7 bytes). The digits are
+ * public BY DESIGN — they are shown to the user for comparison; NO key
+ * material (K_setup/AES1/AUTH_CLOCK) ever rides this or any frame the
+ * engine sends (audited by the §8.5 host selftest). */
+void bus_server_sas_show(const char digits[7])
+{
+    send_frame(BUS_T_SAS_SHOW, (const uint8_t *)digits, 7);
 }
 
 void bus_server_ota_key(const bus_ota_key_t *k)

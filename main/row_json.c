@@ -10,6 +10,13 @@
  *          "mm":M,"title":"text","priority":u8}]}
  *   todo: {"text":"...","done":bool,"done_at":u32|null,"pri":u8}
  *
+ * Also owns rows_batch_apply() — the P4's ROWS_BATCH ingest (plain
+ * multi-row bodies §18.3 + v5.7 chunked single-row transport,
+ * bus_proto.h) — because it is the row-ingest unit: bus bodies in,
+ * row cache out. Living here (not bus_client.c) lets the host selftest
+ * (scripts/net_selftest) compile the exact firmware ingest path with
+ * no LVGL/UART shims.
+ *
  * SPDX-License-Identifier: GPL-3.0
  */
 
@@ -21,6 +28,7 @@
 #include "clock_model.h"
 #include "clock_app.h"
 #include "row_json.h"
+#include "bus_proto.h"
 
 static const char *TAG = "rowjson";
 
@@ -157,6 +165,69 @@ static bool read_null(scan_t *sc)
     return false;
 }
 
+/* ---- shared helpers ----------------------------------------------------- */
+
+/* §5 forward compat: skip ONE unknown field value — string (escape
+ * aware), object/array (string-aware depth count so braces inside
+ * quoted strings cannot corrupt it), true/false/null literal, or a
+ * number. Returns false only on unknown non-literal garbage. */
+static bool skip_value(scan_t *sc)
+{
+    skip_ws(sc);
+    if (eat(sc, '"')) {
+        char skip[64];
+        return read_str(sc, skip, sizeof(skip));
+    }
+    if (eat(sc, '{') || eat(sc, '[')) {
+        char open = sc->s[sc->i - 1];
+        char close = (open == '{') ? '}' : ']';
+        int depth = 1;
+        bool in_str = false;
+        while (sc->i < sc->n && depth > 0) {
+            char c = sc->s[sc->i];
+            if (in_str) {
+                if (c == '\\' && sc->i + 1 < sc->n) {
+                    sc->i += 2;   /* escaped char: skip both */
+                    continue;
+                }
+                if (c == '"') {
+                    in_str = false;
+                }
+            } else {
+                if (c == '"') {
+                    in_str = true;
+                } else if (c == open || c == '[' || c == '{') {
+                    depth++;
+                } else if (c == close || c == ']' || c == '}') {
+                    depth--;
+                }
+            }
+            sc->i++;
+        }
+        return depth == 0;   /* false: unterminated container */
+    }
+    if (match_lit(sc, "true") || match_lit(sc, "false") ||
+        match_lit(sc, "null")) {
+        return true;         /* literals consumed */
+    }
+    long v;
+    return read_int(sc, &v);
+}
+
+/* "YYYY-MM-DD" -> date_packed, with range validation (y 2000..2127,
+ * m 1..12, d 1..31 — out-of-range dates silently wrap in the 16-bit
+ * pack, so they are rejected instead; §5 strict). */
+static bool parse_date_packed(const char *v, uint16_t *out)
+{
+    int y, m, dd;
+    if (sscanf(v, "%4d-%2d-%2d", &y, &m, &dd) != 3 ||
+        y < 2000 || y > 2127 || m < 1 || m > 12 || dd < 1 || dd > 31) {
+        return false;
+    }
+    *out = (uint16_t)(((y - 2000) << 9) | (m << 5) | dd);
+    return true;
+}
+
 /* ---- alarm payload ------------------------------------------------------ */
 
 static bool parse_alarm(scan_t *sc, clock_alarm_t *a)
@@ -202,13 +273,10 @@ static bool parse_alarm(scan_t *sc, clock_alarm_t *a)
             if (!read_str(sc, v, sizeof(v))) {
                 return false;
             }
-            int y, m, dd;
-            if (sscanf(v, "%4d-%2d-%2d", &y, &m, &dd) != 3 ||
-                y < 2000 || y > 2127 || m < 1 || m > 12 || dd < 1 || dd > 31) {
+            if (!parse_date_packed(v, &a->date_packed)) {
                 return false;   /* out-of-range dates silently wrap in the
                                    16-bit pack — reject instead (§5 strict) */
             }
-            a->date_packed = (uint16_t)(((y - 2000) << 9) | (m << 5) | dd);
         } else if (strcmp(key, "hh") == 0) {
             long h;
             if (!read_int(sc, &h) || h < 0 || h > 23) {
@@ -244,45 +312,8 @@ static bool parse_alarm(scan_t *sc, clock_alarm_t *a)
             /* forward compat: skip unknown value (§5) — string-aware
              * (braces/brackets inside quoted strings must not corrupt
              * the depth count) and literal-aware (true/false/null). */
-            skip_ws(sc);
-            if (eat(sc, '"')) {
-                char skip[64];
-                read_str(sc, skip, sizeof(skip));
-            } else if (eat(sc, '{') || eat(sc, '[')) {
-                char open = sc->s[sc->i - 1];
-                char close = (open == '{') ? '}' : ']';
-                int depth = 1;
-                bool in_str = false;
-                while (sc->i < sc->n && depth > 0) {
-                    char c = sc->s[sc->i];
-                    if (in_str) {
-                        if (c == '\\' && sc->i + 1 < sc->n) {
-                            sc->i += 2;   /* escaped char: skip both */
-                            continue;
-                        }
-                        if (c == '"') {
-                            in_str = false;
-                        }
-                    } else {
-                        if (c == '"') {
-                            in_str = true;
-                        } else if (c == open || c == '[' || c == '{') {
-                            depth++;
-                        } else if (c == close || c == ']' || c == '}') {
-                            depth--;
-                        }
-                    }
-                    sc->i++;
-                }
-            } else if (match_lit(sc, "true") || match_lit(sc, "false")) {
-                /* booleans consumed */
-            } else if (match_lit(sc, "null")) {
-                /* null consumed */
-            } else {
-                long v;
-                if (!read_int(sc, &v)) {
-                    return false;   /* unknown non-literal garbage */
-                }
+            if (!skip_value(sc)) {
+                return false;   /* unknown non-literal garbage */
             }
         }
         if (eat(sc, ',')) {
@@ -290,6 +321,344 @@ static bool parse_alarm(scan_t *sc, clock_alarm_t *a)
         }
         return eat(sc, '}') && have_hh && have_mm && have_label;
     }
+}
+
+/* ---- calendar bucket payload (§12) --------------------------------------- */
+
+/* One event: {"id":"d:{uuid}"|"t:{uuid}","date":"YYYY-MM-DD","hh":H,
+ * "mm":M,"title":"text","priority":u8}. Unknown fields are ignored
+ * (§5). A malformed event fails the WHOLE bucket row (the same
+ * row-level strictness as parse_alarm: a decrypted row is ingested
+ * whole or dropped whole, so a partial bucket can never replace a
+ * good earlier version of the same row id). */
+static bool parse_cal_event(scan_t *sc, clock_cal_event_t *ev)
+{
+    memset(ev, 0, sizeof(*ev));
+    if (!eat(sc, '{')) {
+        return false;
+    }
+    if (eat(sc, '}')) {
+        return false;   // empty object is not a valid event
+    }
+    bool have_id = false, have_date = false, have_hh = false,
+         have_mm = false, have_title = false;
+    while (1) {
+        char key[24];
+        if (!read_key(sc, key, sizeof(key))) {
+            return false;
+        }
+        if (!eat(sc, ':')) {
+            return false;
+        }
+        if (strcmp(key, "id") == 0) {
+            if (!read_str(sc, ev->id, sizeof(ev->id))) {
+                return false;
+            }
+            /* ownership prefix is immutable per §12: "d:" (DAVx5) or
+             * "t:" (trudido); anything else is not a legal event id */
+            if (strncmp(ev->id, "d:", 2) != 0 && strncmp(ev->id, "t:", 2) != 0) {
+                return false;
+            }
+            have_id = true;
+        } else if (strcmp(key, "date") == 0) {
+            char v[11];
+            if (!read_str(sc, v, sizeof(v))) {
+                return false;
+            }
+            if (!parse_date_packed(v, &ev->date_packed)) {
+                return false;
+            }
+            have_date = true;
+        } else if (strcmp(key, "hh") == 0) {
+            long h;
+            if (!read_int(sc, &h) || h < 0 || h > 23) {
+                return false;
+            }
+            ev->hh = (uint8_t)h;
+            have_hh = true;
+        } else if (strcmp(key, "mm") == 0) {
+            long m;
+            if (!read_int(sc, &m) || m < 0 || m > 59) {
+                return false;
+            }
+            ev->mm = (uint8_t)m;
+            have_mm = true;
+        } else if (strcmp(key, "title") == 0) {
+            if (!read_str(sc, ev->title, sizeof(ev->title))) {
+                return false;
+            }
+            have_title = true;
+        } else if (strcmp(key, "priority") == 0) {
+            long p;
+            if (!read_int(sc, &p) || p < 0 || p > 255) {
+                return false;
+            }
+            ev->priority = (uint8_t)p;   /* 0 = highest (§12) */
+        } else {
+            if (!skip_value(sc)) {
+                return false;
+            }
+        }
+        if (eat(sc, ',')) {
+            continue;
+        }
+        return eat(sc, '}') && have_id && have_date && have_hh &&
+               have_mm && have_title;
+    }
+}
+
+/* Bucket: {"events":[...]} — "events" is required; an empty array is
+ * legal (a day with no events). Events past CLOCK_CAL_EVENTS_MAX are
+ * logged and not cached: a legal writer never exceeds 16/day (§12 "a
+ * writer over cap drops ITS OWN lowest-priority entries"), so this
+ * only ever fires on a misbehaving writer. */
+static bool parse_cal(scan_t *sc, clock_cal_bucket_t *bk)
+{
+    memset(bk, 0, sizeof(*bk));
+    if (!eat(sc, '{')) {
+        return false;
+    }
+    if (eat(sc, '}')) {
+        return false;   // a bucket without fields is not a valid row
+    }
+    bool have_events = false;
+    while (1) {
+        char key[24];
+        if (!read_key(sc, key, sizeof(key))) {
+            return false;
+        }
+        if (!eat(sc, ':')) {
+            return false;
+        }
+        if (strcmp(key, "events") == 0) {
+            have_events = true;
+            if (!eat(sc, '[')) {
+                return false;
+            }
+            if (!eat(sc, ']')) {   /* not empty: walk the event objects */
+                while (1) {
+                    clock_cal_event_t ev;
+                    if (!parse_cal_event(sc, &ev)) {
+                        return false;
+                    }
+                    if (bk->count < CLOCK_CAL_EVENTS_MAX) {
+                        bk->events[bk->count++] = ev;
+                    } else {
+                        ESP_LOGW(TAG, "cal bucket >%d events — extra dropped",
+                                 CLOCK_CAL_EVENTS_MAX);
+                    }
+                    if (eat(sc, ',')) {
+                        continue;
+                    }
+                    if (!eat(sc, ']')) {
+                        return false;
+                    }
+                    break;
+                }
+            }
+        } else {
+            if (!skip_value(sc)) {
+                return false;
+            }
+        }
+        if (eat(sc, ',')) {
+            continue;
+        }
+        return eat(sc, '}') && have_events;
+    }
+}
+
+/* Bucket row id is "cal:{yyyymmdd}" (§12) — the row's own date IS the
+ * bucket identity the cache merges by. Validate the full shape, not
+ * just the prefix (a wrong-length id would corrupt bucket identity). */
+static bool cal_bucket_id_ok(const char *id)
+{
+    if (strlen(id) != 12 || strncmp(id, "cal:", 4) != 0) {
+        return false;
+    }
+    for (size_t i = 4; i < 12; i++) {
+        if (id[i] < '0' || id[i] > '9') {
+            return false;
+        }
+    }
+    uint16_t packed;
+    char v[11];
+    snprintf(v, sizeof(v), "%.4s-%.2s-%.2s", id + 4, id + 8, id + 10);
+    return parse_date_packed(v, &packed);
+}
+
+/* ---- todo payload (§13) -------------------------------------------------- */
+
+/* {"text":"...","done":bool,"done_at":u32|null,"pri":u8}. Only "text"
+ * is required — it is the one field that cannot be defaulted
+ * meaningfully; done defaults false, done_at null->0, pri defaults 0
+ * (0 is also a legal explicit value: "highest priority", §12/§13 use
+ * the same 0=highest convention). */
+static bool parse_todo(scan_t *sc, clock_todo_t *t)
+{
+    memset(t, 0, sizeof(*t));
+    if (!eat(sc, '{')) {
+        return false;
+    }
+    if (eat(sc, '}')) {
+        return false;
+    }
+    bool have_text = false;
+    while (1) {
+        char key[24];
+        if (!read_key(sc, key, sizeof(key))) {
+            return false;
+        }
+        if (!eat(sc, ':')) {
+            return false;
+        }
+        if (strcmp(key, "text") == 0) {
+            if (!read_str(sc, t->text, sizeof(t->text))) {
+                return false;
+            }
+            have_text = true;
+        } else if (strcmp(key, "done") == 0) {
+            int b = read_bool(sc);
+            if (b < 0) {
+                return false;
+            }
+            t->done = b == 1;
+        } else if (strcmp(key, "done_at") == 0) {
+            if (!read_null(sc)) {
+                long v;
+                if (!read_int(sc, &v) || v < 0) {
+                    return false;   /* §5: u32|null — negatives are malformed */
+                }
+                t->done_at = (uint32_t)v;
+            }
+        } else if (strcmp(key, "pri") == 0) {
+            long p;
+            if (!read_int(sc, &p) || p < 0 || p > 255) {
+                return false;
+            }
+            t->pri = (uint8_t)p;
+        } else {
+            if (!skip_value(sc)) {
+                return false;
+            }
+        }
+        if (eat(sc, ',')) {
+            continue;
+        }
+        return eat(sc, '}') && have_text;
+    }
+}
+
+/* ---- ROWS_BATCH apply (P4 ingest; moved from bus_client.c) --------------- */
+
+/* One pending chunked row (v5.7 chunked ROWS_BATCH, bus_proto.h):
+ * a chunk at off==0 (re)starts the row; a chunk for a different id or
+ * at a non-contiguous offset drops the PENDING row (incomplete —
+ * dropped with a log, never spliced). The engine bursts one row's
+ * chunks back-to-back over the CRC-checked UART, so a gap means a
+ * corrupted stream, not a lost datagram. */
+static struct {
+    char     id[BUS_ROW_ID_MAX + 1];
+    uint16_t blob_len;    /* total row blob length */
+    uint16_t have;        /* contiguous bytes held so far */
+    uint32_t ver;
+    bool     active;
+    uint8_t  buf[BUS_ROW_REASM_MAX];
+} s_reasm;
+
+static bool rows_chunk_apply(const uint8_t *body, uint16_t len)
+{
+    if (len < 2 + sizeof(bus_row_chunk_t)) {
+        return false;
+    }
+    bus_row_chunk_t h;
+    memcpy(&h, body + 2, sizeof(h));
+    size_t off = 2 + sizeof(bus_row_chunk_t);
+    /* id_len validated BEFORE any subtraction that could underflow */
+    if (h.id_len < 1 || h.id_len > BUS_ROW_ID_MAX ||
+        (size_t)len < off + h.id_len + 1) {
+        return false;
+    }
+    size_t data_len = (size_t)len - off - h.id_len;
+    if (data_len < 1) {
+        return false;   /* unreachable (checked above); kept explicit */
+    }
+    /* a row that fits one plain frame must use the plain frame
+     * (chunking is for oversized payloads only — efficiency law);
+     * a total above the reassembly cap is refused before any copy */
+    if (h.blob_len <= BUS_ROW_CHUNK_DATA_MAX ||
+        h.blob_len > BUS_ROW_REASM_MAX ||
+        (size_t)h.chunk_off + data_len > h.blob_len) {
+        return false;
+    }
+    char id[BUS_ROW_ID_MAX + 1];
+    memcpy(id, body + off, h.id_len);
+    id[h.id_len] = 0;
+    off += h.id_len;
+
+    if (h.chunk_off != 0 &&
+        (!s_reasm.active || strcmp(s_reasm.id, id) != 0 ||
+         s_reasm.have != h.chunk_off)) {
+        if (s_reasm.active) {
+            ESP_LOGW(TAG, "rows: incomplete chunked row %s dropped (gap)",
+                     s_reasm.id);
+        }
+        s_reasm.active = false;
+        return false;
+    }
+    if (h.chunk_off == 0) {
+        s_reasm.active = false;
+        memset(&s_reasm, 0, sizeof(s_reasm));
+        strcpy(s_reasm.id, id);
+        s_reasm.id[sizeof(s_reasm.id) - 1] = 0;
+        s_reasm.blob_len = h.blob_len;
+        s_reasm.ver = h.ver;
+        s_reasm.active = true;
+    }
+    memcpy(s_reasm.buf + h.chunk_off, body + off, data_len);
+    s_reasm.have = (uint16_t)(h.chunk_off + data_len);
+    if (s_reasm.have < s_reasm.blob_len) {
+        return false;   /* waiting for the next chunk */
+    }
+    /* complete: exactly like a plain row from here on */
+    row_parse_blob(s_reasm.id, (const char *)s_reasm.buf, s_reasm.blob_len);
+    s_reasm.active = false;
+    return true;
+}
+
+bool rows_batch_apply(const uint8_t *body, uint16_t len)
+{
+    /* count u16 + count * (hdr + id + blob) — plaintext rows from the
+     * engine (§18.3: the alarm engine reads a LOCAL PLAINTEXT cache).
+     * v5.7: count with BUS_ROWS_CHUNK_FLAG set is ONE CHUNK of a
+     * single oversized row (bus_proto.h) — reassembled. Returns true
+     * iff at least one COMPLETE row was applied, so the caller
+     * refreshes dependent UI once per row, not once per chunk. */
+    if (len < 2) {
+        return false;
+    }
+    uint16_t count = body[0] | ((uint16_t)body[1] << 8);
+    if (count & BUS_ROWS_CHUNK_FLAG) {
+        return rows_chunk_apply(body, len);
+    }
+    bool applied = false;
+    size_t off = 2;
+    for (uint16_t i = 0; i < count && off + sizeof(bus_row_hdr_t) <= len; i++) {
+        const bus_row_hdr_t *h = (const bus_row_hdr_t *)(body + off);
+        off += sizeof(bus_row_hdr_t);
+        if (h->id_len > BUS_ROW_ID_MAX || h->blob_len > 1024 ||
+            off + h->id_len + h->blob_len > len) {
+            break;
+        }
+        char id[BUS_ROW_ID_MAX + 1];
+        memcpy(id, body + off, h->id_len);
+        id[h->id_len] = 0;
+        off += h->id_len;
+        row_parse_blob(id, (const char *)(body + off), h->blob_len);
+        off += h->blob_len;
+        applied = true;
+    }
+    return applied;
 }
 
 /* ---- entry ------------------------------------------------------------- */
@@ -330,6 +699,38 @@ void row_parse_blob(const char *id, const char *json, size_t len)
             all[n++] = a;
         }
         clock_row_cache_replace(all, n);
+    } else if (strncmp(id, "cal:", 4) == 0) {
+        if (!cal_bucket_id_ok(id)) {
+            ESP_LOGW(TAG, "bad cal bucket id %s — row dropped", id);
+            return;
+        }
+        /* ~1.7 KB struct: static like s_reasm, not stack — this runs
+         * on the 4 KB bus rx task, and row_parse_blob's only producer
+         * is rows_batch_apply on that one task (same single-consumer
+         * contract as s_reasm above). */
+        static clock_cal_bucket_t bk;
+        if (!parse_cal(&sc, &bk)) {
+            ESP_LOGW(TAG, "bad cal blob for %s", id);
+            return;
+        }
+        memcpy(bk.id, id, strlen(id));   /* cal_bucket_id_ok proved 12 chars */
+        bk.id[sizeof(bk.id) - 1] = 0;
+        /* replace-or-append by row id (the alarm cache's per-row merge,
+         * in place under the cache lock — clock_app.c) */
+        clock_row_cache_cal_merge(&bk);
+    } else if (strncmp(id, "todo:", 5) == 0) {
+        clock_todo_t t;
+        if (!parse_todo(&sc, &t)) {
+            ESP_LOGW(TAG, "bad todo blob for %s", id);
+            return;
+        }
+        size_t idn = strlen(id);
+        if (idn >= sizeof(t.id)) {
+            idn = sizeof(t.id) - 1;
+        }
+        memcpy(t.id, id, idn);
+        t.id[idn] = 0;
+        clock_row_cache_todo_merge(&t);
     } else {
         ESP_LOGD(TAG, "namespace not cached locally: %s", id);
     }

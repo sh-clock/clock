@@ -80,8 +80,12 @@ static bool wait_for(bool (*cond)(void), uint64_t real_ms)
 {
     uint64_t dl = now_us_real() + real_ms * 1000ULL;
     while (!cond()) {
-        if (now_us_real() > dl) return false;
-        fs_pump(dl);
+        uint64_t now = now_us_real();
+        if (now > dl) return false;
+        /* pump in small slices so the condition is re-checked often —
+         * a single fs_pump(dl) would burn the whole window */
+        uint64_t slice = now + 25000ULL > dl ? dl : now + 25000ULL;
+        fs_pump(slice);
     }
     return true;
 }
@@ -216,7 +220,7 @@ void bus_server_exit_proof_sealed(const char *alm, const char *date, const char 
 /* ---- server side (loopback socket) --------------------------------------- */
 
 typedef struct { uint64_t at_ms; uint8_t type; int len; uint8_t data[1200]; } rec_t;
-static rec_t g_srv[256];
+static rec_t g_srv[512];
 static int g_nsrv;
 static int g_srv_fd = -1;
 static int g_acc_fd = -1;
@@ -237,8 +241,12 @@ static void srv_record(uint8_t type, const uint8_t *data, int len)
 static void srv_poll(void *unused)
 {
     (void)unused;
+    /* Runs from fs_pump/fs_poll_only hooks: MUST be non-blocking. A
+     * blocking accept()/read() here freezes virtual time (fs_pump is
+     * the only clock advancer) while the ws task sleeps a virtual
+     * backoff — both sides wait forever (the original hang). */
     if (g_acc_fd < 0 && g_srv_fd >= 0) {
-        int fd = accept(g_srv_fd, NULL, NULL);
+        int fd = accept4(g_srv_fd, NULL, NULL, SOCK_NONBLOCK);
         if (fd >= 0) g_acc_fd = fd;
     }
     if (g_acc_fd < 0) return;
@@ -247,7 +255,11 @@ static void srv_poll(void *unused)
         if (have >= sizeof(buf)) break;
         ssize_t r = read(g_acc_fd, buf + have, sizeof(buf) - have);
         if (r > 0) { have += (size_t)r; continue; }
-        break;
+        if (r == 0) {                    /* peer closed: reset the link */
+            close(g_acc_fd); g_acc_fd = -1; have = 0; return;
+        }
+        if (errno == EINTR) continue;
+        break;                           /* EAGAIN — nothing more for now */
     }
     while (have >= 5) {
         uint32_t len = ((uint32_t)buf[1] << 24) | ((uint32_t)buf[2] << 16) |
@@ -255,11 +267,14 @@ static void srv_poll(void *unused)
         if (have < 5 + (size_t)len) break;
         srv_record(buf[0], buf + 5, (int)len);
         if (buf[0] == 0x02) {
-            /* did the clock ever ORIGINATE exit_proof on the WS? */
-            const char *s = (const char *)buf + 5;
-            int l = (int)len;
-            for (int i = 0; i + 11 < l; i++) {
-                if (memcmp(s + i, "exit_proof", 10) == 0) { g_exit_proof_tx_seen++; }
+            /* did the clock ever ORIGINATE exit_proof on the WS? The
+             * payload is sealed — open it with the shared key first
+             * (a raw scan of the ciphertext can never match). */
+            ws_frame_t p;
+            if (ws_frame_parse(buf + 5, (size_t)len, &p) == 0 &&
+                memmem(p.pt, p.pt_len, WS_EV_EXIT_PROOF,
+                       strlen(WS_EV_EXIT_PROOF))) {
+                g_exit_proof_tx_seen++;
             }
         }
         memmove(buf, buf + 5 + len, have - 5 - len);
@@ -269,7 +284,8 @@ static void srv_poll(void *unused)
 
 static void srv_listen(void)
 {
-    g_srv_fd = socket(AF_INET, SOCK_STREAM, 0);
+    /* NONBLOCK: srv_poll runs from pump hooks and must never block */
+    g_srv_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(0x7F000001); a.sin_port = 0;
     if (bind(g_srv_fd, (struct sockaddr *)&a, sizeof(a)) != 0) { perror("bind"); exit(1); }
@@ -280,25 +296,57 @@ static void srv_listen(void)
     printf("[srv] listening on 127.0.0.1:%d\n", ntohs(a.sin_port));
 }
 
+/* bounded non-blocking write: the accepted socket is O_NONBLOCK (it
+ * must be — srv_poll drains it from pump hooks) */
+static bool srv_send_chunk(const uint8_t *b, size_t n)
+{
+    size_t off = 0;
+    uint64_t dl = now_us_real() + 50000;   /* 50 ms budget, then drop loudly */
+    while (off < n) {
+        ssize_t w = write(g_acc_fd, b + off, n - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (now_us_real() > dl) return false;
+            usleep(200);
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 static void srv_send_record(uint8_t type, const uint8_t *data, int len)
 {
     if (g_acc_fd < 0) return;
     uint8_t hdr[5] = { type, (uint8_t)((uint32_t)len >> 24), (uint8_t)((uint32_t)len >> 16),
                        (uint8_t)((uint32_t)len >> 8), (uint8_t)len };
-    (void)!write(g_acc_fd, hdr, 5);
-    (void)!write(g_acc_fd, data, len);
+    if (!srv_send_chunk(hdr, 5) || !srv_send_chunk(data, (size_t)len)) {
+        printf("[srv] WARNING: record send stalled (type %u)\n", type);
+    }
 }
 
 /* ---- record helpers ------------------------------------------------------- */
 
+/* Open (authenticate+decrypt) a stored 0x02 record. The stored bytes are
+ * sealed frames — any plaintext assertion must go through this. */
+static int srv_open(int i, ws_frame_t *p)
+{
+    if (i < 0 || i >= g_nsrv) return -1;
+    if (g_srv[i].type != 0x02 || g_srv[i].len < 5 + 12 + 16) return -1;
+    if (ws_frame_parse(g_srv[i].data, (size_t)g_srv[i].len, p) != 0) return -1;
+    return 0;
+}
+
 static int srv_find_pt(uint8_t ws_kind, const char *needle)
 {
+    ws_frame_t p;
     for (int i = 0; i < g_nsrv; i++) {
         if (g_srv[i].type != 0x02) continue;
         if (g_srv[i].len < 5 + 12 + 16) continue;
-        uint8_t kind = g_srv[i].data[0];
-        if (kind != ws_kind) continue;
-        if (needle && !memmem(g_srv[i].data, (size_t)g_srv[i].len, needle, strlen(needle))) continue;
+        if (g_srv[i].data[0] != ws_kind) continue;
+        if (srv_open(i, &p) != 0) continue;
+        if (needle && !memmem(p.pt, p.pt_len, needle, strlen(needle))) continue;
         return i;
     }
     return -1;
@@ -315,16 +363,19 @@ static bool c_have_status(void)
 }
 static bool c_status_away(void)
 {
+    ws_frame_t p;
     for (int i = g_nsrv - 1; i >= 0; i--)
         if (g_srv[i].type == 0x02 && g_srv[i].data[0] == WS_KIND_STATUS &&
-            memmem(g_srv[i].data, (size_t)g_srv[i].len, "\"away\"", 6)) return true;
+            srv_open(i, &p) == 0 && memmem(p.pt, p.pt_len, "\"away\"", 6)) return true;
     return false;
 }
 static bool c_status_missed9(void)
 {
+    ws_frame_t p;
     for (int i = g_nsrv - 1; i >= 0; i--)
         if (g_srv[i].type == 0x02 && g_srv[i].data[0] == WS_KIND_STATUS &&
-            memmem(g_srv[i].data, (size_t)g_srv[i].len, ALM9, strlen(ALM9))) return true;
+            srv_open(i, &p) == 0 &&
+            memmem(p.pt, p.pt_len, ALM9, strlen(ALM9))) return true;
     return false;
 }
 static bool c_attempts7(void) { return wsfake_connect_attempts() >= 7; }
@@ -467,29 +518,40 @@ int main(void)
         uint64_t gap = wsfake_attempt_ms(i) - wsfake_attempt_ms(i - 1);
         uint32_t lo = 30u << (i - 1); if (lo > 600) lo = 600;
         uint32_t hi = lo + 30;
-        CHECK(gap >= lo && gap <= hi, "backoff gap %u: %llu ms in [%u,%u]",
+        CHECK(gap >= (uint64_t)lo * 1000 && gap <= (uint64_t)hi * 1000,
+              "backoff gap %u: %llu ms in [%u,%u] s",
               i, (unsigned long long)gap, lo, hi);
     }
     CHECK(strstr(wsfake_last_headers(), "Authorization: Bearer ") != NULL,
           "WS upgrade carries the AUTH_CLOCK bearer header");
 
     printf("\n== (d) emission + status over a live link ==\n");
+    /* Settling runs the hooks with the virtual clock FROZEN: a full
+     * fs_pump races one keepalive tick (~300 s virtual) per iteration,
+     * which would push every frame's |now - ts| out of the replay
+     * window before the rx path ever sees it. */
+#define RX_SETTLE_MS 300
     srv_listen();
     CHECK(wait_for(c_connected, 10000), "engine connected to the test server");
     CHECK(wait_for(c_have_status, 10000), "immediate status frame after CONNECTED");
     {
         int i = srv_find_pt(WS_KIND_STATUS, NULL);
-        CHECK(i >= 0 && memmem(g_srv[i].data, (size_t)g_srv[i].len, "\"state\":null", 13) &&
-              memmem(g_srv[i].data, (size_t)g_srv[i].len, "\"battery\":null", 15) &&
-              memmem(g_srv[i].data, (size_t)g_srv[i].len, "\"charging\":null", 16) &&
-              memmem(g_srv[i].data, (size_t)g_srv[i].len, "\"missed\":[]", 12),
-              "status frame shape (src/battery/charging/state/missed)");
+        ws_frame_t p;
+        CHECK(i >= 0 && srv_open(i, &p) == 0 &&
+              memmem(p.pt, p.pt_len, "\"state\":null", 13) &&
+              memmem(p.pt, p.pt_len, "\"battery\":null", 15) &&
+              memmem(p.pt, p.pt_len, "\"charging\":null", 16) &&
+              memmem(p.pt, p.pt_len, "\"missed\":[]", 12),
+              "status frame shape (src/battery/charging/state/missed) [pt=%.*s]",
+              i >= 0 && srv_open(i, &p) == 0 ? (int)p.pt_len : 0,
+              i >= 0 && srv_open(i, &p) == 0 ? (char *)p.pt : "");
     }
     ws_client_set_presence((uint8_t)CLOCK_MODE_DAY_IDLE);
     CHECK(wait_for(c_status_away, 10000), "next status carries state=away (from TELEMETRY)");
 
     /* ring (require_exit) -> §10 event frame with occ sealed by the engine */
     ws_client_send_alarm_event((uint8_t)CLOCK_ALARM_RING, ALM1, DATE1, ws_time_now(), true);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);   /* drain, clock frozen */
     CHECK(wait_for(c_have_ring1, 10000), "ring event frame delivered");
     {
         int i = srv_find_pt(WS_KIND_EVENT, ALM1);
@@ -514,6 +576,7 @@ int main(void)
     uint8_t fr[600];
     size_t m;
     int sealed_before;
+    /* Settling runs the hooks with the virtual clock FROZEN (RX_SETTLE_MS). */
 
     /* correct proof over WS -> accepted + relayed to the P4 */
     sealed_before = g_nsealed;
@@ -522,8 +585,7 @@ int main(void)
              ALM1, DATE1, occ1);
     m = xframe(fr, WS_KIND_EVENT, ws_time_now(), pt);
     srv_send_record(0x02, fr, (int)m);
-    fs_pump(now_us_real() + 300000);
-    fs_pump(now_us_real() + 300000);   /* let the rx poll run */
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
     CHECK(g_nsealed == sealed_before + 1, "valid WS exit_proof accepted (occ + outstanding)");
     CHECK(strcmp(g_sealed[g_nsealed - 1].alm, ALM1) == 0, "relay carries alm");
     CHECK(strcmp(g_sealed[g_nsealed - 1].occ, occ1) == 0, "relay carries occ");
@@ -531,13 +593,23 @@ int main(void)
     /* wrong date (occ binds alm+date) -> rejected */
     sealed_before = g_nsealed;
     ws_client_send_alarm_event((uint8_t)CLOCK_ALARM_RING, ALM2, DATE1, ws_time_now(), true);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);   /* drain the ring */
     snprintf(pt, sizeof(pt),
              "{\"event\":\"exit_proof\",\"alm\":\"%s\",\"date\":\"%s\",\"occ\":\"%s\"}",
              ALM2, DATE2, occ2d);
     m = xframe(fr, WS_KIND_EVENT, ws_time_now(), pt);
     srv_send_record(0x02, fr, (int)m);
-    fs_pump(now_us_real() + 300000);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
     CHECK(g_nsealed == sealed_before, "wrong-date occ rejected (stateless binding, §10)");
+
+    /* wrong alm: occ derived from ANOTHER alarm -> rejected */
+    snprintf(pt, sizeof(pt),
+             "{\"event\":\"exit_proof\",\"alm\":\"%s\",\"date\":\"%s\",\"occ\":\"%s\"}",
+             ALM2, DATE1, occ1);
+    m = xframe(fr, WS_KIND_EVENT, ws_time_now(), pt);
+    srv_send_record(0x02, fr, (int)m);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
+    CHECK(g_nsealed == sealed_before, "wrong-alm occ rejected (occ != derivation)");
 
     /* no outstanding occurrence -> rejected */
     snprintf(pt, sizeof(pt),
@@ -545,65 +617,75 @@ int main(void)
              ALM3, DATE1, occ3);
     m = xframe(fr, WS_KIND_EVENT, ws_time_now(), pt);
     srv_send_record(0x02, fr, (int)m);
-    fs_pump(now_us_real() + 300000);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
     CHECK(g_nsealed == sealed_before, "no-outstanding proof rejected");
 
     /* local proof (P4 EXIT_PROOF, sealed engine-side) -> accepted */
     ws_client_send_alarm_event((uint8_t)CLOCK_ALARM_RING, ALM3, DATE1, ws_time_now(), true);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);   /* outstanding must exist first */
     ws_client_proof_local(ALM3, DATE1);
-    fs_pump(now_us_real() + 300000);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
     CHECK(g_nsealed == sealed_before + 1, "local proof sealed + accepted engine-side");
     CHECK(g_exit_proof_tx_seen == 0, "clock NEVER originated exit_proof on the WS (§10)");
 
     /* silenced/snoozed shape: occ present, no date field */
     ws_client_send_alarm_event((uint8_t)CLOCK_ALARM_SILENCED, ALM1, DATE1, ws_time_now(), false);
-    int i2 = -1;
-    for (int t = 0; t < 100 && i2 < 0; t++) {
-        fs_pump(now_us_real() + 100000);
-        for (int j = g_nsrv - 1; j >= 0; j--)
-            if (g_srv[j].type == 0x02 && g_srv[j].data[0] == WS_KIND_EVENT &&
-                memmem(g_srv[j].data, (size_t)g_srv[j].len, "\"event\":\"silenced\"", 18))
-                i2 = j;
-    }
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
+    int i2 = srv_find_pt(WS_KIND_EVENT, "\"event\":\"silenced\"");
     CHECK(i2 >= 0, "silenced event frame delivered");
     if (i2 >= 0) {
         ws_frame_t p;
-        CHECK(ws_frame_parse(g_srv[i2].data, (size_t)g_srv[i2].len, &p) == 0 &&
+        CHECK(srv_open(i2, &p) == 0 &&
               strstr((char *)p.pt, "\"date\"") == NULL &&
               strstr((char *)p.pt, occ1) != NULL,
               "silenced JSON: occ only, no date (§10 table)");
     }
     ws_client_send_alarm_event((uint8_t)CLOCK_ALARM_SNOOZED, ALM1, DATE1, ws_time_now(), false);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
+    int i3 = srv_find_pt(WS_KIND_EVENT, "\"event\":\"snoozed\"");
+    CHECK(i3 >= 0, "snoozed event frame delivered");
+    if (i3 >= 0) {
+        ws_frame_t p;
+        CHECK(srv_open(i3, &p) == 0 &&
+              strstr((char *)p.pt, "\"date\"") == NULL &&
+              strstr((char *)p.pt, occ1) != NULL,
+              "snoozed JSON: occ only, no date (§10 table)");
+    }
 
     /* MISSED: status-only (never a §10 event) */
     ws_client_send_alarm_event((uint8_t)CLOCK_ALARM_MISSED, ALM9, DATE1, ws_time_now(), true);
     CHECK(wait_for(c_status_missed9, 10000), "missed reported in the status frame (§11)");
     {
         bool ev_missed = false;
+        ws_frame_t p;
         for (int j = 0; j < g_nsrv; j++)
             if (g_srv[j].type == 0x02 && g_srv[j].data[0] == WS_KIND_EVENT &&
-                memmem(g_srv[j].data, (size_t)g_srv[j].len, ALM9, strlen(ALM9))) ev_missed = true;
+                srv_open(j, &p) == 0 &&
+                memmem(p.pt, p.pt_len, ALM9, strlen(ALM9))) ev_missed = true;
         CHECK(!ev_missed, "MISSED never emitted as a WS event frame");
     }
 
     printf("\n== (b) replay window on incoming frames ==\n");
+    char occ2[17];
+    xocc_hex(occ2, ALM2, DATE1);   /* VALID proof for the outstanding ALM2/DATE1 */
     ws_client_send_alarm_event((uint8_t)CLOCK_ALARM_RING, ALM2, DATE1, ws_time_now(), true);
-    fs_pump(now_us_real() + 200000);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);   /* drain the ring */
     sealed_before = g_nsealed;
     snprintf(pt, sizeof(pt),
              "{\"event\":\"exit_proof\",\"alm\":\"%s\",\"date\":\"%s\",\"occ\":\"%s\"}",
-             ALM2, DATE1, occ2d);
+             ALM2, DATE1, occ2);
+    /* frozen virtual clock: |now - ts| must stay exactly what we build */
     m = xframe(fr, WS_KIND_EVENT, ws_time_now() - 121, pt);   /* stale */
     srv_send_record(0x02, fr, (int)m);
-    fs_pump(now_us_real() + 300000);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
     CHECK(g_nsealed == sealed_before, "stale ts (now-121) rejected on authenticated ts");
     m = xframe(fr, WS_KIND_EVENT, ws_time_now() + 121, pt);   /* future */
     srv_send_record(0x02, fr, (int)m);
-    fs_pump(now_us_real() + 300000);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
     CHECK(g_nsealed == sealed_before, "future ts (now+121) rejected");
     m = xframe(fr, WS_KIND_EVENT, ws_time_now() - 120, pt);   /* boundary */
     srv_send_record(0x02, fr, (int)m);
-    fs_pump(now_us_real() + 300000);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
     CHECK(g_nsealed == sealed_before + 1, "boundary ts (now-120) accepted");
     CHECK(g_exit_proof_tx_seen == 0, "still no exit_proof originated by the clock");
 
@@ -616,13 +698,13 @@ int main(void)
     m = xframe(fr, WS_KIND_EVENT, ws_time_now(), pt);
     srv_send_record(0x02, fr, (int)m);
     sealed_before = g_nsealed;
-    fs_pump(now_us_real() + 300000);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
     CHECK(g_nsealed == sealed_before, "clock-class ring + ui status ignored (§10 classes)");
 
     printf("\n== (e2) ping cadence 300s±60 + periodic status piggyback ==\n");
     {
         uint64_t t0 = fs_now_ms();
-        fs_pump(now_us_real() + 15000000);   /* ~15 s real for ~40 min virtual */
+        fs_pump(now_us_real() + 5000000);   /* ~5 s real >> 40 min virtual */
         uint64_t virt = fs_now_ms() - t0;
         CHECK(virt >= 20000000, "virtual time advanced past 20000 s (%llu)",
               (unsigned long long)virt);

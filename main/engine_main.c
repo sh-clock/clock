@@ -41,7 +41,9 @@ void app_main(void)
     if (crypto_engine_provisioned()) {
         ESP_LOGI(TAG, "AES1 + AUTH_CLOCK present (NVS)");
     } else {
-        ESP_LOGW(TAG, "NOT provisioned — setup channel (SoftAP, §8.5) required");
+        ESP_LOGW(TAG, "NOT provisioned — §8.5 setup channel open "
+                 "(per-session ephemeral X25519; the CLI pairs over the "
+                 "engine's provisioning transport, the P4 relays)");
         setup_channel_start();
         /* The bus server still starts so SAS_SHOW can be relayed to the
          * P4 display while provisioning. */

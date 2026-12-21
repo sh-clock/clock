@@ -208,11 +208,12 @@ static clock_sensors_t g_fake_sensors = {
     .gps_uncertainty = 8,
 };
 
-void sensor_hal_ssd1306_statusbar(const clock_status_t *st, const clock_sensors_t *sn)
-{
-    (void)st;
-    (void)sn;
-}
+/* The REAL sensors_sim.c is now compiled into the harness (fault
+ * scenario) and provides sensor_hal_poll_all + the statusbar path;
+ * only the app-model surface stays faked here. */
+bool power_modes_ld2450_powered(void) { return true; }
+void alarm_engine_set_presence(bool present) { (void)present; }
+void alarm_engine_presence_unknown(void) {}
 
 /* harness helper: install the fake sensor snapshot */
 void harness_set_fake_sensors(void)

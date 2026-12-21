@@ -313,12 +313,42 @@ static void build_face(void)
     lv_obj_align(time_label, LV_ALIGN_CENTER, 0, -40);
     time_label_set_now(time_label);
 
-    /* Sensor chips, right-hand corner column: CO2, HR, temp, humidity. */
+    /* Sensor chips, canvas-aware (s3hw layout gate / audit 2b):
+     *  - classic (canvas >= 800x480, the P4 DSI logical panel): the
+     *    original top-right column, byte-identical to the previous
+     *    layout — the golden gate pins it.
+     *  - compact (smaller canvas: the S3 tester's 480x320 ILI9488, the
+     *    240x160 QEMU sim panel): a 2x2 grid in the top-right corner
+     *    sized from the live display so the column never runs past the
+     *    time label or off the canvas; below 400x300 the chips move to
+     *    one bottom row (everything stays inside the canvas). */
+    lv_display_t *disp_l = lv_display_get_default();
+    int32_t cvw = disp_l ? lv_display_get_horizontal_resolution(disp_l) : 800;
+    int32_t cvh = disp_l ? lv_display_get_vertical_resolution(disp_l) : 480;
     for (int i = 0; i < 4; i++) {
         chips[i] = lv_obj_create(scr);
         ui_style_chip(chips[i]);
-        lv_obj_set_size(chips[i], 128, 44);
-        lv_obj_align(chips[i], LV_ALIGN_TOP_RIGHT, -12, 8 + i * 52);
+        if (cvw >= 800 && cvh >= 480) {
+            lv_obj_set_size(chips[i], 128, 44);
+            lv_obj_align(chips[i], LV_ALIGN_TOP_RIGHT, -12, 8 + i * 52);
+        } else if (cvw >= 400 && cvh >= 300) {
+            /* compact 2x2: chip 0,2 right column, 1,3 left of it */
+            int32_t w = (cvw - 12 - 6) / 2;
+            if (w > 128) {
+                w = 128;
+            }
+            int col = i % 2;
+            int row = i / 2;
+            lv_obj_set_size(chips[i], w, 36);
+            lv_obj_align(chips[i], LV_ALIGN_TOP_RIGHT,
+                         -12 - (1 - col) * (w + 6), 8 + row * (36 + 6));
+        } else {
+            /* micro canvas (240x160 QEMU sim): one bottom row */
+            int32_t w = (cvw - 2 * 6 - 3 * 4) / 4;
+            lv_obj_set_size(chips[i], w, 30);
+            lv_obj_align(chips[i], LV_ALIGN_BOTTOM_LEFT,
+                         6 + i * (w + 4), -6);
+        }
         lv_obj_t *l = lv_label_create(chips[i]);
         lv_obj_align(l, LV_ALIGN_LEFT_MID, 4, 0);
         lv_label_set_text_fmt(l, "%s %s", chip_icons[i], chip_texts[i]);

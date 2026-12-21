@@ -8,6 +8,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <lvgl.h>
 
 #include "ui_calendar.h"
@@ -17,6 +18,15 @@
 
 static lv_obj_t *scr;
 static lv_obj_t *panel;
+
+/* Home-TZ day arithmetic source (§12 "renders today + next 7 days"):
+ * the same epoch+tz the clock face renders from. */
+static time_t calendar_local_now(void)
+{
+    extern time_t clock_time_epoch(void);
+    extern int32_t clock_time_tz_offset(void);
+    return clock_time_epoch() + clock_time_tz_offset();
+}
 
 static void add_day(lv_obj_t *parent, const char *date, const char *text)
 {
@@ -93,23 +103,73 @@ void ui_calendar_refresh(void)
         lv_obj_del(c);
     }
 
-    clock_cal_bucket_t buckets[23];
-    size_t n = 23;
-    clock_row_cache_cal(buckets, &n);
-    for (size_t b = 0; b < n && b < 8; b++) {
-        /* sort events by (hh, mm) within the bucket */
-        const clock_cal_bucket_t *bk = &buckets[b];
-        for (uint8_t i = 0; i < bk->count; i++) {
+    /* §12 reader rule: render TODAY + the next 7 days from the cache
+     * (the sliding window is [today-1 .. today+21]; events outside the
+     * 8-day view stay cached but are not rendered).
+     *
+     * Stack discipline: this runs on the bus rx task (4 KB) and the
+     * LVGL pump task — no whole-cache snapshot (23 buckets ~40 KB) and
+     * no 8-day event matrix. One day at a time: the model layer
+     * collects that day's events under the row-cache lock into a
+     * single static day buffer (safe: every caller holds display_lock
+     * — the bus rx path takes it explicitly, the gesture/view path
+     * runs inside the LVGL pump). */
+    struct tm today;
+    time_t local = calendar_local_now();
+    localtime_r(&local, &today);
+
+    bool any = false;
+    for (int day = 0; day < 8; day++) {
+        /* calendar-day arithmetic (tm_mday += day + mktime normalize —
+         * never seconds arithmetic, which drifts across DST); noon
+         * dodges the transition hours entirely */
+        struct tm d = today;
+        d.tm_mday += day;
+        d.tm_hour = 12;
+        d.tm_min = 0;
+        d.tm_sec = 0;
+        mktime(&d);
+        int y = d.tm_year + 1900, m = d.tm_mon + 1, dd = d.tm_mday;
+        uint16_t packed = (uint16_t)(((y - 2000) << 9) | (m << 5) | dd);
+        char date[16];
+        snprintf(date, sizeof(date), "%04d-%02d-%02d", y, m, dd);
+
+        static clock_cal_event_t ev[CLOCK_CAL_EVENTS_MAX];
+        size_t evn = clock_row_cache_cal_events(packed, ev,
+                                                CLOCK_CAL_EVENTS_MAX);
+        if (evn == 0) {
+            continue;
+        }
+        any = true;
+
+        /* sort by (hh, mm, priority) — insertion sort; n <= 16 */
+        for (size_t i = 1; i < evn; i++) {
+            clock_cal_event_t key = ev[i];
+            size_t j = i;
+            while (j > 0 &&
+                   (ev[j - 1].hh > key.hh ||
+                    (ev[j - 1].hh == key.hh && ev[j - 1].mm > key.mm) ||
+                    (ev[j - 1].hh == key.hh && ev[j - 1].mm == key.mm &&
+                     ev[j - 1].priority > key.priority))) {
+                ev[j] = ev[j - 1];
+                j--;
+            }
+            ev[j] = key;
+        }
+
+        for (size_t i = 0; i < evn; i++) {
             char line[80];
             snprintf(line, sizeof(line), "%02u:%02u %s%s",
-                     bk->events[i].hh, bk->events[i].mm, bk->events[i].title,
-                     bk->events[i].priority == 0 ? " !" : "");
-            char date[16];
-            int y = 2000 + ((bk->events[i].date_packed >> 9) & 0x7F);
-            int m = (bk->events[i].date_packed >> 5) & 0x0F;
-            int d = bk->events[i].date_packed & 0x1F;
-            snprintf(date, sizeof(date), "%04d-%02d-%02d", y, m, d);
+                     ev[i].hh, ev[i].mm, ev[i].title,
+                     ev[i].priority == 0 ? " !" : "");
             add_day(panel, date, line);
         }
+    }
+    if (!any) {
+        /* honest empty state: an always-blank panel looks broken */
+        lv_obj_t *e = lv_label_create(panel);
+        lv_label_set_text(e, "No upcoming events");
+        lv_obj_set_style_text_font(e, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(e, ui_theme_palette()->on_surface, 0);
     }
 }

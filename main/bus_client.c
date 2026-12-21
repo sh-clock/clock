@@ -111,11 +111,12 @@ static void handle_frame(const bus_frame_t *f)
         break;
     }
     case BUS_T_ROWS_BATCH:
-        rows_batch_apply(f->body, f->len);
-        /* Calendar + per-alarm settings refresh from the row cache
-         * (their contract: "called after a ROWS_BATCH lands"). Bus RX
-         * task -> LVGL lock. */
-        {
+        /* rows_batch_apply lives in row_json.c (the P4 row-ingest
+         * unit) and now returns whether a COMPLETE row landed — plain
+         * rows apply immediately, chunked rows (v5.7) only on the last
+         * chunk, so the LVGL refresh fires once per row, not per
+         * chunk. Bus RX task -> LVGL lock. */
+        if (rows_batch_apply(f->body, f->len)) {
             extern void ui_calendar_refresh(void);
             extern void ui_settings_alarms_refresh(void);
             extern void display_lock(void);
@@ -216,13 +217,33 @@ static void handle_frame(const bus_frame_t *f)
         }
         break;
     }
-    case BUS_T_SAS_SHOW: {        /* 6 setup digits + NUL: display in a modal (bootstrap §8.5). */
-        ESP_LOGI(TAG, "SAS digits: %.6s", (const char *)f->body);
+    case BUS_T_SAS_SHOW: {
+        /* §8.5 step 3: the engine relays the 6 SAS digits for the
+         * display (the CLI shows its own). Body = 6 ASCII digits +
+         * NUL — validate exactly that before it reaches the UI. */
+        bool ok = f->len >= 7 && f->body[6] == 0;
+        for (int i = 0; ok && i < 6; i++) {
+            if (f->body[i] < '0' || f->body[i] > '9') {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            ESP_LOGW(TAG, "malformed SAS_SHOW — dropped");
+            break;
+        }
+        char digits[7];
+        memcpy(digits, f->body, 7);
+        ESP_LOGI(TAG, "SAS digits: %.6s", digits);
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+        /* Bus RX task -> LVGL lock (same pattern as ROWS_BATCH). */
+        setup_channel_on_sas(digits);
+#endif
         break;
     }
     case BUS_T_SETUP_ANNOUNCE:
-        /* v5.2 setup channel: C61 X25519 pub + nonce + password — run
-         * the ephemeral dance and refresh the pairing QR. */
+        /* §8.5 setup channel: the engine's per-session EPHEMERAL pub +
+         * session id + QR password — refresh the pairing QR. The P4 is
+         * a COURIER: it derives nothing (no crypto here since v5.8). */
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
         if (f->len >= sizeof(bus_setup_announce_t)) {
             bus_setup_announce_t a;
@@ -277,31 +298,6 @@ static void handle_frame(const bus_frame_t *f)
         break;
     default:
         break;
-    }
-}
-
-void rows_batch_apply(const uint8_t *body, uint16_t len)
-{
-    /* count u16 + count * (hdr + id + blob) — plaintext rows from the
-     * engine (§18.3: the alarm engine reads a LOCAL PLAINTEXT cache). */
-    if (len < 2) {
-        return;
-    }
-    uint16_t count = body[0] | ((uint16_t)body[1] << 8);
-    size_t off = 2;
-    for (uint16_t i = 0; i < count && off + sizeof(bus_row_hdr_t) <= len; i++) {
-        const bus_row_hdr_t *h = (const bus_row_hdr_t *)(body + off);
-        off += sizeof(bus_row_hdr_t);
-        if (h->id_len > 63 || h->blob_len > 1024 ||
-            off + h->id_len + h->blob_len > len) {
-            break;
-        }
-        char id[64];
-        memcpy(id, body + off, h->id_len);
-        id[h->id_len] = 0;
-        off += h->id_len;
-        row_parse_blob(id, (const char *)(body + off), h->blob_len);
-        off += h->blob_len;
     }
 }
 
@@ -434,27 +430,14 @@ void bus_client_send_exit_proof(const char *alm, const char *date)
     send_frame(BUS_T_EXIT_PROOF, &p, sizeof(p));
 }
 
-void bus_client_send_setup_request(const bus_setup_request_t *r,
-                                   const uint8_t *tlvs, uint16_t tlvs_len)
+/* §8.5 step 3: the user compared the SAS digits on the clock display
+ * and the CLI. ok=true confirms the match (engine arms the sealed-
+ * payload phase); ok=false reports a mismatch (engine tears the session
+ * down with a fresh ephemeral). Body = one u8. */
+void bus_client_send_sas_confirm(bool ok)
 {
-    /* v5.3: the wifi TLVs trail the fixed 80-byte v5.2 body — a v5.2
-     * engine's length check (>= 80) and struct copy simply ignore them. */
-    if (tlvs_len == 0) {
-        send_frame(BUS_T_SETUP_REQUEST, (const uint8_t *)r, sizeof(*r));
-        return;
-    }
-    if (tlvs_len > BUS_SETUP_TLV_AREA_MAX) {
-        /* cannot happen (callers cap by construction); refuse rather
-         * than truncate a sealed blob mid-TLV (engine would drop it). */
-        ESP_LOGW(TAG, "setup TLV area overflow (%u) — sending v5.2 only",
-                 tlvs_len);
-        send_frame(BUS_T_SETUP_REQUEST, (const uint8_t *)r, sizeof(*r));
-        return;
-    }
-    uint8_t body[sizeof(bus_setup_request_t) + BUS_SETUP_TLV_AREA_MAX];
-    memcpy(body, r, sizeof(*r));
-    memcpy(body + sizeof(*r), tlvs, tlvs_len);
-    send_frame(BUS_T_SETUP_REQUEST, body, sizeof(*r) + tlvs_len);
+    uint8_t b = ok ? 1 : 0;
+    send_frame(BUS_T_SAS_CONFIRM, &b, 1);
 }
 
 /* v5.5 §18.4 bus-streaming OTA, P4 -> engine: both bodies are pre-

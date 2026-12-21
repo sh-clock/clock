@@ -22,8 +22,14 @@ void bus_server_time(uint32_t epoch, int32_t tz_off);
 void bus_server_rows_batch(const uint8_t *body, uint16_t len);
 bool bus_server_radios_suspended(void);
 /* v5.2 setup channel: announce the C61 X25519 identity while
- * unprovisioned (setup_channel.c owns the cadence). */
+ * unprovisioned (setup_channel.c owns the cadence). Since v5.8 the
+ * announced pub is the per-session EPHEMERAL X25519 pub (§8.5 step 1).
+ */
 void bus_server_setup_announce(const bus_setup_announce_t *a);
+/* §8.5 step 3 (split clock): relay the 6 SAS digits to the P4 display
+ * (BUS_T_SAS_SHOW; body = 6 ASCII digits + NUL). Digits only — no key
+ * material ever rides this frame. */
+void bus_server_sas_show(const char digits[7]);
 /* v5.4/v5.5 OTA: key provisioning + update offer to the P4. Both
  * bodies are pre-sealed by ota_engine.c under K_ota_bus; the sender
  * just frames them (the v5.5 offer body is bus_ota_avail_t: ver + MAC). */

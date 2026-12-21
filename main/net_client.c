@@ -26,6 +26,7 @@
 #include <freertos/task.h>
 #include <freertos/event_groups.h>
 #include <esp_crt_bundle.h>
+#include <esp_random.h>
 #include <esp_http_client.h>
 #include <lwip/apps/sntp.h>
 
@@ -152,68 +153,282 @@ esp_err_t net_get(const char *path, char *buf, size_t cap, size_t *out_len)
     return got > 0 ? ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
-/* Parse /rows manifest: {"rows":[{"id":"...","ver":N,"ep":N},...]} and
- * fetch each envelope; decrypt; batch to the P4. */
-static void sync_rows(void)
+/* ---- /rows manifest walk (pure; host-tested by scripts/net_selftest) ----
+ *
+ * Manifest shape (§9): {"rows":[{"id":"...","ver":N,"ep":N},...]}.
+ * The walk below is deliberately field-order-robust: each row is
+ * parsed as a bounded {} object (its id extracted from within its own
+ * braces), so "ver"/"ep" tokens of neighbouring rows can never bleed
+ * into a row's parse. ver/ep are NOT taken from the manifest at all —
+ * the fetched envelope carries its own (§9) and net_rows.c uses those
+ * (the envelope is the AAD authority, §6).
+ *
+ * Two passes: the array is validated COMPLETE before any row is
+ * fetched (a manifest whose "rows" array has no closing ']' is a
+ * truncated read — §7's full working set is ~5.9 KB, so a read that
+ * stops mid-array means the buffer is smaller than the server's
+ * manifest). A truncated manifest is logged and retried on the next
+ * sync cycle; a prefix of it is never silently ingested. */
+
+/* Largest manifest we buffer: §7's working set is ~100 rows. A
+ * worst-case row entry (64-char id + 10-digit ver + 10-digit ep +
+ * JSON punctuation) is ~107 B, so 100 rows measure ~10.7 KB; 16 KB
+ * covers that with ~50% margin. A server exceeding it fails the
+ * completeness check below (honest log + retry), never a prefix. */
+#define MANIFEST_MAX 16384
+
+static bool is_ws(char c)
 {
-    static char manifest[4096];
+    return c == ' ' || c == '\n' || c == '\r' || c == '\t';
+}
+
+/* Given s[open] == '[' or '{': return the offset of the MATCHING
+ * closer, honouring JSON strings (with escapes) and nested
+ * containers; (size_t)-1 if the container is unterminated before
+ * end (truncated). */
+static size_t json_container_end(const char *s, size_t end, size_t open)
+{
+    char want;
+    char open_c = s[open];
+    int depth = 1;
+    bool in_str = false;
+    size_t i = open + 1;
+    want = (open_c == '[') ? ']' : '}';
+    if (open_c != '[' && open_c != '{') {
+        return (size_t)-1;
+    }
+    while (i < end) {
+        char c = s[i];
+        if (in_str) {
+            if (c == '\\' && i + 1 < end) {
+                i += 2;   /* escaped char: skip both */
+                continue;
+            }
+            if (c == '"') {
+                in_str = false;
+            }
+        } else {
+            if (c == '"') {
+                in_str = true;
+            } else if (c == '[' || c == '{') {
+                depth++;
+            } else if (c == ']' || c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return (c == want) ? i : (size_t)-1;
+                }
+            }
+        }
+        i++;
+    }
+    return (size_t)-1;   /* ran off the end: unterminated */
+}
+
+/* Extract the "id" value from ONE bounded row object
+ * s[open..close) (open at '{', close at its '}'): a proper key/value
+ * walk, immune to field order and to "id"-shaped text inside other
+ * values (the value of a string field cannot contain an unescaped
+ * quote, so a key token can only be a key). Returns false if the
+ * object has no well-formed id. */
+static bool manifest_row_id(const char *s, size_t open, size_t close,
+                            char *id_out /* 64 bytes */)
+{
+    size_t i = open + 1;
+    while (i < close) {
+        /* key */
+        while (i < close && is_ws(s[i])) {
+            i++;
+        }
+        if (i >= close || s[i] != '"') {
+            return false;
+        }
+        i++;
+        size_t ks = i;
+        while (i < close && s[i] != '"') {
+            i++;
+        }
+        if (i >= close) {
+            return false;
+        }
+        char key[16] = { 0 };
+        size_t kn = i - ks;
+        if (kn >= sizeof(key)) {
+            kn = sizeof(key) - 1;   /* keys are short: "id"/"ver"/"ep" */
+        }
+        memcpy(key, s + ks, kn);
+        i++;   /* closing quote */
+        while (i < close && is_ws(s[i])) {
+            i++;
+        }
+        if (i >= close || s[i] != ':') {
+            return false;
+        }
+        i++;
+        while (i < close && is_ws(s[i])) {
+            i++;
+        }
+        if (i >= close) {
+            return false;
+        }
+        if (strcmp(key, "id") == 0 && s[i] == '"') {
+            i++;
+            size_t vs = i;
+            while (i < close && s[i] != '"') {
+                i++;
+            }
+            if (i >= close) {
+                return false;
+            }
+            size_t vn = i - vs;
+            if (vn < 1 || vn > 63) {
+                return false;
+            }
+            memcpy(id_out, s + vs, vn);
+            id_out[vn] = 0;
+            return true;   /* first id key wins; done */
+        }
+        /* skip this key's value: string / container / number-literal */
+        if (s[i] == '"') {
+            i++;
+            while (i < close && s[i] != '"') {
+                if (s[i] == '\\' && i + 1 < close) {
+                    i++;
+                }
+                i++;
+            }
+            if (i >= close) {
+                return false;
+            }
+            i++;
+        } else if (s[i] == '[' || s[i] == '{') {
+            size_t e = json_container_end(s, close, i);
+            if (e == (size_t)-1) {
+                return false;
+            }
+            i = e + 1;
+        } else {
+            while (i < close && s[i] != ',' && s[i] != '}') {
+                i++;
+            }
+        }
+        /* comma or object end */
+        while (i < close && is_ws(s[i])) {
+            i++;
+        }
+        if (i < close && s[i] == ',') {
+            i++;
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
+/* §6 id charset: [a-z0-9:-], 1..63 chars — the id is spliced into a
+ * URL; anything else is refused (audit P2 #14). */
+static bool manifest_id_ok(const char *id)
+{
+    size_t n = strlen(id);
+    if (n < 1 || n > 63) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == ':' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Parse /rows manifest: {"rows":[{"id":"...","ver":N,"ep":N},...]} and
+ * fetch each envelope; decrypt; batch to the P4. Returns the number of
+ * envelope GETs dispatched. */
+static size_t sync_rows(void)
+{
+    static char manifest[MANIFEST_MAX];
     size_t len = 0;
     if (net_get("/rows", manifest, sizeof(manifest) - 1, &len) != ESP_OK) {
-        return;
+        return 0;
     }
-    /* Hand-parse: strict minimal JSON walk (row_json style but for the
-     * manifest shape). */
-    char *p = strstr(manifest, "\"rows\"");
-    if (!p) {
-        return;
+    char *rows_k = strstr(manifest, "\"rows\"");
+    if (!rows_k) {
+        ESP_LOGW(TAG, "rows manifest has no \"rows\" array");
+        return 0;
     }
-    p = strchr(p, '[');
-    if (!p) {
-        return;
+    char *lb = strchr(rows_k, '[');
+    if (!lb) {
+        ESP_LOGW(TAG, "rows manifest: \"rows\" is not an array");
+        return 0;
     }
-    p++;
-    while (1) {
-        char *id_s = strstr(p, "\"id\"");
-        if (!id_s) {
-            break;
-        }
-        char *v_s = strstr(p, "\"ver\"");
-        char *e_s = strstr(p, "\"ep\"");
-        if (!v_s || !e_s) {
-            break;
-        }
-        char id[64] = { 0 };
-        if (sscanf(id_s + 5, "\"%63[^\"]\"", id) != 1) {
-            break;
-        }
-        uint32_t ver = (uint32_t)strtoul(v_s + 6, NULL, 10);
-        uint32_t ep  = (uint32_t)strtoul(e_s + 5, NULL, 10);
+    /* PASS 1 — completeness: the rows array must close inside the
+     * buffer. A missing ']' means the read was truncated mid-array
+     * (buffer < manifest): log + retry next sync cycle; ingesting
+     * the parsed prefix would silently hide every row beyond the cut. */
+    size_t lb_i = (size_t)(lb - manifest);
+    size_t arr_end = json_container_end(manifest, len, lb_i);
+    if (arr_end == (size_t)-1) {
+        ESP_LOGW(TAG, "rows manifest truncated at %u bytes (no closing ']') "
+                 "- not ingested, retry next sync", (unsigned)len);
+        return 0;
+    }
 
-        /* fetch envelope */
-        static char env[8192];
-        char path[80];
-        snprintf(path, sizeof(path), "/rows/%s", id);
-        size_t elen = 0;
-        if (net_get(path, env, sizeof(env) - 1, &elen) == ESP_OK) {
-            /* envelope: {"id","ver","ep","nonce"<b64>,"ct"<b64>} — the
-             * b64 payloads are parsed in net_rows.c (base64 decode +
-             * crypto decrypt + bus batch). */
-            extern void net_rows_ingest(const char *env, size_t len,
-                                        const char *id, uint32_t ver, uint32_t ep);
-            net_rows_ingest(env, elen, id, ver, ep);
+    /* PASS 2 — walk the row objects and fetch each one's envelope. */
+    size_t p = lb_i + 1;
+    size_t fetched = 0, skipped = 0;
+    while (1) {
+        while (p < arr_end && is_ws(manifest[p])) {
+            p++;
         }
-        /* advance past THIS row's closing brace; anchoring on the row's
-         * own "ver" token re-finds it (strstr is inclusive) and re-fetches
-         * the same row with the previous row's ver/ep forever */
-        char *nx = strchr(e_s, '}');
-        if (!nx) {
+        if (p >= arr_end) {
+            break;   /* end of array (']' at arr_end) */
+        }
+        if (manifest[p] != '{') {
+            ESP_LOGW(TAG, "manifest: garbage at row %u - stopping", (unsigned)fetched);
             break;
         }
-        p = nx + 1;
-        if (p >= manifest + len) {
+        size_t row_end = json_container_end(manifest, arr_end, p);
+        if (row_end == (size_t)-1) {
+            /* cannot happen after PASS 1 (array validated); defensive */
             break;
         }
+        char id[64];
+        if (!manifest_row_id(manifest, p, row_end, id) ||
+            !manifest_id_ok(id)) {
+            ESP_LOGW(TAG, "manifest: bad row id (row %u) - skipped",
+                     (unsigned)fetched);
+            skipped++;
+        } else {
+            static char env[8192];
+            char path[80];
+            snprintf(path, sizeof(path), "/rows/%s", id);
+            size_t elen = 0;
+            if (net_get(path, env, sizeof(env) - 1, &elen) == ESP_OK) {
+                /* envelope: {"id","ver","ep","nonce"<b64>,"ct"<b64>} —
+                 * id/ver/ep/nonce/ct are parsed in net_rows.c (the
+                 * envelope's OWN fields are the AAD authority, §6/§9). */
+                extern void net_rows_ingest(const char *env, size_t len);
+                net_rows_ingest(env, elen);
+                fetched++;
+            } else {
+                ESP_LOGW(TAG, "row %s fetch failed - will retry next sync", id);
+                skipped++;
+            }
+        }
+        p = row_end + 1;
+        while (p < arr_end && is_ws(manifest[p])) {
+            p++;
+        }
+        if (p < arr_end && manifest[p] == ',') {
+            p++;
+            continue;
+        }
+        break;   /* ']' or garbage — either way the loop top decides */
     }
+    ESP_LOGI(TAG, "rows sync: %u fetched, %u skipped",
+             (unsigned)fetched, (unsigned)skipped);
+    return fetched;
 }
 
 /* Radios suspend (night modes): the bus server relays the app mode. */

@@ -52,8 +52,19 @@ void clock_row_cache_replace(const clock_alarm_t *alarms, size_t count);
 void clock_row_cache_set_last_fired(const char *alm_id, const char *date);
 void clock_row_cache_cal(clock_cal_bucket_t *out, size_t *count_io);
 void clock_row_cache_cal_replace(const clock_cal_bucket_t *buckets, size_t count);
+/* §12 reader rule: events for ONE packed date across all buckets, under
+ * the lock (the stack-safe read path — a 23-bucket snapshot is ~40 KB,
+ * too big for the 4 KB stacks ui_calendar_refresh runs on). */
+size_t clock_row_cache_cal_events(uint16_t date_packed,
+                                  clock_cal_event_t *out, size_t cap);
+/* §12/§13 ingest: replace-or-append ONE bucket/todo by row id, in
+ * place under the cache lock (row_json.c calls these per decrypted
+ * row; the whole-cache _replace variants are too stack-hungry for the
+ * bus rx task at cal/todo sizes). */
+void clock_row_cache_cal_merge(const clock_cal_bucket_t *bucket);
 void clock_row_cache_todo(clock_todo_t *out, size_t *count_io);
 void clock_row_cache_todo_replace(const clock_todo_t *todos, size_t count);
+void clock_row_cache_todo_merge(const clock_todo_t *todo);
 
 void clock_settings_load(clock_settings_t *out);
 void clock_settings_store(const clock_settings_t *in);

@@ -22,6 +22,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <dirent.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 
 #include "sensor_history.h"
 #include "clock_model.h"
@@ -32,12 +35,21 @@
 time_t clock_time_epoch(void);        /* defined here, test-controlled */
 int32_t clock_time_tz_offset(void) { return 0; }   /* UTC for determinism */
 
-static time_t g_epoch;
+/* _Atomic so the concurrency mode can advance the epoch on the producer
+ * thread while the reader (and sensor_history_query itself) loads it —
+ * plain assignment/loads on _Atomic are seq_cst, so the other single-
+ * threaded modes are unaffected. */
+static _Atomic time_t g_epoch;
 int64_t g_hist_uptime_us;
-time_t clock_time_epoch(void) { return g_epoch; }
+time_t clock_time_epoch(void) { return atomic_load(&g_epoch); }
 
 static int g_fsync_calls;
 int fsync(int fd) { (void)fd; g_fsync_calls++; return 0; }  /* interposed */
+
+/* ---- harness-only diagnostics of the query path (main/sensor_history.c;
+ * NOT part of the pinned API — declared here on purpose) --------------- */
+void sensor_history_query_diag(uint32_t *optimistic, uint32_t *detects,
+                               uint32_t *locked);
 
 /* ---- helpers ------------------------------------------------------------ */
 
@@ -366,11 +378,191 @@ static int mode_none(const char *dir)
     return g_fail;
 }
 
+/* ---- mode: concurrency (the seqlock proof) -------------------------------
+ *
+ * A producer thread hammers sensor_history_push (fresh minute every
+ * push, deterministic value per minute, enough pushes to wrap the
+ * 48 h ring ~40 times) while the main thread queries concurrently.
+ * Every returned sample must be an EXACT (ts, val) pair of one pushed
+ * minute — a torn sample (ts of one slot + val of an overwritten one,
+ * possible when the writer wraps the ring mid-scan) shows up as a
+ * value mismatch. Counts must be exactly hours*60 (or one less: the
+ * producer sets the epoch one push ahead, so the query's now-filter
+ * can cut the newest minute — both bounds are asserted, nothing else
+ * is acceptable).
+ *
+ * Storage stays un-initialised on purpose: this mode races the RAM
+ * rings (the locked critical sections under test); the CSV layer is
+ * single-writer by construction (only push writes it) and is covered
+ * by the other modes. */
+#define CONC_PUSHES   120000
+#define CONC_HOURS    24u
+#define CONC_WARMUP   3000     /* strict checks start after this minute */
+
+static time_t conc_base;                 /* base epoch (day_base()) */
+static _Atomic long g_pub_min;           /* last COMPLETED push (-1 = none) */
+static _Atomic int g_producer_done;
+
+static float conc_val(long m)
+{
+    /* (m % 97) * 1.25 + 400: every intermediate is exactly
+     * representable in float, so a mismatch is unambiguous. */
+    return 400.0f + (float)(m % 97) * 1.25f;
+}
+
+static clock_sensors_t conc_snap(long m)
+{
+    clock_sensors_t s = mk_snap(conc_val(m), 60 + (int)(m % 40),
+                                20.0f + (float)(m % 90) * 0.25f,
+                                45.0f + (float)(m % 20),
+                                conc_val(m) + 3.0f, (m % 2) == 0);
+    return s;
+}
+
+static void *conc_producer(void *arg)
+{
+    (void)arg;
+    for (long m = 0; m < CONC_PUSHES; m++) {
+        /* epoch FIRST, push second: the reader's window proof below
+         * relies on the producer being at most ONE minute ahead of
+         * the pushed set. */
+        atomic_store(&g_epoch, (time_t)(conc_base + m * 60));
+        clock_sensors_t s = conc_snap(m);
+        sensor_history_push(&s);
+        atomic_store(&g_pub_min, m);
+        sched_yield();
+    }
+    atomic_store(&g_producer_done, 1);
+    return NULL;
+}
+
+static int mode_concurrency(const char *dir)
+{
+    (void)dir;   /* RAM rings only — see the mode comment */
+    setenv("SENSOR_HISTORY_DIR", dir, 1);
+    conc_base = day_base();
+    atomic_store(&g_epoch, (time_t)conc_base);
+    atomic_store(&g_pub_min, -1);
+    atomic_store(&g_producer_done, 0);
+
+    uint32_t ts[1500];
+    float val[1500];
+
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, conc_producer, NULL) == 0, "pthread");
+
+    /* warm-up: no assertions until the ring is deep (window full and
+     * wrapping has begun) — the early minutes legitimately return
+     * fewer samples. */
+    while (atomic_load(&g_pub_min) < CONC_WARMUP &&
+           !atomic_load(&g_producer_done)) {
+        sched_yield();
+    }
+    CHECK(atomic_load(&g_pub_min) >= CONC_WARMUP, "producer reached warmup");
+
+    long iter = 0;
+    while (!atomic_load(&g_producer_done) || iter < 500) {
+        bool lux = (iter & 1) != 0;   /* alternate: dense + gap-y ring */
+        sensor_hist_kind_t k = lux ? SENSOR_HIST_LUX : SENSOR_HIST_CO2;
+        long base_min = (long)(conc_base / 60);
+        time_t e0 = atomic_load(&g_epoch);
+        long p0 = (long)((e0 - conc_base) / 60);
+        size_t n = sensor_history_query(k, CONC_HOURS, ts, val, 1500);
+        time_t e1 = atomic_load(&g_epoch);
+        long p1 = (long)((e1 - conc_base) / 60);
+
+        /* EXACT count bounds under a racing producer. The query's
+         * `now` is read once at entry; every push that lands before
+         * the ring snapshot can only SHRINK the visible window by
+         * that many minutes (d = now - ring_newest <= pushes during
+         * the query, and the observable epoch advance e1-e0 bounds
+         * exactly those pushes). So:
+         *   n <= want                (window is fixed by `now`)
+         *   n >= want - 1 - (e1-e0)  (anything smaller = LOST sample)
+         * CO2 is valid every minute; LUX only even minutes (parity
+         * costs at most one more). n == 0 is the legitimate extreme:
+         * under flat-out hammering the producer can wrap the whole
+         * 48 h ring past the query's window mid-flight — the data is
+         * genuinely aged out, and the settled checks below pin the
+         * exact content once the producer has joined. */
+        size_t want = (size_t)(CONC_HOURS * 60u) - (lux ? 720u : 0u);
+        long adv = p1 - p0;    /* producer minutes during this query */
+        CHECK(n <= want, "iter %ld kind %d n=%zu > want %zu",
+              iter, (int)k, n, want);
+        CHECK((long)n + adv >= (long)want - 1 - (lux ? 1 : 0),
+              "iter %ld kind %d LOST samples: n=%zu adv=%ld want=%zu",
+              iter, (int)k, n, adv, want);
+        if (n > 0) {
+            /* no sample the producer never pushed (no fabrication) */
+            CHECK(ts[n - 1] <= (uint32_t)(base_min + p1),
+                  "iter %ld newest %u > p1 %ld", iter, ts[n - 1], p1);
+            /* newest is at most one minute behind the reader's epoch
+             * load (two for LUX: the epoch can lead by one AND the
+             * newest LUX sample is the last EVEN minute) */
+            CHECK(ts[n - 1] >= (uint32_t)(base_min + p0 - 1 - (lux ? 1 : 0)),
+                  "iter %ld newest %u < p0-1 %ld", iter, ts[n - 1], p0 - 1);
+            /* oldest consistent with the window start */
+            CHECK(ts[0] >= (uint32_t)(base_min + p0 - (long)(CONC_HOURS * 60u)),
+                  "iter %ld oldest %u", iter, ts[0]);
+        }
+        long step = lux ? 2 : 1;
+        for (size_t i = 0; i < n; i++) {
+            if (i > 0) {
+                CHECK((long)ts[i] - (long)ts[i - 1] == step,
+                      "iter %ld gap at %zu: %u -> %u", iter, i,
+                      ts[i - 1], ts[i]);
+            }
+            /* THE tear check: every val must match the deterministic
+             * value of ITS OWN minute exactly. LUX carries val+3 (a
+             * distinct curve from CO2 — a ts/val pair from two
+             * different kinds' rings can never alias). */
+            long m = (long)ts[i] - base_min;
+            float want_v = conc_val(m) + (lux ? 3.0f : 0.0f);
+            CHECK(val[i] == want_v,
+                  "iter %ld TORN sample i=%zu ts=%u val=%.3f want=%.3f",
+                  iter, i, ts[i], (double)val[i], (double)want_v);
+        }
+        iter++;
+    }
+    CHECK(pthread_join(th, NULL) == 0, "join");
+    printf("  concurrency: %ld strict queries, %ld pushes\n", iter,
+           (long)CONC_PUSHES);
+
+    /* settled store: exact full-window content after the join (24 h
+     * window: fits the 1500-slot arrays with all 1440 minutes present) */
+    long last = CONC_PUSHES - 1;
+    long base_min = (long)(conc_base / 60);
+    size_t n = sensor_history_query(SENSOR_HIST_CO2, 24, ts, val, 1500);
+    CHECK(n == 1440, "settled co2 n=%zu", n);
+    for (size_t i = 0; i < n; i++) {
+        long m = (long)ts[i] - base_min;
+        CHECK(m == last - 1439 + (long)i, "settled ts at %zu", i);
+        CHECK(val[i] == conc_val(m), "settled val at %zu", i);
+    }
+    n = sensor_history_query(SENSOR_HIST_LUX, 24, NULL, NULL, 0);
+    CHECK(n == 720, "settled lux count n=%zu", n);
+
+    /* path diagnostics: the optimistic path must have been EXERCISED
+     * (a silent always-locked fallback would pass every check above
+     * while proving nothing), and the seqlock must have DETECTED real
+     * concurrent writers (each detection = one potentially torn scan
+     * discarded). */
+    uint32_t opt = 0, det = 0, lck = 0;
+    sensor_history_query_diag(&opt, &det, &lck);
+    printf("  query paths: optimistic=%u detects=%u locked=%u\n", opt, det,
+           lck);
+    CHECK(opt > 0, "optimistic path never completed a query");
+    CHECK(det > 0, "seqlock never detected a concurrent writer (the "
+          "tear-avoidance path was not exercised)");
+    return g_fail;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
         fprintf(stderr, "usage: %s <mode> <dir>\nmodes: live backfill "
-                "rollover timedflush degrade prune none\n", argv[0]);
+                "rollover timedflush degrade prune concurrency none\n",
+                argv[0]);
         return 2;
     }
     int rc;
@@ -380,9 +572,10 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "timedflush")) { rc = mode_timedflush(argv[2]); }
     else if (!strcmp(argv[1], "degrade")) { rc = mode_degrade(argv[2]); }
     else if (!strcmp(argv[1], "prune"))   { rc = mode_prune(argv[2]); }
+    else if (!strcmp(argv[1], "concurrency")) { rc = mode_concurrency(argv[2]); }
     else if (!strcmp(argv[1], "none"))    { rc = mode_none(argv[2]); }
     else { fprintf(stderr, "unknown mode %s\n", argv[1]); return 2; }
-    printf("MODE %-10s: %s (failures: %d)\n", argv[1], rc ? "FAIL" : "PASS",
+    printf("MODE %-12s: %s (failures: %d)\n", argv[1], rc ? "FAIL" : "PASS",
            rc);
     return rc ? 1 : 0;
 }

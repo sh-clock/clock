@@ -277,10 +277,11 @@ void crypto_engine_occ_hex(const char *alm, const char *date, char out[17])
 esp_err_t crypto_engine_setup_install(const uint8_t aes1[32],
                                       const uint8_t auth[32])
 {
-    /* X25519 setup channel (bus_proto.h v5.2): the keys were DERIVED
-     * on-device from the pairing handshake — they never crossed the
-     * wire. Persists exactly like the boot-time NVS layout so
-     * crypto_engine_init() finds them next boot. */
+    /* §8.5 setup channel (v5.8): AES1 + AUTH_CLOCK arrived SEALED under
+     * K_setup and were unsealed in setup_channel.c — they crossed the
+     * bus only as AEAD ciphertext the P4 relayed without ever holding
+     * a key that could open it. Persists exactly like the boot-time NVS
+     * layout so crypto_engine_init() finds them next boot. */
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
         return ESP_FAIL;

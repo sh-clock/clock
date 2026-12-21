@@ -31,12 +31,79 @@
 #include "clock_model.h"
 #include "clock_app.h"
 #include "sensor_hal.h"
+#include "sensors_sim.h"
 #include "pps_time.h"
 #include "sim_hw.h"
 #include "power_modes.h"
 #include "alarm_engine.h"
 
 static const char *TAG = "sensorsim";
+
+/* -------- fault injection (audit 2c; harness-only API) --------------
+ * Models the REAL drivers' failure paths so the honest disconnected UI
+ * states are reachable in sim builds. Never called by the app; with no
+ * fault injected the behavior is EXACTLY the previous happy path.
+ * Per-fault observable semantics (see sensors_sim.h for the full
+ * table): DISCONNECTED = probe fails from the first poll;
+ * TIMEOUT/GARBAGE = the driver's watchdog window first (connected,
+ * no valid data), then the same honest disconnect the real driver
+ * reports (LD2450 5 polls, LD6003 3, GPS 60; scd30 keeps connected
+ * with no data — its "data not ready" path; veml7700/gt911 have no
+ * watchdog: every read errors). */
+static sensors_sim_fault_t s_fault[SENSORS_SIM_SENSOR_COUNT];
+static uint32_t s_fault_polls[SENSORS_SIM_SENSOR_COUNT];
+static bool s_fault_logged[SENSORS_SIM_SENSOR_COUNT];
+
+/* Watchdog windows in polls (the sensor task polls at ~1 Hz —
+ * ld2450.c 5 s, ld6003.c 3 s, gps_nmea.c 60 s). */
+static uint32_t fault_window(sensors_sim_sensor_t s)
+{
+    switch (s) {
+    case SENSORS_SIM_LD2450: return 5;
+    case SENSORS_SIM_LD6003: return 3;
+    case SENSORS_SIM_GPS:    return 60;
+    default:                 return 0;   /* i2c/touch: immediate */
+    }
+}
+
+/* True once a TIMEOUT/GARBAGE fault's watchdog window has elapsed. */
+static bool fault_fired(sensors_sim_sensor_t s)
+{
+    return s_fault[s] != SENSORS_SIM_FAULT_NONE &&
+           s_fault_polls[s] >= fault_window(s);
+}
+
+void sensors_sim_inject_fault(sensors_sim_sensor_t sensor,
+                               sensors_sim_fault_t fault)
+{
+    if ((int)sensor < 0 || sensor >= SENSORS_SIM_SENSOR_COUNT ||
+        s_fault[sensor] == fault) {
+        return;
+    }
+    s_fault[sensor] = fault;
+    s_fault_polls[sensor] = 0;
+    s_fault_logged[sensor] = false;
+    static const char *names[] = { "ld2450", "scd30", "veml7700",
+                                   "ld6003", "gps", "gt911" };
+    static const char *kinds[] = { "none", "disconnected (probe fails)",
+                                   "timeout (no data)",
+                                   "garbage frames (CRC fails)" };
+    ESP_LOGW(TAG, "sim fault: %s -> %s", names[sensor], kinds[fault]);
+    if (sensor == SENSORS_SIM_GT911 && fault != SENSORS_SIM_FAULT_NONE) {
+        /* gt911_touch.c on i2c errors releases the sample (LVGL sees
+         * RELEASED) — inject the same released sample. */
+        gt911_sample_t rel = { 0, 0, false, 0 };
+        gt911_inject_sample(&rel);
+    }
+}
+
+sensors_sim_fault_t sensors_sim_fault_of(sensors_sim_sensor_t sensor)
+{
+    if ((int)sensor < 0 || sensor >= SENSORS_SIM_SENSOR_COUNT) {
+        return SENSORS_SIM_FAULT_NONE;
+    }
+    return s_fault[sensor];
+}
 
 /* -------- scripted day (seconds into the sim) --------------------------
  * 0..30   nobody present, dark (night)          -> NIGHT_SLEEP expected
@@ -99,6 +166,26 @@ static bool sim_light_on(void)
 static void sim_scd30(clock_sensors_t *sn)
 {
     int64_t t = esp_timer_get_time() / 1000000;
+    switch (s_fault[SENSORS_SIM_SCD30]) {
+    case SENSORS_SIM_FAULT_DISCONNECTED:
+        /* scd30.c !s_ok / bus error: honest disconnect, no data */
+        sn->scd30_connected = false;
+        sn->co2_valid = false;
+        return;
+    case SENSORS_SIM_FAULT_TIMEOUT:
+        /* scd30.c "connected, data not ready yet" (rd[1]&1 == 0) */
+        sn->scd30_connected = true;
+        sn->co2_valid = false;
+        return;
+    case SENSORS_SIM_FAULT_GARBAGE:
+        /* scd30.c CRC mismatch: LOGW + early return — connected keeps
+         * its value, no valid data this poll */
+        sn->scd30_connected = true;
+        sn->co2_valid = false;
+        return;
+    default:
+        break;
+    }
     sn->co2_ppm = 420.0f + 200.0f * sinf((float)t / 97.0f)
                 + (sim_presence() ? 180.0f : 0.0f);
     sn->temperature_c = 21.5f + 1.2f * sinf((float)t / 311.0f);
@@ -111,21 +198,51 @@ static void sim_radars(clock_sensors_t *sn)
 {
     int64_t t = esp_timer_get_time() / 1000000;
     bool present = sim_presence() && !sim_alarm_absent(t);
-    sn->presence = present;
-    sn->hr_valid = present;
-    sn->heart_rate_bpm = present ? (uint8_t)(62 + (t % 8)) : 0;
-    sn->ld6003_connected = true;
-    /* LD2450: same occupancy with a moving target position; "light
-     * gate": presence needs 2 consecutive frames (implemented in the
-     * driver) — sim just exposes the ground truth. */
-    sn->ld2450_present = present;
-    sn->ld2450_moving = present;    /* scripted occupant walks about */
-    sn->ld2450_x_mm = (int16_t)(800 * cosf((float)t / 5.0f));
-    sn->ld2450_y_mm = (int16_t)(600 * sinf((float)t / 7.0f));
-    sn->ld2450_connected = true;
+
+    /* LD2450 fault modeling (ld2450.c: no valid frame for 5 s =>
+     * disconnected + no presence verdict; during the window frames
+     * are dropped so present=false, position frozen). */
+    if (s_fault[SENSORS_SIM_LD2450] == SENSORS_SIM_FAULT_DISCONNECTED ||
+        fault_fired(SENSORS_SIM_LD2450)) {
+        sn->ld2450_present = false;
+        sn->ld2450_moving = false;
+        sn->ld2450_connected = false;
+    } else if (s_fault[SENSORS_SIM_LD2450] != SENSORS_SIM_FAULT_NONE) {
+        sn->ld2450_present = false;
+        sn->ld2450_moving = false;
+        sn->ld2450_connected = true;
+    } else {
+        sn->ld2450_present = present;
+        sn->ld2450_moving = present;
+        sn->ld2450_x_mm = (int16_t)(800 * cosf((float)t / 5.0f));
+        sn->ld2450_y_mm = (int16_t)(600 * sinf((float)t / 7.0f));
+        sn->ld2450_connected = true;
+    }
+
+    /* LD6003 fault modeling (ld6003.c: 3 s silent gap => disconnected,
+     * no fake presence/HR). */
+    if (s_fault[SENSORS_SIM_LD6003] == SENSORS_SIM_FAULT_DISCONNECTED ||
+        fault_fired(SENSORS_SIM_LD6003)) {
+        sn->ld6003_connected = false;
+        sn->presence = false;
+        sn->hr_valid = false;
+        sn->heart_rate_bpm = 0;
+    } else if (s_fault[SENSORS_SIM_LD6003] != SENSORS_SIM_FAULT_NONE) {
+        /* watchdog window: link up but no parseable frame */
+        sn->ld6003_connected = true;
+        sn->presence = false;
+        sn->hr_valid = false;
+        sn->heart_rate_bpm = 0;
+    } else {
+        sn->ld6003_connected = true;
+        sn->presence = present;
+        sn->hr_valid = present;
+        sn->heart_rate_bpm = present ? (uint8_t)(62 + (t % 8)) : 0;
+    }
+
     /* ALARM mode powers the LD6003 down (brownout risk): it reports no
      * presence/HR then, leaving the LD2450 as the primary sensor. */
-    if (power_modes_get() == CLOCK_MODE_ALARM) {
+    if (power_modes_get() == CLOCK_MODE_ALARM && s_fault[SENSORS_SIM_LD6003] == SENSORS_SIM_FAULT_NONE) {
         sn->presence = false;
         sn->hr_valid = false;
         sn->heart_rate_bpm = 0;
@@ -146,6 +263,13 @@ static void sim_veml7700(clock_sensors_t *sn)
 {
     /* day = bright (>= 300 lx), night dark unless "light on" */
     int64_t t = esp_timer_get_time() / 1000000;
+    if (s_fault[SENSORS_SIM_VEML7700] != SENSORS_SIM_FAULT_NONE) {
+        /* veml7700.c: ANY read error (garbage included — the chip has
+         * no CRC layer) = disconnected, no data. */
+        sn->veml7700_connected = false;
+        sn->lux_valid = false;
+        return;
+    }
     if (t < 200) {
         sn->lux = sim_light_on() ? 210.0f : 0.4f;   // night
     } else {
@@ -158,6 +282,19 @@ static void sim_veml7700(clock_sensors_t *sn)
 static void sim_gps(clock_sensors_t *sn)
 {
     int64_t t = esp_timer_get_time() / 1000000;
+    if (s_fault[SENSORS_SIM_GPS] == SENSORS_SIM_FAULT_DISCONNECTED ||
+        fault_fired(SENSORS_SIM_GPS)) {
+        /* gps_nmea.c 60 s watchdog: drop fix/signal/connected; sats
+         * and uncertainty pass through STALE (untouched); the epoch
+         * is NOT touched (PPS still valid). */
+        sn->gps_connected = false;
+        sn->gps_fix = false;
+        sn->gps_signal = 0;
+        return;
+    }
+    if (s_fault[SENSORS_SIM_GPS] != SENSORS_SIM_FAULT_NONE) {
+        return;   /* inside the watchdog window: last state stands */
+    }
     sn->gps_fix = true;
     sn->gps_sats = (uint8_t)(6 + (t % 5));
     sn->gps_signal = sn->gps_sats >= 9 ? 4 : (sn->gps_sats >= 8 ? 3 :
@@ -176,6 +313,20 @@ void sensor_hal_poll_all(void)
     sim_veml7700(&sn);
     sim_gps(&sn);
     clock_sensors_store(&sn);
+    /* advance the per-sensor fault clocks (the sensor task polls at
+     * ~1 Hz — the watchdog windows count polls) */
+    for (int s = 0; s < SENSORS_SIM_SENSOR_COUNT; s++) {
+        if (s_fault[s] != SENSORS_SIM_FAULT_NONE &&
+            !fault_fired((sensors_sim_sensor_t)s) &&
+            ++s_fault_polls[s] >= fault_window((sensors_sim_sensor_t)s) &&
+            fault_window((sensors_sim_sensor_t)s) > 0 && !s_fault_logged[s]) {
+            s_fault_logged[s] = true;
+            static const char *names[] = { "ld2450", "scd30", "veml7700",
+                                           "ld6003", "gps", "gt911" };
+            ESP_LOGW(TAG, "sim %s silent %u s — disconnected (watchdog)",
+                     names[s], fault_window((sensors_sim_sensor_t)s));
+        }
+    }
 }
 
 void sensor_hal_ld2450_power(bool on)
@@ -245,8 +396,11 @@ void sensor_hal_ssd1306_on(void) {}
 
 bool sensor_hal_probe_i2c_devices(void)
 {
-    /* sim: everything connected */
-    return true;
+    /* sim: everything connected — unless a harness fault models an
+     * absent chip (scd30/veml7700/gt911 are the I2C devices). */
+    return s_fault[SENSORS_SIM_SCD30] != SENSORS_SIM_FAULT_DISCONNECTED &&
+           s_fault[SENSORS_SIM_VEML7700] != SENSORS_SIM_FAULT_DISCONNECTED &&
+           s_fault[SENSORS_SIM_GT911] != SENSORS_SIM_FAULT_DISCONNECTED;
 }
 
 /* GPS NMEA pump: sim sets the epoch once (absolute, matching the

@@ -61,30 +61,50 @@ void vTaskDelayPublic(uint64_t ms) { fs_lock(); sleep_until(g_now_ms + ms); fs_u
 
 fs_timer_t *fs_timer_arm(uint64_t at_ms, void (*fn)(void *), void *arg)
 {
+    fs_lock();
+    fs_timer_t *t = NULL;
     for (int i = 0; i < MAX_TIMERS; i++) {
-        if (!g_timers[i].armed) { g_timers[i].armed = 1; g_timers[i].at = at_ms; g_timers[i].fn = fn; g_timers[i].arg = arg; return &g_timers[i]; }
+        if (!g_timers[i].armed) { g_timers[i].armed = 1; g_timers[i].at = at_ms; g_timers[i].fn = fn; g_timers[i].arg = arg; t = &g_timers[i]; break; }
     }
-    return NULL;
+    fs_unlock();
+    return t;
 }
-void fs_timer_disarm(fs_timer_t *t) { if (t) t->armed = 0; }
+void fs_timer_disarm(fs_timer_t *t) { if (t) { fs_lock(); t->armed = 0; fs_unlock(); } }
 void fs_poll_hook(void (*fn)(void *)) { if (g_nhooks < MAX_HOOKS) g_hooks[g_nhooks++] = fn; }
 
 void fs_pump(uint64_t real_deadline_us)
 {
     while (!g_stop) {
+        void (*fns[MAX_TIMERS])(void *); void *args[MAX_TIMERS];
+        int nf = 0;
         fs_lock();
         uint64_t d = min_deadline();
         if (d && d > g_now_ms) { g_now_ms = d; }
-        /* fire due timers */
+        /* fire due timers — snapshots only; the callbacks run OUTSIDE
+         * g_lock (they re-arm via fs_timer_arm, which takes the lock) */
         for (int i = 0; i < MAX_TIMERS; i++) {
             if (g_timers[i].armed && g_timers[i].at <= g_now_ms) {
-                void (*fn)(void *) = g_timers[i].fn; void *arg = g_timers[i].arg;
                 g_timers[i].armed = 0;
-                fn(arg);
+                fns[nf] = g_timers[i].fn; args[nf] = g_timers[i].arg; nf++;
             }
         }
         pthread_cond_broadcast(&g_cond);
         fs_unlock();
+        for (int j = 0; j < nf; j++) if (fns[j]) fns[j](args[j]);
+        for (int i = 0; i < g_nhooks; i++) g_hooks[i](NULL);
+        if (now_us() >= real_deadline_us) return;
+        usleep(1000);
+    }
+}
+
+/* Settle I/O WITHOUT advancing virtual time: run the poll hooks only.
+ * Used between scripted interactions whose frames carry wall-clock ts
+ * — a full fs_pump would race the clock through one keepalive tick per
+ * iteration (~300 s virtual per ms) and every |now - ts| window check
+ * would see stale frames. */
+void fs_poll_only(uint64_t real_deadline_us)
+{
+    while (!g_stop) {
         for (int i = 0; i < g_nhooks; i++) g_hooks[i](NULL);
         if (now_us() >= real_deadline_us) return;
         usleep(1000);
@@ -111,27 +131,41 @@ int fs_queue_send(fs_queue_t *q, const void *item)
     fs_lock(); pthread_cond_broadcast(&g_cond); fs_unlock();
     return 1;
 }
+/* Real xQueueReceive semantics: a send wakes a blocked receiver
+ * IMMEDIATELY — waiting for the virtual deadline would only re-check
+ * the queue when the pump advances time (and a message queued "now"
+ * would look hours stale once the clock raced ahead). So the queue is
+ * re-checked after EVERY wake, including each 2 ms real-time step. */
 int fs_queue_try_recv(fs_queue_t *q, void *out, uint32_t timeout_ms)
 {
+    struct timespec ts;
+    int slot = -1;
+    uint64_t dl = 0;
     fs_lock();
     if (timeout_ms != 0xFFFFFFFFu) {
-        /* virtual-time timeout: register a sleeper deadline */
-        int slot = claim_sleeper(g_now_ms + timeout_ms);
-        uint64_t dl = slot >= 0 ? g_sleeper_dl[slot] : g_now_ms + timeout_ms;
-        while (1) {
-            pthread_mutex_lock(&q->m);
-            if (q->count > 0) { memcpy(out, q->buf + (size_t)q->head * q->item, (size_t)q->item); q->head = (q->head + 1) % q->cap; q->count--; pthread_mutex_unlock(&q->m); if (slot >= 0) g_sleeper_used[slot] = 0; fs_unlock(); return 1; }
-            pthread_mutex_unlock(&q->m);
-            if (g_now_ms >= dl || g_stop) { if (slot >= 0) g_sleeper_used[slot] = 0; fs_unlock(); return 0; }
-            sleep_until(dl);
-        }
+        slot = claim_sleeper(g_now_ms + timeout_ms);   /* pump advances us */
+        dl = slot >= 0 ? g_sleeper_dl[slot] : g_now_ms + timeout_ms;
     }
-    while (1) {
+    for (;;) {
         pthread_mutex_lock(&q->m);
-        if (q->count > 0) { memcpy(out, q->buf + (size_t)q->head * q->item, (size_t)q->item); q->head = (q->head + 1) % q->cap; q->count--; pthread_mutex_unlock(&q->m); fs_unlock(); return 1; }
+        if (q->count > 0) {
+            memcpy(out, q->buf + (size_t)q->head * q->item, (size_t)q->item);
+            q->head = (q->head + 1) % q->cap; q->count--;
+            pthread_mutex_unlock(&q->m);
+            if (slot >= 0) g_sleeper_used[slot] = 0;
+            fs_unlock();
+            return 1;
+        }
         pthread_mutex_unlock(&q->m);
-        if (g_stop) { fs_unlock(); return 0; }
-        sleep_until(g_now_ms + 50);   /* poll */
+        if ((dl && g_now_ms >= dl) || g_stop) {
+            if (slot >= 0) g_sleeper_used[slot] = 0;
+            fs_unlock();
+            return 0;
+        }
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 2 * 1000 * 1000;   /* 2 ms real step */
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&g_cond, &g_lock, &ts);
     }
 }
 struct fs_mutex { pthread_mutex_t m; };
@@ -147,9 +181,20 @@ void esp_fill_random(void *buf, size_t len) { for (size_t i = 0; i < len; i++) (
 
 /* ---- FreeRTOS surface ---------------------------------------------------- */
 typedef void (*task_fn_t)(void *);
-struct thr { pthread_t t; };
+/* pthread_t registry — no heap: the handle the caller may keep points
+ * into this array (vTaskDelete is not used by this harness; the task
+ * list is bounded and tiny). Keeps LeakSanitizer clean. */
+#define MAX_TASKS 8
+static pthread_t g_tasks[MAX_TASKS]; static int g_ntasks;
 int xTaskCreatePub(task_fn_t fn, const char *name, int stack, void *arg, int prio, void **h)
-{ (void)name; (void)stack; (void)prio; struct thr *tr = calloc(1, sizeof(*tr)); if (h) *h = tr; return pthread_create(&tr->t, NULL, (void *(*)(void *))fn, arg) == 0 ? 1 : 0; }
+{
+    (void)name; (void)stack; (void)prio;
+    if (g_ntasks >= MAX_TASKS) return 0;
+    if (pthread_create(&g_tasks[g_ntasks], NULL, (void *(*)(void *))fn, arg) != 0) return 0;
+    if (h) *h = &g_tasks[g_ntasks];
+    g_ntasks++;
+    return 1;
+}
 void vTaskDelayPub(uint32_t ms) { vTaskDelayPublic(ms); }
 
 /* ---- NVS ------------------------------------------------------------------ */

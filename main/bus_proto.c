@@ -79,42 +79,7 @@ int bus_frame_parse(const uint8_t *buf, size_t buf_len, bus_frame_t *out)
     return (int)total;
 }
 
-/* --- v5.3 setup TLVs (pure framing; see bus_proto.h) -------------------- */
-
-size_t bus_setup_tlv_encode(uint8_t type, const uint8_t *value,
-                            uint8_t value_len, uint8_t *out, size_t cap)
-{
-    /* type u8 | len u8 | value[len] — the length byte caps a TLV at 255
-     * value bytes, which covers the sealed wifi blobs (max 92). */
-    if (!out || cap < (size_t)value_len + 2) {
-        return 0;
-    }
-    out[0] = type;
-    out[1] = value_len;
-    if (value_len) {
-        memcpy(out + 2, value, value_len);
-    }
-    return (size_t)value_len + 2;
-}
-
-int bus_setup_tlv_next(const uint8_t *buf, size_t len, size_t *off,
-                       uint8_t *type, const uint8_t **value,
-                       uint8_t *value_len)
-{
-    if (!buf || !off || !type || !value || !value_len || *off >= len) {
-        return -1;
-    }
-    if (len - *off < 2) {
-        return -1;   /* truncated header */
-    }
-    uint8_t t = buf[*off];
-    uint8_t vl = buf[*off + 1];
-    if ((size_t)vl > len - *off - 2) {
-        return -1;   /* value runs past the end of the stream */
-    }
-    *type = t;
-    *value_len = vl;
-    *value = buf + *off + 2;
-    *off += 2 + (size_t)vl;
-    return 0;
-}
+/* v5.8: the v5.3 setup TLV framing (bus_setup_tlv_encode/next) was
+ * removed with the §8.5 rewrite — the sealed wifi credentials now ride
+ * inside the CLI's sealed JSON payload (bus_proto.h "X25519 setup
+ * channel (§8.5)" + "what replaced the v5.3 setup TLVs"). */

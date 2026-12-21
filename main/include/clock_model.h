@@ -105,9 +105,11 @@ typedef struct {
 } clock_cal_event_t;
 
 typedef struct {
+    char     id[4+8+1];              // "cal:" + yyyymmdd (row id)
     clock_cal_event_t events[CLOCK_CAL_EVENTS_MAX];
     uint8_t count;
 } clock_cal_bucket_t;
+#define CLOCK_CAL_BUCKETS_MAX 23     // §12: sliding window [today-1..today+21]
 
 /* Todos (protocol §13 payload, decrypted) */
 #define CLOCK_TODO_MAX 64

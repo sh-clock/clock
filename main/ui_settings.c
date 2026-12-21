@@ -24,15 +24,21 @@
 #include "clock_app.h"
 #include "alarm_engine.h"
 #include "display.h"
+#include "bus_client.h"   /* bus_client_send_sas_confirm (§8.5 step 3) */
 
 static lv_obj_t *scr;
 static lv_obj_t *panel;
 
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
-/* v5.2 setup channel widgets (created in ui_settings_init). */
+/* §8.5 setup channel widgets (created in ui_settings_init). */
 static lv_obj_t *s_setup_status;
 static lv_obj_t *s_setup_pass;
 static lv_obj_t *s_setup_qr;
+/* §8.5 step 3: the SAS comparison surface — the engine's 6 digits
+ * (BUS_T_SAS_SHOW, via setup_channel_on_sas) plus the user's
+ * MATCH/NO-MATCH buttons (BUS_T_SAS_CONFIRM via bus_client). */
+static lv_obj_t *s_setup_sas;
+static lv_obj_t *s_setup_sas_btns;
 #endif
 
 /* ---- slider value labels ----------------------------------------------
@@ -479,6 +485,31 @@ static void alm_switch_cb(lv_event_t *e)
 }
 
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+/* §8.5 step 3: the MATCH / NO-MATCH answer buttons — one answer per
+ * SAS (the engine ignores late confirms in its state machine; hiding
+ * the row keeps a double-tap from answering twice as well). */
+static void sas_answer_cb(lv_event_t *e)
+{
+    intptr_t ok = (intptr_t)lv_event_get_user_data(e);
+    bus_client_send_sas_confirm(ok != 0);
+    if (s_setup_sas_btns) {
+        lv_obj_add_flag(s_setup_sas_btns, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+/* Reset the SAS surface (hidden until digits arrive). Called for a
+ * fresh pairing session (state 1) and on paired (state 2). */
+static void sas_reset(void)
+{
+    if (s_setup_sas) {
+        lv_label_set_text(s_setup_sas, "");
+        lv_obj_add_flag(s_setup_sas, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_setup_sas_btns) {
+        lv_obj_add_flag(s_setup_sas_btns, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 /* Called from the bus rx task via setup_channel.c WITH display_lock
  * held (same pattern as ui_calendar_refresh). state: 1 = QR active
  * (unpaired), 2 = paired; qr/pass are NULL until an announce lands. */
@@ -497,6 +528,10 @@ void ui_settings_setup_update(int state, const char *qr, const char *pass)
     if (s_setup_pass && pass) {
         lv_label_set_text(s_setup_pass, pass);
     }
+    /* state 2: the pairing surface (incl. any SAS leftovers) is done;
+     * state 1 on a NEW announce session: a previous session's SAS must
+     * not linger next to a fresh ephemeral's QR. */
+    sas_reset();
 #if LV_USE_QRCODE
     if (s_setup_qr) {
         if (state == 2) {
@@ -510,6 +545,23 @@ void ui_settings_setup_update(int state, const char *qr, const char *pass)
 #else
     (void)qr;
 #endif
+}
+
+/* §8.5 step 3: the engine's 6 SAS digits (BUS_T_SAS_SHOW) — show them
+ * with the comparison hint and reveal the answer buttons. Called from
+ * the bus rx task via setup_channel.c WITH display_lock held. The
+ * digits are public by design; the secret (K_setup) never leaves the
+ * engine. */
+void ui_settings_setup_sas(const char digits[7])
+{
+    if (!scr || !s_setup_sas) {
+        return;
+    }
+    lv_label_set_text_fmt(s_setup_sas, "Pairing code: %s", digits);
+    lv_obj_clear_flag(s_setup_sas, LV_OBJ_FLAG_HIDDEN);
+    if (s_setup_sas_btns) {
+        lv_obj_clear_flag(s_setup_sas_btns, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 #endif
 
@@ -728,6 +780,39 @@ void ui_settings_init(void)
         lv_label_set_text(s_setup_status, "Waiting for engine...");
         s_setup_pass = lv_label_create(col);
         lv_label_set_text(s_setup_pass, "");
+        /* §8.5 step 3: the SAS digits + answer buttons — hidden until
+         * the engine relays digits (BUS_T_SAS_SHOW via
+         * ui_settings_setup_sas). */
+        s_setup_sas = lv_label_create(col);
+        lv_label_set_text(s_setup_sas, "");
+        lv_obj_set_style_text_font(s_setup_sas, &lv_font_montserrat_20, 0);
+        lv_obj_add_flag(s_setup_sas, LV_OBJ_FLAG_HIDDEN);
+        s_setup_sas_btns = lv_obj_create(col);
+        lv_obj_set_size(s_setup_sas_btns, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_all(s_setup_sas_btns, 0, 0);
+        lv_obj_set_style_border_width(s_setup_sas_btns, 0, 0);
+        lv_obj_set_style_bg_opa(s_setup_sas_btns, LV_OPA_TRANSP, 0);
+        lv_obj_set_flex_flow(s_setup_sas_btns, LV_FLEX_FLOW_ROW);
+        lv_obj_add_flag(s_setup_sas_btns, LV_OBJ_FLAG_HIDDEN);
+        {
+            /* Same button idiom as the HISTORY OPEN button. */
+            static const char *const names[2] = { "MATCH", "NO MATCH" };
+            for (intptr_t i = 0; i < 2; i++) {
+                lv_obj_t *btn = lv_button_create(s_setup_sas_btns);
+                lv_obj_set_size(btn, 110, 40);
+                lv_obj_set_style_radius(btn, 20, 0);
+                lv_obj_set_style_bg_color(
+                    btn, i == 0 ? ui_theme_palette()->primary
+                                : ui_theme_palette()->error, 0);
+                lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+                lv_obj_t *bl = lv_label_create(btn);
+                lv_obj_set_style_text_color(bl, lv_color_hex(0x131318), 0);
+                lv_obj_center(bl);
+                lv_label_set_text(bl, names[i]);
+                lv_obj_add_event_cb(btn, sas_answer_cb, LV_EVENT_CLICKED,
+                                    (void *)i);
+            }
+        }
         /* Real announce pass is a 32-char base32 string: at montserrat_20
          * it measures ~446 px, which would overflow the ~700 px inner
          * panel and push the QR past the panel edge where LVGL clips it

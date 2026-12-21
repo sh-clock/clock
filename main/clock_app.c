@@ -178,6 +178,59 @@ void clock_row_cache_cal_replace(const clock_cal_bucket_t *buckets, size_t count
     xSemaphoreGive(g_app.row_cache_lock);
 }
 
+/* §12 ingest merge: replace-or-append ONE bucket by row id (the alarm
+ * cache's per-row merge, done in place under the lock — the whole-cache
+ * copy-in/copy-out of clock_row_cache_replace would need ~40 KB of
+ * stack for 23 buckets, far beyond the 4 KB bus rx task). A 24th
+ * distinct bucket is refused with a log: the spec window is exactly 23
+ * buckets, so this only ever fires on a misbehaving server (T2: the
+ * honest reaction is to not cache it, like an alarm beyond cap 12). */
+void clock_row_cache_cal_merge(const clock_cal_bucket_t *bucket)
+{
+    xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
+    size_t n = g_app.row_cache.cal_bucket_count;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (strcmp(g_app.row_cache.cal_buckets[i].id, bucket->id) == 0) {
+            g_app.row_cache.cal_buckets[i] = *bucket;   // fresh row replaces
+            break;
+        }
+    }
+    if (i == n) {
+        if (n < 23) {
+            g_app.row_cache.cal_buckets[n] = *bucket;
+            g_app.row_cache.cal_bucket_count = n + 1;
+        } else {
+            ESP_LOGW(TAG, "cal cache full (23) — bucket %s not cached",
+                     bucket->id);
+        }
+    }
+    xSemaphoreGive(g_app.row_cache_lock);
+}
+
+/* §12 reader rule: collect the events for ONE packed date across all
+ * cached buckets, under the lock, into the caller's (small) array.
+ * An event's own date is the render truth — the bucket-day grouping is
+ * storage only. This is the stack-safe read path for ui_calendar: a
+ * whole-cache snapshot (clock_row_cache_cal with 23 buckets) is ~40 KB
+ * and would blow the 4 KB bus rx / LVGL pump stacks it is called on. */
+size_t clock_row_cache_cal_events(uint16_t date_packed,
+                                  clock_cal_event_t *out, size_t cap)
+{
+    size_t n = 0;
+    xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
+    for (size_t b = 0; b < g_app.row_cache.cal_bucket_count && n < cap; b++) {
+        const clock_cal_bucket_t *bk = &g_app.row_cache.cal_buckets[b];
+        for (uint8_t i = 0; i < bk->count && n < cap; i++) {
+            if (bk->events[i].date_packed == date_packed) {
+                out[n++] = bk->events[i];
+            }
+        }
+    }
+    xSemaphoreGive(g_app.row_cache_lock);
+    return n;
+}
+
 void clock_row_cache_todo(clock_todo_t *out, size_t *count_io)
 {
     xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
@@ -198,6 +251,31 @@ void clock_row_cache_todo_replace(const clock_todo_t *todos, size_t count)
     xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
     memcpy(g_app.row_cache.todos, todos, count * sizeof(clock_todo_t));
     g_app.row_cache.todo_count = count;
+    xSemaphoreGive(g_app.row_cache_lock);
+}
+
+/* §13 ingest merge: replace-or-append ONE todo by row id (same
+ * in-place-under-lock pattern as clock_row_cache_cal_merge — a full
+ * 64-todo copy would also be too much stack for the bus rx task). */
+void clock_row_cache_todo_merge(const clock_todo_t *todo)
+{
+    xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
+    size_t n = g_app.row_cache.todo_count;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (strcmp(g_app.row_cache.todos[i].id, todo->id) == 0) {
+            g_app.row_cache.todos[i] = *todo;
+            break;
+        }
+    }
+    if (i == n) {
+        if (n < CLOCK_TODO_MAX) {
+            g_app.row_cache.todos[n] = *todo;
+            g_app.row_cache.todo_count = n + 1;
+        } else {
+            ESP_LOGW(TAG, "todo cache full (64) — %s not cached", todo->id);
+        }
+    }
     xSemaphoreGive(g_app.row_cache_lock);
 }
 

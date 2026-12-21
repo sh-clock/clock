@@ -7,7 +7,9 @@
 #      branch must also compile and stay RAM-only).
 #   2. Plain runs of every mode (48h live run, warm-start backfill from
 #      the same dir, midnight rollover, 5-minute flush rule, no-storage
-#      degradation, 30-day retention prune).
+#      degradation, 30-day retention prune, concurrent producer/query
+#      thread hammering push while the main thread queries — the query
+#      path's seqlock proof: no torn samples, exact counts).
 #   3. The whole suite again under ASan + UBSan.
 #
 # Usage: scripts/history_selftest/run.sh
@@ -22,7 +24,8 @@ trap 'rm -rf "$WORK"' EXIT
 RC=0
 
 CC=${CC:-gcc}
-COMMON=(-std=gnu11 -Wall -Wextra -Werror -O1
+# -pthread: the `concurrency` mode runs the producer on a real thread.
+COMMON=(-std=gnu11 -Wall -Wextra -Werror -O1 -pthread
         -I "$SELF/fake_idf" -I "$REPO/main/include")
 
 echo "== host compile (real main/sensor_history.c + test, -Werror) =="
@@ -54,6 +57,7 @@ run_suite() {   # run_suite <label> <binary> <root>
     run_mode "$label: 5-minute flush rule" "$bin" timedflush "$root/time"
     run_mode "$label: no-storage degradation (RAM window only)" "$bin" degrade "$root/degr"
     run_mode "$label: 30-day retention prune" "$bin" prune "$root/prune"
+    run_mode "$label: concurrent producer/query (query seqlock)" "$bin" concurrency "$root/conc"
 }
 
 run_suite "plain" "$WORK/history_selftest" "$WORK/plain"

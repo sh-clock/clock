@@ -10,6 +10,9 @@ void fs_stop_all(void);
 /* test driver: advance virtual time to the earliest pending deadline,
  * fire due timers, run poll hooks — until real_deadline_us (CLOCK_REALTIME). */
 void fs_pump(uint64_t real_deadline_us);
+/* run ONLY the poll hooks until real_deadline_us — virtual time frozen
+ * (settle rx/tx without racing the keepalive clock; see fake_impl.c) */
+void fs_poll_only(uint64_t real_deadline_us);
 /* virtual timer (fired from fs_pump under the global lock) */
 typedef struct fs_timer fs_timer_t;
 fs_timer_t *fs_timer_arm(uint64_t at_ms, void (*fn)(void *), void *arg);

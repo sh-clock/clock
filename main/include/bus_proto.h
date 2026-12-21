@@ -1,6 +1,39 @@
 #pragma once
 /*
- * bus_proto.h — P4 <-> C61 UART RPC framing (protocol v5.5 §18.4).
+ * bus_proto.h — P4 <-> C61 UART RPC framing (protocol v5.8 §18.4).
+ *
+ * v5.8 change (session 24, §8.5 conformance): the setup channel now
+ * implements §8.5 EXACTLY — per-session EPHEMERAL X25519 on BOTH sides
+ * (the engine's static NVS identity is gone), a single
+ *   K_setup = HKDF-SHA256(ikm=X25519(shared), salt="",
+ *                         info="clock-v5/setup")
+ * (the v5.2 n1||n2 salt and the /hmac /aes /auth key splits are gone),
+ * the SAS comparison step (SAS_SHOW/SAS_CONFIRM, first live use of the
+ * reserved ids), and the CLI-sealed provisioning payload
+ *   {"aes1":"<b64 32B>","auth_clock":"<hex64>"}
+ * sealed as AES-256-GCM(K_setup, fresh 12B nonce, payload,
+ * AAD=ASCII("setup")) — the engine unseals and persists AES1 +
+ * AUTH_CLOCK to NVS. New frame id BUS_T_SETUP_SEALED (appended at the
+ * END, no renumbering); SETUP_REQUEST's body shrinks to the CLI's
+ * ephemeral public key (the app relays it as a courier). The P4 holds
+ * NO key material and can never open the sealed blob (§18.3/§8.5
+ * "the P4 never sees either value"). The v5.3 wifi TLVs are gone with
+ * the P4-side crypto: home wifi credentials may ride INSIDE the CLI's
+ * sealed JSON as optional "wifi_ssid"/"wifi_pass" fields (still
+ * AEAD-protected — user PII never crosses the bus plaintext). See the
+ * "X25519 setup channel (§8.5)" block below for the full dance.
+ *
+ * v5.8 K_ota_bus note (audit §18.3 finding, honest status): the v5.4
+ * OTA bus MAC key was derived at pairing on BOTH sides — impossible
+ * under §8.5 (the P4 no longer sees the pairing shared secret, and the
+ * engine derives exactly ONE key from the session: K_setup). The OTA
+ * control-frame MAC machinery (OTA_KEY/OTA_AVAIL/OTA_BEGIN/
+ * OTA_COMMIT/OTA_START under K_ota_bus) is therefore UN-ENROLLABLE on
+ * pairings made after v5.8 and stays functional only for pre-v5.8
+ * -paired devices + the host tests; the proposed replacement
+ * (phone-signed offers + old-key-signed rotations + baked-in first
+ * key, P4 holds ONLY public key material) is documented in the
+ * session-24 §8.5 deliverable. No OTA frame layout changed in v5.8.
  *
  * v5.5 change: OTA key-rollback replay fix (D2 audit) + MACed update
  * offers (D4 audit). bus_ota_key_t grew a trailing `uint32_t epoch`
@@ -108,11 +141,16 @@ extern "C" {
 /* Protocol revision v5.x as major<<8|minor — 0x0505 by the OTA
  * epoch/MAC change, 0x0506 by the WS-radar closure frames above
  * (BUS_T_ALARM_EVENT / BUS_T_EXIT_PROOF_SEALED — additive types only,
- * no existing layout changed). This is the LOGICAL protocol revision
- * carried in the docs, NOT the wire frame version: v5.x bodies are
- * appended-to and stay parseable, so BUS_VERSION above stays 1 and no
- * frame field carries this number. */
-#define BUS_PROTO_VER 0x0506
+ * no existing layout changed), 0x0507 by the chunked ROWS_BATCH
+ * transport (no new frame id, no layout change for plain rows — see
+ * the "v5.7 chunked ROWS_BATCH" block below), 0x0508 by the §8.5
+ * setup-channel rewrite (ephemeral X25519 + K_setup + SAS + the
+ * CLI-sealed provisioning payload — see the v5.8 change note above;
+ * one new frame id appended at the end, no renumbering). This is the
+ * LOGICAL protocol revision carried in the docs, NOT the wire frame
+ * version: v5.x bodies are appended-to and stay parseable, so
+ * BUS_VERSION above stays 1 and no frame field carries this number. */
+#define BUS_PROTO_VER 0x0508
 #define BUS_FRAME_OVERHEAD 10              // magic(2)+ver+type+len(2)=6 header + crc(4) after body
 #define BUS_BODY_MAX 65535                 // len is u16
 #define BUS_UART_BAUD 2000000              // ">= 2 Mbaud" per §18.4
@@ -148,8 +186,14 @@ extern "C" {
 #define BUS_T_ROWS_ACK     0x81             // u32 max_id_stable
 #define BUS_T_TELEMETRY    0x82             // bus_telemetry_t
 #define BUS_T_EXIT_PROOF   0x83             // bus_exit_proof_t
-#define BUS_T_SAS_CONFIRM  0x86             // u8 ok
-#define BUS_T_SETUP_REQUEST 0x87            // bus_setup_request_t (v5.2) + optional wifi TLVs (v5.3)
+#define BUS_T_SAS_CONFIRM  0x86             // u8 ok (§8.5 step 3: the user compared
+                                              // the SAS digits on the clock display
+                                              // and the CLI; 1 = match confirmed,
+                                              // 0 = mismatch — session torn down)
+#define BUS_T_SETUP_REQUEST 0x87            // bus_setup_request_t (§8.5 step 1: the
+                                              // app relays the CLI's EPHEMERAL X25519
+                                              // public — the app is a courier, not a
+                                              // pairing party; v5.8 body = pub only)
 /* app -> engine, protocol v5.5 §18.4 (bus-streaming OTA) */
 #define BUS_T_OTA_ACK    0x88             // bus_ota_ack_t (per-step ack / refusal)
 #define BUS_T_OTA_START  0x89             // bus_ota_start_t (P4 accepts an offer, asks the
@@ -159,41 +203,102 @@ extern "C" {
                                            // ring/silenced/snoozed/missed emissions for
                                            // the WS radar, §10/§11 — occ stays empty,
                                            // the C61 seals it under K_c2u)
+#define BUS_T_SETUP_SEALED 0x8B           // §8.5 step 4: the app relays the CLI's
+                                           // sealed provisioning blob OPAQUELY
+                                           // (nonce12 || ct || tag16, AES-256-GCM
+                                           // under K_setup, AAD "setup"). Appended
+                                           // at the END (no renumbering).
 
-/* --- X25519 setup channel (protocol v5.2 bootstrap) ---------------------
+/* --- X25519 setup channel (§8.5, v5.8) -------------------------------------
  *
- * User plan: "QR code generated on the esp32 c61, sent to p4 and
- * displayed. AES key generated on esp32 c61, saved to nvs, NO
- * encryption." The QR itself carries plaintext (out-of-channel
- * artifact for the phone); the AES key never crosses the wire — BOTH
- * sides derive it locally:
+ * §8.5 verbatim (the normative source; the wire below implements it):
+ *   1. CLI and clock each generate an ephemeral X25519 keypair;
+ *      exchange publics.
+ *   2. K_setup = HKDF-SHA256(ikm = X25519(shared), salt = "",
+ *      info = "clock-v5/setup").
+ *   3. SAS = first 4 bytes of HMAC-SHA256(K_setup, "sas") as 6
+ *      zero-padded decimal digits, displayed on BOTH the clock's
+ *      screen and the CLI; the user confirms they match. (In the
+ *      split clock the engine relays the digits to the P4 display
+ *      over the bus; the P4 shows them, the engine holds the secret.)
+ *   4. CLI sends { "aes1":"<b64 32B>", "auth_clock":"<hex64>" }
+ *      sealed as AES-256-GCM(K_setup, fresh 12B nonce, payload,
+ *      AAD = "setup").
+ *   5. The crypto owner persists AES1 + AUTH_CLOCK to its NVS and
+ *      closes the channel. The P4 never sees either value.
  *
- *   shared = X25519(local_priv, remote_pub)
- *            (PSA ECDH, PSA_ECC_FAMILY_MONTGOMERY @255 bits = X25519;
- *             native mbedTLS, no custom math)
- *   K_hmac = HKDF-SHA256(ikm=shared, salt=n1||n2, info="clock-v5/setup/hmac")
- *   K_aes  = HKDF-SHA256(ikm=shared, salt=n1||n2, info="clock-v5/setup/aes")
- *            -> AES1 (C61 WS/row channel key, stored in NVS)
- *   K_auth = HKDF-SHA256(ikm=shared, salt=n1||n2, info="clock-v5/setup/auth")
- *            -> AUTH_CLOCK bearer
+ * Bus realization (the C61's provisioning radio transport — SoftAP/BLE
+ * per §8.5 — does not exist in this repo; the P4 relays the CLI's
+ * frames over the bus as a COURIER. It cannot read anything sealed:
+ * the blob is AEAD under K_setup and the P4 never holds a key that
+ * could open it, not even transiently — the v5.2/v5.3 on-P4 crypto is
+ * gone. §18.5's "bus is on-board and unauthenticated — physical, out
+ * of scope" covers this relay; the §8.5 crypto is end-to-end between
+ * CLI and C61 regardless of the courier):
  *
- * Flow: while unprovisioned the C61 broadcasts SETUP_ANNOUNCE (its
- * static X25519 pub + a per-session nonce + the human password that
- * rides along because the QR is generated on the C61 and rendered on
- * the P4). The P4 answers SETUP_REQUEST with a fresh EPHEMERAL X25519
- * pub + its own nonce2 + HMAC-SHA256(K_hmac, n1||n2) — key
- * confirmation that both sides derived the same shared secret. The C61
- * verifies (wrong MAC => silently DROPPED, never acknowledged) and
- * installs K_aes/K_auth in NVS; the P4 discards its copies (§18.2: P4
- * holds no keys). Pairing success reaches the P4 via HEARTBEAT bit0.
+ *   engine -> app : SETUP_ANNOUNCE  (ephemeral pub + session id +
+ *                                   QR password, while unprovisioned)
+ *                   SAS_SHOW        (the 6 digits, body = 6 ASCII
+ *                                   digits + NUL — public by design)
+ *   app  -> engine : SETUP_REQUEST  (the CLI's ephemeral pub relay)
+ *                   SAS_CONFIRM     (u8 ok — the USER's answer after
+ *                                   comparing the two digit displays)
+ *                   SETUP_SEALED    (the CLI's sealed blob, relayed
+ *                                   opaquely)
  *
- * Security properties (user): the Worker only ever sees ciphertext; a
- * row/WS frame sealed under a different key fails its GCM tag and is
- * dropped without acknowledgement; replays are harmless — the
- * announce nonce is fixed per pairing session and the derived keys are
- * bound to both nonces, so a bit-identical replayed SETUP_REQUEST
- * re-installs the very same key, and a stale one fails the MAC.
+ * Engine state machine (setup_channel.c): ANNOUNCING -> [SETUP_REQUEST
+ * -> derive K_setup, emit SAS_SHOW] -> AWAIT_CONFIRM -> [SAS_CONFIRM
+ * ok=1] -> AWAIT_SEALED -> [SETUP_SEALED passes its GCM tag] -> paired
+ * (AES1+AUTH_CLOCK in NVS, channel closed, session secrets wiped).
+ * SAS_CONFIRM ok=0 (mismatch) tears the session down and draws a FRESH
+ * ephemeral — a rejected session's K_setup/SAS can never be confirmed
+ * afterwards. Each session is bounded by SETUP_WINDOW (60 s, §2):
+ * measured from the SETUP_REQUEST, enforced lazily on every incoming
+ * frame and every announce iteration; expiry tears the session down
+ * with a fresh ephemeral (the channel itself stays open while the
+ * engine is unprovisioned — a missed window must not brick pairing
+ * until reboot, the §15 re-provision trap). A NEW SETUP_REQUEST mid-
+ * session restarts the dance (CLI retry semantics).
+ *
+ * Security properties (§8.5/§18): per-session forward secrecy (both
+ * keys ephemeral, destroyed at close); SAS gives the user a 19.9-bit
+ * man-in-the-middle comparison (the transport is not authenticated);
+ * the sealed payload's GCM tag is the only acceptance gate — anything
+ * failing it (wrong key, tamper, wrong AAD, wrong nonce) is dropped
+ * WITHOUT acknowledgement (T2/L3 posture), leaving the session armed
+ * for a CLI retry; replaying a captured sealed blob re-installs the
+ * same AES1/AUTH_CLOCK (harmless); no frame ever carries K_setup,
+ * AES1 or AUTH_CLOCK bytes — the SAS_SHOW digits are the designed
+ * user-visible leakage.
  */
+
+/* The sealed JSON the CLI sends (§8.5 step 4 + the repo's optional
+ * forward-compatible growth inside the already-opaque AEAD payload —
+ * §17's "more opaque bytes, same trust model" test passes; unknown
+ * fields are IGNORED by the engine, §5):
+ *   REQUIRED  "aes1"       b64, decodes to EXACTLY 32 bytes
+ *   REQUIRED  "auth_clock" 64 lowercase hex chars (§5 "Hex fields
+ *                          lowercase" — uppercase is rejected)
+ *   OPTIONAL  "wifi_ssid"  1..32 chars (engine stores it to its own
+ *                          NVS clock/wifi_ssid for the deferred net
+ *                          start — the v5.3 wifi feature, now riding
+ *                          the CLI's seal instead of a P4-held key)
+ *   OPTIONAL  "wifi_pass"  0..64 chars (empty = open network)
+ * Wire body of BUS_T_SETUP_SEALED: the raw sealed blob
+ *   nonce(12) || ct || tag(16)
+ * relayed untouched; pt is the JSON text. Cap leaves headroom for the
+ * optional extras (the spec-minimal payload is ~138 B). */
+#define BUS_SETUP_SEALED_MAX 512
+
+typedef struct __attribute__((packed)) {
+    uint8_t pub[32];    /* CLI ephemeral X25519 public key (Montgomery
+                         * u-coordinate, little-endian, 32B) — relayed
+                         * by the app; the CLI generates it fresh per
+                         * pairing session (§8.5 step 1) */
+} bus_setup_request_t;  /* 32 bytes since v5.8 (was 80: the v5.2 nonce +
+                        * HMAC proof are gone — key confirmation is the
+                         * SAS now; trailing-field growth stays legal,
+                         * receivers parse the fixed prefix) */
 
 /* --- OTA updates (protocol v5.4, extended in v5.5) ----------------------
  *
@@ -203,15 +308,22 @@ extern "C" {
  *   BUS_T_OTA_KEY   0x0B  bus_ota_key_t   — Ed25519 verify-key provisioning
  *   BUS_T_OTA_AVAIL 0x0C  bus_ota_avail_t — Worker offers update (v5.5: MACed)
  *
- * Key provisioning MAC (mirrors the v5.2/v5.3 setup derivation):
+ * Key provisioning MAC (v5.4 design; see the v5.8 K_ota_bus note at
+ * the top of this file for the current status):
  *   K_ota_bus = HKDF-SHA256(ikm=X25519 shared, salt=n1||n2,
  *                           info="clock-v5/ota/bus")
- * derived at pairing on BOTH sides alongside K_aes/K_auth — engine:
- * setup_channel_on_request stores it in NVS "clock"/"ota_bus"; P4:
- * setup_channel_on_announce passes it to ota_update_enroll_bus_mac()
- * (NVS "otakey"/"busmac"). The P4 keeps exactly ONE secret from the
- * pairing — the OTA bus MAC guarding only these control frames
- * (§18.2 "P4 holds no [sync] keys" is untouched).
+ * was derived at pairing on BOTH sides (engine: NVS "clock"/"ota_bus";
+ * P4: NVS "otakey"/"busmac"). The §8.5 rewrite (v5.8) removed the
+ * P4-side derivation — the P4 is no longer a pairing party and the
+ * engine derives exactly ONE session key (K_setup) — so this MAC key
+ * is UN-ENROLLABLE on post-v5.8 pairings: the frame formats and the
+ * verification code below are unchanged (host tests stay green, and
+ * pre-v5.8-paired devices keep working), but fresh pairings cannot
+ * enroll it. The replacement design is proposed in the session-24 §8.5
+ * deliverable; until it lands, an un-enrolled K_ota_bus means the
+ * engine refuses to relay OTA control frames (load_k_ota_bus fails
+ * closed) and the P4 drops any that arrive — both sides degrade
+ * honestly with a log.
  *
  * The engine cannot know whether the P4 already has a key installed,
  * so the frame carries BOTH domain proofs and the P4 checks the one
@@ -612,68 +724,35 @@ static inline bool bus_ota_stream_complete(uint32_t size, uint32_t written,
 }
 
 typedef struct __attribute__((packed)) {
-    uint8_t pub[32];    /* C61 static X25519 public key (Montgomery
-                         * u-coordinate, little-endian, 32B) */
-    uint8_t nonce[16];  /* n1: C61 nonce, fixed for the pairing session */
-    char    pass[33];   /* human password base32(20B rand), NUL-padded —
-                         * rides on the announce (QR payload material) */
+    uint8_t pub[32];    /* C61 EPHEMERAL X25519 public key (Montgomery
+                         * u-coordinate, little-endian, 32B) — drawn
+                         * FRESH per pairing session (§8.5 step 1),
+                         * never persisted; the private half lives only
+                         * in a volatile PSA slot on the engine */
+    uint8_t nonce[16];  /* pairing SESSION id (UX only: lets the app
+                         * key an announce to one session; no crypto
+                         * role since v5.8 — K_setup's salt is "" per
+                         * §8.5 step 2) */
+    char    pass[33];   /* QR password base32(20B rand), NUL-padded —
+                         * out-of-channel pairing artifact for the
+                         * settings panel (identifies the device to
+                         * the user; the §8.5 crypto never depends on
+                         * it) */
 } bus_setup_announce_t;
 
-typedef struct __attribute__((packed)) {
-    uint8_t pub[32];    /* P4 ephemeral X25519 public key */
-    uint8_t nonce[16];  /* n2: P4 nonce, fresh per request */
-    uint8_t hmac[32];   /* HMAC-SHA256(K_hmac, n1||n2) key confirmation */
-} bus_setup_request_t;   /* exactly 80 bytes — v5.3 TLVs may follow */
-
-/* --- v5.3 setup TLVs: WiFi provisioning over SETUP_REQUEST ---------------
+/* --- v5.8: what replaced the v5.3 setup TLVs ------------------------------
  *
- * Problem (WORKLOG top open item): v5.2 pairing delivers the sync keys
- * but NOT the WiFi credentials, so a fresh engine pairs and then stays
- * offline — net_client.c reads NVS "clock"/wifi_ssid+wifi_pass and
- * nothing ever wrote them. v5.3 appends OPTIONAL TLVs after the 80-byte
- * v5.2 body:
- *
- *   TLV: type u8 | len u8 | value[len]
- *   0x01 WIFI_SSID: value = nonce(12) || AES-256-GCM_{K_aes}(ssid)[ct||tag(16)]
- *   0x02 WIFI_PASS: value = nonce(12) || AES-256-GCM_{K_aes}(pass)[ct||tag(16)]
- *
- * ssid <= 32 bytes, pass <= 64 bytes (length-prefixed by the TLV len:
- * len = 12 + pt_len + 16, so 28..60 / 28..92). K_aes is the SAME HKDF
- * output the engine installs as AES1 — only the engine that completed
- * the X25519+HMAC handshake can unseal. GCM AAD = n1||n2 (binds the
- * sealed creds to this pairing session, mirroring the HKDF salt; the
- * 12-byte nonce is fresh per seal). The SSID/pass are user PII: they
- * MUST NOT cross the UART/QR paths plaintext — hence AES-GCM, while
- * the v5.2 announce/request bodies stay exactly as they were (the QR
- * password remains out-of-channel by design).
- *
- * Parser rules (engine, setup_channel.c): the fixed body always comes
- * first; TLVs are walked with bus_setup_tlv_next(); unknown types are
- * SKIPPED (self-describing length, forward tolerant); a malformed
- * stream stops the walk; a failed GCM tag drops the credentials but
- * NOT the pairing (the HMAC proof already validated the requester). */
-#define BUS_SETUP_TLV_WIFI_SSID 0x01
-#define BUS_SETUP_TLV_WIFI_PASS 0x02
+ * The v5.3 wifi TLVs (SETUP_REQUEST trailing TLVs sealed under K_aes
+ * BY THE P4) are GONE: sealing them required the P4 to derive K_aes
+ * from the pairing shared secret — exactly the "P4 transiently holds
+ * AES1" §8.5 violation the v5.0 audit flagged. Home wifi credentials
+ * now ride INSIDE the CLI's sealed JSON (optional "wifi_ssid"/
+ * "wifi_pass" fields, see the §8.5 block above): still AEAD-protected
+ * end-to-end, user PII never crosses the bus plaintext, and the P4
+ * runs no crypto at all in the pairing path. Field length caps the
+ * old TLVs carried over unchanged: */
 #define BUS_SETUP_WIFI_SSID_MAX 32
 #define BUS_SETUP_WIFI_PASS_MAX 64
-/* worst-case TLV area on a v5.3 request:
- * 2+(12+32+16) + 2+(12+64+16) = 156 bytes after the 80-byte body */
-#define BUS_SETUP_TLV_AREA_MAX \
-    (2 + 12 + BUS_SETUP_WIFI_SSID_MAX + 16 + 2 + 12 + BUS_SETUP_WIFI_PASS_MAX + 16)
-
-/* Append one TLV (type | len | value) to out. Returns bytes written
- * (2 + value_len), 0 if it does not fit in cap. Pure framing — no
- * crypto here; callers seal the value first. */
-size_t bus_setup_tlv_encode(uint8_t type, const uint8_t *value,
-                            uint8_t value_len, uint8_t *out, size_t cap);
-
-/* Walk a TLV stream: reads the TLV at buf[*off], sets *value to point
- * INTO buf (value_len bytes), advances *off past the whole TLV.
- * Returns 0 on success, -1 on a malformed/truncated stream (*off left
- * untouched). A zero value_len is legal (empty plaintext). */
-int bus_setup_tlv_next(const uint8_t *buf, size_t len, size_t *off,
-                       uint8_t *type, const uint8_t **value,
-                       uint8_t *value_len);
 
 /* QR payload format (P4-renders, phone-scans, out-of-channel, NOT
  * encrypted):  "shclock1|" <32-char base32 password> "|" <64-char hex
@@ -727,6 +806,72 @@ typedef struct __attribute__((packed)) {
     uint32_t ver;
     /* followed by id[id_len] then blob[blob_len] */
 } bus_row_hdr_t;
+
+/* --- v5.7 chunked ROWS_BATCH (S2 audit fix, session 24) --------------------
+ *
+ * A legal §12 calendar bucket carries <=16 events/day, which measures
+ * ~2028 B of plaintext (125 B/event, host-proven by the S24 audit) —
+ * larger than the ~1018 B a single ROWS_BATCH frame can carry inside
+ * the 1094-byte bus body budget (1104-byte RX buffers on both sides
+ * minus the 10-byte frame overhead). Before v5.7 the engine DROPPED
+ * every oversized row (net_rows.c send cap), so a full calendar day
+ * never reached the P4.
+ *
+ * Transport: one oversized row is sent as a SEQUENCE of ROWS_BATCH
+ * frames — the wire keeps using the existing 0x02 frame id, so no
+ * existing frame id changes and an unchunked row is byte-identical to
+ * a v5.5-era frame (chunking only kicks in for oversized payloads;
+ * every alarm/todo/small row still rides the plain single frame).
+ *
+ * Disambiguation: a plain batch body starts with count u16 <=
+ * BUS_ROWS_BATCH_MAX (32); a chunk body starts with count ==
+ * BUS_ROWS_CHUNK_FLAG (0x8000). The high bit can never appear in a
+ * plain count, so the receiver tells them apart by inspection — same
+ * additive philosophy as the trailing-field growth used since v5.1
+ * (old frames parse unchanged; new frames are refused only by old
+ * receivers, which drop the unknown count>=0x8001 body after the
+ * h->blob_len guard — honest degradation, no misparse: the plain-path
+ * parser reads count as u16 and simply finds no admissible rows in
+ * a chunk body).
+ *
+ * Chunk body layout (ONE chunk per frame, engine->app):
+ *   count u16          == BUS_ROWS_CHUNK_FLAG
+ *   bus_row_chunk_t    id_len | chunk_off | blob_len(total) | ver
+ *   id[id_len]         the FULL row id in every chunk (self-describing;
+ *                      the receiver re-keys its reassembly on it)
+ *   data[...]          the chunk: row blob bytes [chunk_off,
+ *                      chunk_off+data_len)
+ * A body is 2 + 10 + id_len + data_len bytes; id_len <= 64 and
+ * data_len <= BUS_ROW_CHUNK_DATA_MAX (1018) keep the worst case at
+ * exactly 1094 = the bus body budget.
+ *
+ * P4 reassembly rules (rows_batch_apply in row_json.c, host-tested in
+ * scripts/net_selftest): a chunk at chunk_off==0 (re)starts the row;
+ * a chunk whose id differs from the pending one, or whose chunk_off
+ * != the contiguous bytes already held, drops the PENDING row (a
+ * lost/late chunk makes the row incomplete — dropped with a log,
+ * never spliced) and starts fresh only if its own chunk_off==0; the
+ * row completes when held bytes == blob_len and is then fed to
+ * row_parse_blob() exactly like a plain row. The reassembly buffer is
+ * capped at BUS_ROW_REASM_MAX: the engine's decrypt buffer is 8192 B
+ * (net_rows.c CT_MAX), so no legal chunked row can exceed it; a
+ * forged blob_len above the cap is refused before any copy.
+ */
+#define BUS_ROWS_CHUNK_FLAG  0x8000u  /* count high bit = chunk frame */
+#define BUS_ROW_ID_MAX       63       /* longest row id we accept on
+                                       * the bus (id[64] incl. NUL) */
+#define BUS_ROW_CHUNK_DATA_MAX 1018   /* largest chunk payload that
+                                       * fits: 2+10+64+1018 = 1094 */
+#define BUS_ROW_REASM_MAX     8192    /* == engine CT_MAX (net_rows.c);
+                                       * caps P4-side reassembly */
+
+typedef struct __attribute__((packed)) {
+    uint16_t id_len;    /* full row id length, 1..BUS_ROW_ID_MAX */
+    uint16_t chunk_off; /* byte offset of this chunk within the row blob */
+    uint16_t blob_len;  /* TOTAL row blob length (> BUS_ROW_CHUNK_DATA_MAX;
+                         * a smaller row must use the plain frame) */
+    uint32_t ver;       /* row ver, echoed in every chunk */
+} bus_row_chunk_t;      /* 10 bytes, followed by id[id_len] then data */
 
 /* --- framing API (works on any transport: UART, or a loopback for tests) --- */
 

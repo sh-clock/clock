@@ -197,26 +197,89 @@ static void live_value(sensor_hist_kind_t kind, char *out, size_t cap)
  * flex relayout = no grow-descriptor allocations, and no layout
  * dependency between the tree and the custom-draw plot rect). */
 
-#define H_CARD_X1 40            /* M3 card, same geometry the settings  */
-#define H_CARD_Y1 10            /* list uses: 720x460 bottom-pinned    */
-#define H_CARD_X2 759
-#define H_CARD_Y2 469
-#define H_PAD_L   56            /* card inner left for title/chips      */
+/* ---- canvas-aware layout (s3hw 480x320 gate / audit 2b) --------------
+ * The classic 800x480 geometry below is EXACTLY the previous
+ * compile-time constants (the golden gate pins those PPMs
+ * byte-identically); a smaller canvas (the S3 tester's 480x320 ILI9488
+ * landscape panel, the 240x160 QEMU sim panel) gets a compact M3 card
+ * derived from the live display resolution — the hardcoded 720-800 px
+ * values used to overflow/clip on those. The macros below keep their
+ * names so every draw/decimation site reads the runtime values. */
 
-#define H_TITLE_Y 24
-#define H_CHIPS_X H_PAD_L
-#define H_CHIPS_Y 62
-#define H_CHIPS_W 688
-#define H_CHIPS_H 44
+static struct {
+    int32_t card_x1, card_y1, card_x2, card_y2;
+    int32_t pad_l;
+    int32_t title_y;
+    int32_t chips_x, chips_y, chips_w, chips_h;
+    int32_t plot_x1, plot_y1, plot_x2, plot_y2, plot_w, plot_h;
+    int32_t read_y;
+} L;
 
-#define H_PLOT_X1 108           /* 52 px y-label gutter left of it     */
-#define H_PLOT_Y1 124           /* chips bottom (106) + 18             */
-#define H_PLOT_X2 749
-#define H_PLOT_Y2 404           /* readout top (426) - 22              */
-#define H_PLOT_W (H_PLOT_X2 - H_PLOT_X1 + 1)   /* 642                   */
-#define H_PLOT_H (H_PLOT_Y2 - H_PLOT_Y1 + 1)   /* 281                   */
+static void hist_layout_init(void)
+{
+    lv_display_t *d = lv_display_get_default();
+    int32_t w = d ? lv_display_get_horizontal_resolution(d) : 800;
+    int32_t h = d ? lv_display_get_vertical_resolution(d) : 480;
+    if (w >= 800 && h >= 480) {
+        /* classic 800x480 card — byte-identical to the old constants */
+        L = (typeof(L)){
+            .card_x1 = 40, .card_y1 = 10, .card_x2 = 759, .card_y2 = 469,
+            .pad_l = 56, .title_y = 24,
+            .chips_x = 56, .chips_y = 62, .chips_w = 688, .chips_h = 44,
+            .plot_x1 = 108, .plot_y1 = 124, .plot_x2 = 749, .plot_y2 = 404,
+            .read_y = 426,
+        };
+    } else {
+        /* compact M3 card: same four-widget tree, tighter margins; the
+         * plot fills what is left between the chips row and the
+         * readout, clamped to the canvas. */
+        L = (typeof(L)){
+            .card_x1 = 8, .card_y1 = 6,
+            .card_x2 = w - 1 - 8, .card_y2 = h - 1 - 6,
+            .pad_l = 16, .title_y = 14,
+            .chips_x = 14, .chips_y = 36,
+            .chips_w = w - 2 * 14, .chips_h = 36,
+            .plot_x1 = 58, .plot_y1 = 36 + 36 + 8,
+            .plot_x2 = w - 1 - 8 - 10, .plot_y2 = h - 1 - 6 - 34,
+            .read_y = h - 1 - 6 - 26,
+        };
+        if (L.plot_y2 - L.plot_y1 < 40) {   /* very small canvas guard */
+            L.plot_y2 = L.plot_y1 + 40;
+            if (L.plot_y2 > h - 12) {
+                L.plot_y2 = h - 12;
+            }
+        }
+        if (L.plot_x2 - L.plot_x1 < 40) {
+            L.plot_x2 = L.plot_x1 + 40;
+            if (L.plot_x2 > w - 4) {
+                L.plot_x2 = w - 4;
+            }
+        }
+    }
+    L.plot_w = L.plot_x2 - L.plot_x1 + 1;
+    L.plot_h = L.plot_y2 - L.plot_y1 + 1;
+}
 
-#define H_READ_Y 426
+#define H_CARD_X1 (L.card_x1)  /* M3 card, canvas-aware (see above) */
+#define H_CARD_Y1 (L.card_y1)
+#define H_CARD_X2 (L.card_x2)
+#define H_CARD_Y2 (L.card_y2)
+#define H_PAD_L   (L.pad_l)   /* card inner left for title/chips    */
+
+#define H_TITLE_Y (L.title_y)
+#define H_CHIPS_X (L.chips_x)
+#define H_CHIPS_Y (L.chips_y)
+#define H_CHIPS_W (L.chips_w)
+#define H_CHIPS_H (L.chips_h)
+
+#define H_PLOT_X1 (L.plot_x1)  /* y-label gutter left of it          */
+#define H_PLOT_Y1 (L.plot_y1)  /* chips bottom + spacing             */
+#define H_PLOT_X2 (L.plot_x2)
+#define H_PLOT_Y2 (L.plot_y2)  /* readout top - spacing               */
+#define H_PLOT_W (L.plot_w)
+#define H_PLOT_H (L.plot_h)
+
+#define H_READ_Y (L.read_y)
 
 static lv_obj_t *scr;
 static lv_obj_t *s_chip_mat;    /* CO2..LUX + 24 h/48 h, ONE matrix    */
@@ -628,6 +691,7 @@ void ui_history_init(void)
      * (no flex): the fixed plot geometry doubles as the draw-event
      * coordinate system, and no flex relayout means no grow-descriptor
      * pool allocations for this tree. */
+    hist_layout_init();
     scr = lv_obj_create(NULL);
     ui_theme_apply(scr);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);

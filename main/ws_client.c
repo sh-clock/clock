@@ -302,8 +302,12 @@ static void ws_send_event(const char *event, const char *alm, const char *date,
     }
     char occ[17];
     crypto_engine_occ_hex(alm, date, occ);
+    /* §10 event table: only ring carries "date". silenced/snoozed are
+     * dateless — the occ still folds in the occurrence date (stateless
+     * binding), and the ui re-derives it from its alarm row + home TZ. */
+    const char *json_date = strcmp(event, WS_EV_RING) == 0 ? date : NULL;
     char pt[WS_PT_MAX + 1];
-    size_t n = ws_pt_event(pt, sizeof(pt), event, alm, date, occ);
+    size_t n = ws_pt_event(pt, sizeof(pt), event, alm, json_date, occ);
     if (n == 0) {
         ESP_LOGE(TAG, "event plaintext overflow");
         return;
@@ -557,12 +561,20 @@ esp_err_t ws_client_start(void)
 
     char auth[128];
     crypto_engine_auth_header(auth, sizeof(auth));
+    /* esp_websocket_client forwards config->headers VERBATIM into the
+     * upgrade request (esp-idf transport_ws.c ws_connect appends the
+     * string raw — no header name, no CRLF). crypto_engine_auth_header
+     * yields only the VALUE ("Bearer <hex64>", net_rows.c), so the full
+     * line must be assembled here or the §4 bearer gate never sees
+     * AUTH_CLOCK and the class can't be bound at upgrade. */
+    char auth_hdr[160];
+    snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: %s\r\n", auth);
 
     const esp_websocket_client_config_t cfg = {
         .uri = url,
         /* §4: the WS upgrade carries the AUTH_CLOCK bearer; class is
          * bound at upgrade and frame origin enforced by class. */
-        .headers = auth,
+        .headers = auth_hdr,
         .buffer_size = WS_PT_MAX + 64,
         .crt_bundle_attach = esp_crt_bundle_attach,
         /* Keepalive is OURS (jitter, §10): the component's fixed

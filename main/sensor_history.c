@@ -150,6 +150,39 @@ typedef struct {
 HIST_RING_ATTR static hist_ring_t s_ring[SENSOR_HIST_KIND_COUNT];
 static uint32_t s_cur_min;    /* last minute recorded live (0 = none) */
 
+/* ---- writer-section sequence counter (query-path seqlock) -----------
+ * The rings are SINGLE-PRODUCER: every mutation happens inside a
+ * HIST_LOCK()'d writer section (sensor_history_push on the sensor task,
+ * hist_backfill at boot), samples are immutable once committed, and
+ * apart from the newest-slot same-minute overwrite (reboot backfill +
+ * push inside the same minute) only head/count ever advance. The
+ * classic seqcount is adapted here to the existing lock: the WRITER
+ * bumps this counter on both sides of every mutating section, and the
+ * READER (sensor_history_query, the UI task) takes HIST_LOCK() only
+ * for two O(1) snapshots — (seq, head, count) before the scan and
+ * (seq) after — so the ring scan + sample copy (a PSRAM walk that
+ * costs ~0.5-1 ms with IRQs masked on the S3 target) runs entirely
+ * OUTSIDE the critical section. Plain static (NOT HIST_RING_ATTR): it
+ * lives in internal SRAM even on PSRAM builds, so the locked
+ * snapshots never touch external RAM. */
+static uint32_t s_hist_seq;
+
+/* Query-path diagnostics (harness-only observability: the selftest
+ * asserts the optimistic path is actually exercised under concurrency —
+ * a query that silently always fell back to the locked scan would pass
+ * every tear check while proving nothing). Approximate (unlocked). */
+static uint32_t s_q_optimistic;   /* returned first-try, seq stable   */
+static uint32_t s_q_detects;      /* scan attempts discarded (tears)  */
+static uint32_t s_q_locked;       /* bounded-retry fallbacks taken    */
+
+void sensor_history_query_diag(uint32_t *optimistic, uint32_t *detects,
+                               uint32_t *locked)
+{
+    if (optimistic) { *optimistic = s_q_optimistic; }
+    if (detects)    { *detects = s_q_detects; }
+    if (locked)     { *locked = s_q_locked; }
+}
+
 typedef struct {
     uint32_t ts_min;
     float val[SENSOR_HIST_KIND_COUNT];
@@ -248,15 +281,76 @@ void sensor_history_push(const clock_sensors_t *snap)
         return;
     }
     s_cur_min = row.ts_min;
+    s_hist_seq++;               /* seqlock: writer section begins (odd) */
     for (int k = 0; k < SENSOR_HIST_KIND_COUNT; k++) {
         if (row.valid[k]) {
             hist_ring_insert(k, row.ts_min, row.val[k]);
         }
     }
+    s_hist_seq++;               /* seqlock: writer section ends (even) */
     HIST_UNLOCK();
 
     hist_csv_append(&row);   /* no-op when storage is off/degraded */
 }
+
+/* Scan+copy the visible window of one ring, given a (head, count)
+ * VIEW of it. Rings are time-ordered (hist_ring_insert appends newer
+ * timestamps and drops older ones), so the window (cutoff, now_min] is
+ * the contiguous tail: walk BACKWARDS from the newest sample until the
+ * first out-of-window timestamp — this touches only the visible
+ * window plus one sample, never the whole ring. Used by both query
+ * paths (optimistic + locked fallback) so the windowing semantics
+ * cannot drift between them.
+ *
+ * Returns the number of samples written; a counting query (max_n==0 /
+ * NULL arrays) returns the total without writing anything. */
+static size_t hist_query_window(const hist_ring_t *r, uint16_t head,
+                                uint16_t count, uint32_t now_min,
+                                uint64_t cutoff,
+                                uint32_t *out_ts_min, float *out_val,
+                                size_t max_n)
+{
+    if (count == 0) {
+        return 0;
+    }
+    uint16_t newest = (uint16_t)((head + SENSOR_HIST_RAM_MINUTES - 1) %
+                                 SENSOR_HIST_RAM_MINUTES);
+    uint32_t total = 0;
+    uint16_t oldest_win = 0;
+    bool any = false;
+    for (uint16_t i = 0; i < count; i++) {
+        uint16_t idx = (uint16_t)((newest + SENSOR_HIST_RAM_MINUTES - i) %
+                                  SENSOR_HIST_RAM_MINUTES);
+        uint32_t ts = r->buf[idx].ts_min;
+        if (ts <= cutoff) {
+            break;              /* ordered: every older sample is out */
+        }
+        if (ts <= now_min) {    /* future samples (clock stepped back) */
+            total++;
+            oldest_win = idx;   /* newest-to-oldest: last hit = oldest */
+            any = true;
+        }
+    }
+    if (!any || max_n == 0 || !out_ts_min || !out_val) {
+        return total;
+    }
+    size_t n = ((size_t)total < max_n) ? total : max_n;
+    uint32_t skip = total - (uint32_t)n;   /* keep the NEWEST n */
+    for (uint32_t i = 0; i < n; i++) {
+        uint16_t idx = (uint16_t)((oldest_win + skip + i) %
+                                  SENSOR_HIST_RAM_MINUTES);
+        out_ts_min[i] = r->buf[idx].ts_min;
+        out_val[i] = r->buf[idx].val;
+    }
+    return n;
+}
+
+/* Bounded optimistic attempts before the locked fallback. On target
+ * the producer pushes once per minute, so a retry (a writer section
+ * racing the scan) is essentially never needed; the bound only matters
+ * under an artificial hammering producer (selftest), where falling
+ * back beats unbounded starvation. */
+#define HIST_QUERY_ATTEMPTS 8
 
 size_t sensor_history_query(sensor_hist_kind_t kind, uint32_t hours,
                             uint32_t *out_ts_min, float *out_val,
@@ -271,40 +365,84 @@ size_t sensor_history_query(sensor_hist_kind_t kind, uint32_t hours,
      * contiguous middle-to-newest part of the ring. */
     uint64_t cutoff = (uint64_t)now_min - (uint64_t)hours * 60u;
 
-    size_t n = 0;
-    HIST_LOCK();
-    const hist_ring_t *r = &s_ring[kind];
-    if (r->count > 0) {
-        uint16_t oldest = (uint16_t)((r->head + SENSOR_HIST_RAM_MINUTES -
-                                      r->count) % SENSOR_HIST_RAM_MINUTES);
-        /* Pass 1: locate the first in-window sample and count them. */
-        bool found = false;
-        uint16_t first = 0;
-        uint32_t total = 0;
-        for (uint16_t i = 0; i < r->count; i++) {
-            uint16_t idx = (uint16_t)((oldest + i) % SENSOR_HIST_RAM_MINUTES);
-            uint32_t ts = r->buf[idx].ts_min;
-            if (ts > cutoff && ts <= now_min) {
-                if (!found) {
-                    found = true;
-                    first = idx;
-                }
-                total++;
+    /* ---- optimistic read (seqlock) --------------------------------
+     * WHY A TORNED SAMPLE CANNOT BE RETURNED. Every ring mutation
+     * happens inside a HIST_LOCK()'d writer section that first
+     * increments s_hist_seq (before touching head/count/buf) and
+     * increments it again when done; the reader brackets its scan
+     * with two O(1) locked snapshots and retries whenever the counter
+     * moved. The lock itself provides the ordering that makes the
+     * validation airtight without any further barriers:
+     *
+     *  - A writer section that STARTED between the reader's two
+     *    locked sections had already incremented the counter before
+     *    its first mutation, under the lock; the reader's second
+     *    locked read cannot miss that increment (the portENTER/pthread
+     *    critical-section acquire orders it: the writer's release
+     *    happens-before the reader's next acquire, on the target via
+     *    the spinlock's atomic acquire/release + IRQ masking, on the
+     *    host via the mutex). So "seq unchanged" implies NO writer
+     *    section ran between the two snapshots — hence no mutation.
+     *  - The ring payload loads sit between the two locked sections
+     *    in program order and cannot be hoisted above / sunk below
+     *    them by the compiler: HIST_LOCK/HIST_UNLOCK are opaque calls
+     *    (portENTER_CRITICAL / pthread_mutex_lock) that may touch any
+     *    memory. On the in-order ESP cores the payload loads have
+     *    completed before the second critical section's atomic runs,
+     *    so they saw the pre-writer state consistently; on the host
+     *    glibc the mutex atomics are full fences for prior loads.
+     *  - Therefore every payload word the reader copied belongs to
+     *    ONE consistent ring state (the one whose head/count were
+     *    snapshotted) — a mid-scan wrap/overwrite (which CAN produce
+     *    a torn sample: a slot's ts from one minute paired with the
+     *    next minute's val) is always accompanied by a counter change
+     *    and the whole scan is discarded and retried.
+     *
+     * Why not compare head/count instead of a counter: a full ring
+     * wrap advances head by exactly SENSOR_HIST_RAM_MINUTES with
+     * count unchanged — head/count can return to their old values
+     * while every slot was overwritten. The monotonic sequence
+     * counter has no such blind spot.
+     *
+     * Why not validate only the first/last window samples: a torn
+     * sample can sit anywhere the writer's wrap touched, including
+     * between validated endpoints. Only a full-section check is
+     * sound; this is the standard seqcount protocol (Linux kernel),
+     * adapted to an existing lock that the writer already holds. */
+    for (int attempt = 0; attempt < HIST_QUERY_ATTEMPTS; attempt++) {
+        uint32_t seq0, head, count;
+        HIST_LOCK();
+        seq0 = s_hist_seq;
+        head = s_ring[kind].head;
+        count = s_ring[kind].count;
+        HIST_UNLOCK();
+
+        size_t n = hist_query_window(&s_ring[kind], head, count, now_min,
+                                     cutoff, out_ts_min, out_val, max_n);
+
+        HIST_LOCK();
+        uint32_t seq1 = s_hist_seq;
+        HIST_UNLOCK();
+        if (seq1 == seq0) {
+            if (attempt == 0) {
+                s_q_optimistic++;
             }
+            return n;      /* consistent snapshot: cannot be torn */
         }
-        if (max_n == 0 || !out_ts_min || !out_val) {
-            n = total;   /* counting query */
-        } else {
-            n = ((size_t)total < max_n) ? total : max_n;
-            uint32_t skip = total - (uint32_t)n;   /* keep the NEWEST n */
-            for (uint32_t i = 0; i < n; i++) {
-                uint16_t idx = (uint16_t)((first + skip + i) %
-                                          SENSOR_HIST_RAM_MINUTES);
-                out_ts_min[i] = r->buf[idx].ts_min;
-                out_val[i] = r->buf[idx].val;
-            }
-        }
+        s_q_detects++;     /* writer raced the scan: discard, retry */
     }
+
+    /* Sustained writer activity for HIST_QUERY_ATTEMPTS consecutive
+     * attempts (reachable only under an artificial hammering producer;
+     * the sensor task pushes once per minute on target): finish under
+     * the lock. Mutual exclusion makes tearing impossible here by
+     * construction; the worst case equals the pre-fix latency and only
+     * under contention that does not occur in the deployed system. */
+    s_q_locked++;
+    HIST_LOCK();
+    size_t n = hist_query_window(&s_ring[kind], s_ring[kind].head,
+                                 s_ring[kind].count, now_min, cutoff,
+                                 out_ts_min, out_val, max_n);
     HIST_UNLOCK();
     return n;
 }
@@ -598,11 +736,13 @@ static void hist_backfill(uint32_t now_min)
                     hist_row_t row;
                     if (hist_parse_line(line, &row)) {
                         HIST_LOCK();
+                        s_hist_seq++;   /* seqlock: writer section begins */
                         for (int k = 0; k < SENSOR_HIST_KIND_COUNT; k++) {
                             if (row.valid[k]) {
                                 hist_ring_insert(k, row.ts_min, row.val[k]);
                             }
                         }
+                        s_hist_seq++;   /* seqlock: writer section ends */
                         HIST_UNLOCK();
                         loaded++;
                     }

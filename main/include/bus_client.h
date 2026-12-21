@@ -1,6 +1,6 @@
 #pragma once
 
-#include "bus_proto.h"   /* bus_setup_request_t (v5.2 setup channel) */
+#include "bus_proto.h"   /* bus frame types/structs (§18.4 + §8.5 setup) */
 /*
  * bus_client.h — P4-side bus endpoint: talks to the C61 engine over
  * UART (or the sim loopback when the engine is simulated).
@@ -9,6 +9,7 @@
  */
 
 #include <esp_err.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,12 +29,13 @@ void bus_client_telemetry(uint8_t clock_mode);
  * the room: LD2450 exit detection -> EXIT_PROOF to the engine). */
 void bus_client_send_exit_proof(const char *alm, const char *date);
 
-/* v5.2 setup channel: X25519/HKDF/HMAC pairing request to the C61.
- * v5.3: tlvs/tlvs_len append OPTIONAL trailing TLVs after the fixed
- * 80-byte body (sealed wifi credentials, <= BUS_SETUP_TLV_AREA_MAX);
- * tlvs_len 0 sends the plain v5.2 frame that old engines expect. */
-void bus_client_send_setup_request(const bus_setup_request_t *r,
-                                   const uint8_t *tlvs, uint16_t tlvs_len);
+/* §8.5 setup channel: the user's SAS comparison answer (BUS_T_SAS_
+ * CONFIRM, body = u8 ok). ok=true arms the engine's sealed-payload
+ * phase; ok=false tears the session down with a fresh ephemeral.
+ * (The P4 no longer originates SETUP_REQUEST — since v5.8 it is a
+ * courier + display in the pairing, not a party: the CLI's frames are
+ * relayed, never generated here.) */
+void bus_client_send_sas_confirm(bool ok);
 
 /* v5.5 §18.4 bus-streaming OTA, P4 -> engine. Both bodies are
  * pre-sealed by ota_update.c under K_ota_bus; these just frame them. */
@@ -46,8 +48,8 @@ void bus_client_ota_ack(const bus_ota_ack_t *a);
 }
 #endif
 
-/* internal: shared with bus_client.c */
-void rows_batch_apply(const uint8_t *body, uint16_t len);
+/* rows_batch_apply moved to row_json.c (the P4 row-ingest unit) and is
+ * declared in row_json.h. */
 #if CONFIG_CLOCK_SENSOR_SIM
 void bus_engine_sim_task(void *arg);
 #endif

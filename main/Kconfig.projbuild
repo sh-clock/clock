@@ -101,16 +101,19 @@ menu "Clock configuration"
     endif
 
     config CLOCK_SETUP_CHANNEL
-        bool "X25519 setup channel (bootstrap pairing + QR)"
+        bool "§8.5 setup channel (bootstrap pairing + QR + SAS)"
         default y
         help
-            v5.2 bus protocol setup channel. C61 engine: static X25519
-            identity in NVS + SETUP_ANNOUNCE while unprovisioned; P4/S3
-            app: ephemeral X25519 dance + SETUP_REQUEST + pairing QR in
-            Settings (needs CONFIG_LV_USE_QRCODE for the QR itself).
-            QR/password is the out-of-channel bootstrap; the AES sync
-            key is derived on-device (HKDF over the X25519 shared
-            secret) and never transmitted.
+            Protocol §8.5 setup channel (bus v5.8). C61 engine: per-session
+            EPHEMERAL X25519 (nothing pairing-related persisted but the
+            QR password), K_setup = HKDF-SHA256(ikm=X25519(shared),
+            salt="", info="clock-v5/setup"), the 6-digit SAS comparison
+            (relayed to the P4 display), and the CLI's sealed
+            {"aes1","auth_clock"} payload unsealed + persisted to NVS.
+            P4/S3 app: courier + display (pairing QR in Settings, needs
+            CONFIG_LV_USE_QRCODE for the QR itself; SAS digits + the
+            confirm/deny buttons). The P4 runs NO crypto in the pairing
+            path — it never sees K_setup, AES1 or AUTH_CLOCK.
 
     config CLOCK_SETUP_WAIT_SECONDS
         int "Seconds the app waits for a C61 SETUP_ANNOUNCE at boot"
@@ -120,30 +123,6 @@ menu "Clock configuration"
             Graceful degradation on builds with no engine (S3 tester):
             after this many seconds without a SETUP_ANNOUNCE the setup
             watcher logs and continues with the existing key source.
-
-    config CLOCK_WIFI_SSID
-        string "Home WiFi SSID shipped to the engine at pairing (v5.3)"
-        default ""
-        depends on !CLOCK_ENGINE_BUILD
-        help
-            Fallback source (app NVS "clock"/wifi_ssid is checked
-            first) for the credentials the P4 seals into the v5.3
-            SETUP_REQUEST wifi TLVs: after pairing the engine reads
-            them from its own NVS and joins the network on the same
-            boot. Max 32 bytes; over-long values are ignored with a
-            boot log. Leave empty for the v5.2 behavior (pairing
-            without credentials — the engine stays offline until
-            provisioned another way).
-
-    config CLOCK_WIFI_PASS
-        string "Home WiFi password shipped to the engine at pairing (v5.3)"
-        default ""
-        depends on !CLOCK_ENGINE_BUILD
-        help
-            WPA2/3 passphrase, max 64 bytes; empty = open network (only
-            meaningful with a non-empty SSID). Sealed AES-256-GCM under
-            the setup K_aes before it crosses the bus — it never rides
-            the UART or the QR path plaintext.
 
     config CLOCK_OTA_PUBKEY_HEX
         string "Ed25519 OTA verify key (64 hex chars; empty = OTA disabled)"
