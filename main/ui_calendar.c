@@ -150,6 +150,15 @@ void ui_calendar_refresh(void)
         d.tm_sec = 0;
         mktime(&d);
         int y = d.tm_year + 1900, m = d.tm_mon + 1, dd = d.tm_mday;
+        /* Wire format is yyyy-mm-dd: clamp to the documented range so the
+         * packed date and the snprintf directives stay provably in-bounds
+         * (gcc-15 -Wformat-truncation needs the range visible here; on a
+         * sane clockbase mktime never leaves these bounds — a value
+         * outside them means a corrupt timebase, already garbage to the
+         * packed date either way). */
+        if (y < 1000) y = 1000; else if (y > 9999) y = 9999;
+        if (m < 1) m = 1; else if (m > 12) m = 12;
+        if (dd < 1) dd = 1; else if (dd > 31) dd = 31;
         uint16_t packed = (uint16_t)(((y - 2000) << 9) | (m << 5) | dd);
         char date[16];
         snprintf(date, sizeof(date), "%04d-%02d-%02d", y, m, dd);
