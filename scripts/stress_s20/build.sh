@@ -1,19 +1,25 @@
 #!/bin/bash
 # build.sh — S20 stress harness build (host gcc).
-# Compiles the REAL app sources from the REPO working tree
-# (/home/z/my-project/repos/clock/main) + REAL LVGL, with the
-# stress_s20 fake IDF. (The S20 pin /tmp/stress20/wt=a6fbe81 existed to
-# shield the run from in-flight session-20 edits; that session is
-# committed as 4cc1387, and the defect-fix proof must compile the FIXED
-# working tree.) Variant: ./build.sh [asan]
+# Compiles the REAL app sources from the INVOKING checkout's working
+# tree (the script lives in <repo>/scripts/stress_s20, so ../.. is that
+# repo — the same idiom as history_selftest/run.sh) + REAL LVGL, with
+# the stress_s20 fake IDF. (The S20 pin /tmp/stress20/wt=a6fbe81
+# existed to shield the run from in-flight session-20 edits; that
+# session is committed as 4cc1387, and the defect-fix proof must
+# compile the FIXED working tree.) Variant: ./build.sh [asan]
 set -e
 cd "$(dirname "$0")"            # scripts/stress_s20 (sources live here)
 S="$PWD"
-WT=/home/z/my-project/repos/clock
+# Worktree-relative: the previous hardcode
+# (/home/z/my-project/repos/clock) silently compiled whatever the MAIN
+# checkout had checked out — a DIFFERENT branch's sources whenever the
+# suite runs from a git worktree (session-30 caught it about to build
+# s24-wip while auditing s30-hist at 58881df).
+WT="$(cd "$S/../.." && pwd)"
 OUT=/tmp/stress20/build
 mkdir -p "$OUT"
 
-REPO=/home/z/my-project/repos/clock
+REPO="$WT"
 LVGL=${LVGL_SRC:-$REPO/managed_components/lvgl__lvgl}
 [ -d "$LVGL/src" ] || LVGL=$(ls -d /home/z/.cache/Espressif/ComponentManager/service_*/lvgl__lvgl_9.6.0* 2>/dev/null | head -1)
 
@@ -37,12 +43,24 @@ cp -f "$WT/main/assets/scfeff.glb" "$OUT/scfeff.glb"
 # source is deliberately NOT touched (reported as a finding).
 EXTRA="-fpermissive"
 
+# -I "$LVGL" (the component ROOT, after -I "$LVGL/src" so lvgl.h still
+# resolves to src/lvgl.h first): mirrors the product build, where the
+# ESP-IDF component system puts the LVGL component root on the include
+# path. gltf_wallpaper.c's WP_PRESCALE gate is
+# __has_include("src/draw/lv_draw_image_private.h") — that header is
+# only reachable from the component root, and this harness compiles
+# with CONFIG_CLOCK_GLT_WALLPAPER=1, so WITHOUT the root on the path
+# the pre-scale compiles out while ui_clock_face.c still calls
+# gltf_wallpaper_attach_scaled() -> undefined reference at link
+# (exactly the break session-30's committed tree had: its 9/9 run used
+# an include tweak that never got committed).
 gcc -std=gnu11 -O1 -Wall $EXTRA $SAN -o "$OUT/stress_s20" \
   -I "$S/fake_idf" -I "$S" \
   -include "$S/fake_idf/sdkconfig.h" \
   -I "$WT/main/include" \
   -I "$WT/main/private" \
   -I "$LVGL/src" \
+  -I "$LVGL" \
   -I "$WT/main/third_party/cgltf" \
   -I "$WT/main/third_party/stb" \
   "$S/stress_driver.c" \

@@ -100,7 +100,13 @@
  * compiles out there (WP_PRESCALE below). */
 #if __has_include("src/draw/lv_draw_image_private.h")
 #define WP_PRESCALE 1
-#include "src/draw/sw/lv_draw_sw_transform.h"
+/* lv_draw_sw_transform() lives in lv_draw_sw.h — LVGL 9.6.0 has NO
+ * src/draw/sw/lv_draw_sw_transform.h (only the .c); the session-30
+ * commit named the nonexistent header, which broke EVERY real-LVGL
+ * compile of this file (P4 CI `idf.py build`, stress build) the moment
+ * WP_PRESCALE activated — only the fake-LVGL host harnesses (GLT off,
+ * guard never opens) still built. */
+#include "src/draw/sw/lv_draw_sw.h"
 #include "src/draw/lv_draw_image_private.h"
 #endif
 

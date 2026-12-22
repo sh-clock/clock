@@ -1248,3 +1248,29 @@ All S22/S23 feature work is committed+pushed at 1e1c3d4.
 - 24c/25/26 (pushed main 47bb0af, s24-wip e77951a): P0 net manifest infinite-loop + Kconfig RAM_HOURS 12..168 → CI GREEN all 5 jobs (S3 dram0 closed via PSRAM rings). WS/net/SAS/P1 suites brought green (61/61, 55/55, 34/34 ×2 each).
 - 27: audits saved: download/audit_dataplane_s27 (P0 cache eviction, P1 skip_value numbers + net_task bit), download/audit_crypto_s27 (§8.5 conformant — no P0), download/audit_chain_s27 (F1 pool, F2 fault chips, F3 battery rc, F4 renderer).
 - 28 (uncommitted→committing now): POOL agent — LVGL 64KB pool exhaustion P0 fixed via lazy SAS surface (free 48B→4712B, teardown exact) + INVERTED MATCH/NO MATCH BUTTONS P0 caught (user_data=index); F2 root cause was a vacuous ink-mask pixel check (product honest, 985 RGB px change) — check rewritten to true RGB; visual chain ALL GREEN (goldens 19/19 ASan too, s3hw 11/11, faults 14/14, history+ws green); evidence download/p1_fixes_s24. CACHE agent — §7 live-set session marker + §12 slide + §13 roll-off eviction, skip_value full JSON numbers, net_task level-bit 300s cadence, done_at u32 fidelity, ws future-ts wrap-safe; net_selftest 55→104 checks GREEN ×2; regressions green; evidence download/cache_fixes_s28. BATT agent — battery RC aggregation (subshell bug: RCs were set inside the tee pipeline — could never be checked), bytecheck sha256 rc bug, LOG_DIR staging out of /tmp, renderer hardened (missing PPM hard-fail, actual HEAD, blank-PPM check); mock-proven 31/31; scripts copied to scripts/battery/; evidence download/battery_fixes_s28.
+
+## Session 30b (2026-12-22, branch s30-hist) — history-graph audit/verify + P0 build-chain repair
+1. AUDIT (mission: "does the page render a graph / persisted / gaps?"): ALL of the
+   user's requirement already implemented since S22/23 — real polyline graph from
+   STATIC arrays (no per-draw lv_malloc, <=1pt/6px decimation, gap sentinels),
+   multi-sensor chips CO2/HR/TMP/HUM/LUX, 24h/48h windows, honest empty/"----"/
+   "RAM window only" states, CSV persistence + boot backfill (P4 TF SDMMC,
+   S3 WL-FAT, host dir). NO history gaps to fill.
+2. P0 FIXED: 58881df committed gltf_wallpaper.c including
+   src/draw/sw/lv_draw_sw_transform.h — a header that DOES NOT EXIST in LVGL
+   9.6.0 (declared in lv_draw_sw.h). Product CI (P4, LVGL component root on the
+   public include path => WP_PRESCALE=1) and the stress build were BOTH
+   unbuildable as committed; only fake-LVGL harnesses (GLT off) built, which is
+   why S30's own gate missed it. Fixed include => lv_draw_sw.h (inside the
+   guard: zero harness pixel change; goldens 19/19 byte-identical re-run).
+3. build.sh fixed: WT now worktree-relative (was hardcoded to the MAIN checkout
+   — compiled s24-wip sources while auditing s30-hist) + -I "$LVGL" root so the
+   stress build mirrors the product include set (WP_PRESCALE active).
+4. VERIFIED on s30-hist: history selftest PASS (7 modes + none, plain+ASan);
+   golden gate 19/19 (before AND after fixes); s3hw 11/11; faults 14/14;
+   stress 8/9 green — historyday 30/30, historywarm 8/8, historysparse 6/6
+   (real store + real page). OPEN (non-history): dropouts gt911 swipe asserts
+   2/18 fail once WP_PRESCALE compiles in the stress build (never buildable
+   before; pre-58881df binary SEGVs on the same scenario). Repro'd with both
+   LVGL sources; suspect the pre-scaled image widget vs screen gesture layer.
+   Evidence: download/history_graph_s30/. Goldens NOT re-pinned (no pixel change).
