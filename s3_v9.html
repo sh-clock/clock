@@ -9,7 +9,16 @@
      (only ONE 1000µF exists — C1 keeps it at the 5V entry). A3 card + header chip updated; wiring UNCHANGED.
      FIRMWARE truth (also v9): the repo's flash-ready s3hw firmware (CI-green) drives the MSP3520 display
      ONLY (SPI @ 40 MHz) — no touch, no sensors, no WiFi on the deck; touch/DHT22/joystick rows below
-     describe the PHYSICAL wiring, kept for the build record. -->
+     describe the PHYSICAL wiring, kept for the build record.
+     v9.1 (s33 audit, P4-doc error classes checked here):
+     (1) buck/LDO class CLEAN — no LD6003/TPS62827 exists in this deck (radar is an LD2450 on
+         a F5305S MOSFET); every "LDO" mention is the devkit's own onboard LDO (a devkit fact).
+     (2) series-cap class: the A3 worked example's 0.0011 F was ALWAYS the PARALLEL sum
+         (C1 1000µF entry + C8 100µF amp VIN — both on the +5V rail) — math correct;
+         text now SAYS "in parallel" so it cannot be misread as a series reciprocal sum.
+     (3) legacy-pins class: REAL divergence — doc wiring DC=IO9/BL=IO16 vs s3hw firmware
+         DC=IO13/BL=IO15 (RST 14 · CS 10 · MOSI 11 · SCLK 12 agree) → added FEASIBILITY
+         B0 PIN DIVERGENCE warn card + IO9/IO16 pin-map pointers + plug-list notes + ④ line. -->
 <style>
 :root{
   --bg:#0a0f1a; --bg2:#0e1524; --panel:#111a2e; --panel2:#0c1322;
@@ -286,13 +295,13 @@ const LPINS = [
  {p:'IO15', net:'— spare', bus:'spare',tag:'spare', net2:'UART2_TX', bus2:'uart', tag2:'ok',
   d:'free TODAY (was SD_CS; SD moved to IO47) — the planned GPS takes it',
   d2:'→ GPS RX (UART2 TX — config commands) · the last clean spare of the current build, spent on the GPS (IO19 takes over as spare after the swap)'},
- {p:'IO16', net:'TFT_BL', bus:'ctl', tag:'ok',  d:'PWM → MSP3520 LED pin DIRECT — backlight transistor is onboard the display'},
+ {p:'IO16', net:'TFT_BL', bus:'ctl', tag:'ok',  d:'PWM → MSP3520 LED pin DIRECT — backlight transistor is onboard the display · ⚠ s3hw firmware drives BL on IO15 (B0 divergence — re-jumper 16→15 or change Kconfig)'},
  {p:'IO17', net:'T_IRQ',  bus:'spi', tag:'ok',  d:'XPT2046 touch IRQ — RTC GPIO, light-sleep WAKE source'},
  {p:'IO18', net:'T_CS',   bus:'spi', tag:'ok',  d:'XPT2046 touch chip-select (shares SPI2)'},
  {p:'IO8',  net:'JOY_UP',bus:'ctl',tag:'ok', d:'joystick UP — input + internal pull-up, active LOW'},
  {p:'IO3',  net:'JOY_DWN',bus:'ctl',tag:'strap',d:'joystick DOWN — strapping pin: idle HIGH at boot ✓ safe as input'},
  {p:'IO46', net:'JOY_LFT',bus:'ctl',tag:'strap',d:'joystick LEFT — strapping pin: idle HIGH at boot ✓ safe as input'},
- {p:'IO9',  net:'TFT_DC', bus:'spi', tag:'ok',  d:'ILI9488 DC/RS'},
+ {p:'IO9',  net:'TFT_DC', bus:'spi', tag:'ok',  d:'ILI9488 DC/RS · ⚠ s3hw firmware drives DC on IO13 (B0 divergence — re-jumper 9→13 or change Kconfig)'},
  {p:'IO10', net:'TFT_CS', bus:'spi', tag:'ok',  d:'ILI9488 chip-select'},
  {p:'IO11', net:'SPI_MOSI',bus:'spi',tag:'ok',  d:'TFT SDI · SD DI · touch T_DIN (shared SPI2)'},
  {p:'IO12', net:'SPI_SCK', bus:'spi',tag:'ok',  d:'TFT SCK · SD CLK · touch T_CLK'},
@@ -591,7 +600,8 @@ const CALLOUTS = [
   'The planned GPS also stays powered (it holds time) — no extra switch.',
   'NIGHT IDLE: radar OFF via RADAR_EN; DAY IDLE: radar ON (wake source).']},
  {x:40, y:1310, w:480, h:300, tone:'warn', title:'④ FLASHING PROCEDURE (dev-time)',
-  lines:['PC → COM USB-C (UART0 bridge + auto-reset) — the brick stays live.','Genuine boards diode-OR the PC 5V with the rail — brick wins, no backfeed.','Clones with no USB diode: pull the brick — the PC then weakly powers the rail.','Arduino: USB CDC on boot = OFF — mandatory once 1PPS owns IO20.','Native USB: usable today · retired in the planned build (flash via COM).'],
+  lines:['PC → COM USB-C (UART0 bridge + auto-reset) — the brick stays live.','Genuine boards diode-OR the PC 5V with the rail — brick wins, no backfeed.','Clones with no USB diode: pull the brick — the PC then weakly powers the rail.','Arduino: USB CDC on boot = OFF — mandatory once 1PPS owns IO20.','Native USB: usable today · retired in the planned build (flash via COM).',
+  '⚠ s3hw PIN DIVERGENCE: firmware drives DC=IO13 · BL=IO15 — this deck is wired DC=IO9 · BL=IO16 (see FEASIBILITY B0).'],
   extra:['Common GND is shared — nothing else to rewire.']},
  {x:40, y:1640, w:480, h:250, tone:'info', title:'⑤ ASSEMBLY NOTES',
   lines:['ONE cable to cut: strip RED/BLACK, tin the ends — 22 AWG minimum.','Before first power-on: continuity-check RED→5V · BLACK→GND · no stray strands.','First power-on check: ≈5.0–5.1 V at the 5V pin · 3.3 V at 3V3.','All module GNDs return to the single GND rail (star at the rail).',
@@ -1410,10 +1420,10 @@ function buildPinmap(){
     ${plug('2 · GND','ground','GND rail','')}
     ${plug('3 · CS','ILI9488 chip-select','IO10','')}
     ${plug('4 · RESET','ILI9488 reset','IO14','SLPIN/SLPOUT')}
-    ${plug('5 · DC','data/command select','IO9','')}
-    ${plug('6 · SDI','display data in (MOSI)','IO11','shared SPI2 bus')}
-    ${plug('7 · SCK','display clock','IO12','shared SPI2 bus')}
-    ${plug('8 · LED','backlight enable','IO16','PWM — driver onboard')}
+    ${plug('5 · DC','data/command select','IO9','⚠ s3hw firmware uses IO13 — see B0')}
+    ${plug('6 · SDI','display data in (MOSI)','IO11','shared SPI2 bus · firmware agrees')}
+    ${plug('7 · SCK','display clock','IO12','shared SPI2 bus · firmware agrees')}
+    ${plug('8 · LED','backlight enable','IO16','PWM — driver onboard · ⚠ s3hw firmware uses IO15 — see B0')}
     ${plug('9 · SDO','display data out (MISO)','IO13','shared SPI2 bus')}
     ${plug('10 · T_CLK','touch clock','joins SCK trunk','same wire as pin 7')}
     ${plug('11 · T_CS','touch chip-select','IO18','separate CS = separate device')}
@@ -1541,7 +1551,7 @@ function buildFeas(){
   const night=10.7+0.65*SIMCFG.nleds;  // strip quiescent + LDO-domain floor (OLED 8.5 + ESP 2 + SD 0.15)
   const h=`
   <div class="verdict"><div class="vi">✔</div><div><h2>VERDICT: BUILDABLE AS DESIGNED</h2>
-   <p>5 advisory warnings (A4 · C1 · C4 · E1 · E2) — nothing blocking. Current build: ${Math.round(brickWorst)} mA absolute worst case vs 2000 mA brick (${(brickWorst/2000*100).toFixed(0)}%). Planned additions (SCD30 + GPS + 1PPS): ${Math.round(brickWorstPlan)} mA worst (${(brickWorstPlan/2000*100).toFixed(0)}% of brick — all of it through the cut-cable RED wire & rail head; the 5V header pin itself carries only the LDO domain, ≤ 0.46 A transient; ms-scale peaks only, C1 absorbs).</p></div></div>
+   <p>6 advisory warnings (B0 · A4 · C1 · C4 · E1 · E2) — nothing blocking the wiring itself, but <b>B0 matters before you flash s3hw</b> (firmware DC/BL pins diverge from this doc's wiring). Current build: ${Math.round(brickWorst)} mA absolute worst case vs 2000 mA brick (${(brickWorst/2000*100).toFixed(0)}%). Planned additions (SCD30 + GPS + 1PPS): ${Math.round(brickWorstPlan)} mA worst (${(brickWorstPlan/2000*100).toFixed(0)}% of brick — all of it through the cut-cable RED wire & rail head; the 5V header pin itself carries only the LDO domain, ≤ 0.46 A transient; ms-scale peaks only, C1 absorbs).</p></div></div>
 
   <div class="fgroup"><h3>A · POWER</h3>
   ${fcard('pass','A1 — Peak current budget',
@@ -1560,7 +1570,7 @@ function buildFeas(){
   ${fcard('pass','A3 — Decoupling & bulk capacitance (all caps explicit in diagram)',
    `5V rail: C1 1000µF (the ONE you own) + C2 100nF at the 5V-pin feed (entry) · C3/C4 100µF+100nF at the rail head · C8 100µF/C9 100nF at amp · C7 100µF at strip (470µF was never in the inventory — re-valued from the 40×100µF pack)<br>
     3V3 rail (devkit LDO OUT): C12/C13/C16 100nF locals at OLED/DHT/SD — the LDO's own output cap is onboard the devkit; C14/C15 sit on the TFT's 5V feed. (C13 retires with the DHT22 in the planned view — the SCD30 breakout has its own decoupling.)<br>
-    Worked example — amp 0.5 A PWM burst for 1 ms from C1+C8: <span class="m">ΔV = I·t/C = 0.5·0.001/0.0011 ≈ 0.45 V</span> instantaneous, but the ceramics supply the kHz components; brick stays in regulation because average draw never exceeds ~75%.<br>Inventory (v9): <span class="m">1×1000µF · 40×100µF · 8×100nF · ~3×4.7µF</span> — the deck uses 1+5×100µF (C3·C7·C8·C10·C15) + 7×100nF (C2·C4·C9·C11·C12·C14·C16, C13 retires with the DHT22) + the ~3×4.7µF as spare ceramics for the TFT/amp module rails if wanted. Spares left: 35×100µF · 1×100nF · 3×4.7µF.`,
+    Worked example — amp 0.5 A PWM burst for 1 ms from C1+C8 (BOTH on the +5V rail, i.e. IN PARALLEL): <span class="m">C = 1000µF + 100µF = 1100µF = 0.0011 F → ΔV = I·t/C = 0.5·0.001/0.0011 ≈ 0.45 V</span> instantaneous (NOT a series sum — series would be 1/(1/0.001+1/0.0001) ≈ 91µF → 5.5 V), but the ceramics supply the kHz components; brick stays in regulation because average draw never exceeds ~75%.<br>Inventory (v9): <span class="m">1×1000µF · 40×100µF · 8×100nF · ~3×4.7µF</span> — the deck uses 1+5×100µF (C3·C7·C8·C10·C15) + 7×100nF (C2·C4·C9·C11·C12·C14·C16, C13 retires with the DHT22) + the ~3×4.7µF as spare ceramics for the TFT/amp module rails if wanted. Spares left: 35×100µF · 1×100nF · 3×4.7µF.`,
    'Mount electrolytics close to their loads; observe polarity on polarized caps (curved plate = negative in diagram).')},
   ${fcard('warn','A4 — WS2812B idle draw (strip is always powered — single-MOSFET rule)',
    `Quiescent ≈ 0.6–1 mA per LED, always on: <span class="m">N=${SIMCFG.nleds} → night floor ≈ ${night.toFixed(0)} mA</span> (target NIGHT IDLE 10–20 mA).<br>
@@ -1570,6 +1580,13 @@ function buildFeas(){
   </div>
 
   <div class="fgroup"><h3>B · GPIO &amp; BUSSES</h3>
+  ${fcard('warn','B0 — PIN DIVERGENCE: this doc\'s wiring vs the s3hw firmware you flash',
+   `The deck is WIRED as drawn here: <span class="m">TFT DC ← IO9 · BL ← IO16</span> (IO13 = shared SPI2 MISO, IO15 = spare). But the repo\'s flash-ready <b>s3hw</b> firmware (CI-green; sdkconfig.s3hw) drives the MSP3520 with <span class="m">DC=IO13 · BL=IO15 · RST=IO14 · CS=IO10 · MOSI=IO11 · SCLK=IO12 @ 40 MHz</span> — and no MISO at all (write-only panel).<br>
+    On a deck wired per this doc, flashing s3hw gives a <b>BLANK screen</b>: the DC phase line never toggles on IO9 (no commands decode) and LEDC PWM lands on IO15 (no backlight dimming). RST/CS/MOSI/SCLK already agree.<br>
+    Two honest fixes — pick one BEFORE flashing:<br>
+    (a) <b>Re-jumper the two wires</b> — DC 9→13 · BL 16→15 — valid on a s3hw-style write-only deck where SDO was never tied. CAUTION: on a deck built exactly per this doc, IO13 is the shared MISO trunk (TFT SDO · touch T_DO · SD DO) — landing DC there contends with those outputs;<br>
+    (b) <b>Keep the doc wiring, change the firmware</b> — set Kconfig CLOCK_S3_LCD_DC=9 / CLOCK_S3_LCD_BL=16 and build (IO9/IO16 are TFT_DC/TFT_BL here — no other user, no conflict).`,
+   'Ground truth: sdkconfig.s3hw lines 1008–1020 (MOSI 11 · SCLK 12 · CS 10 · DC 13 · RST 14 · BL 15 · SPI_HZ 40000000, MISO = −1 in display_s3.inc). The doc rows/plug list above remain the PHYSICAL wiring record; this card is the bridge to the firmware\'s own pin map.')},
   ${fcard('pass','B1 — Pin budget',
    `41 header pins · <span class="m">28 GPIO used today</span> (21 peripherals + 7 joystick) · 1 clean spare (IO15) · 6 cautious pins now wired as joystick inputs (idle-HIGH, safe) · 3 forbidden (IO35/36/37 octal PSRAM) · 2 native-USB (IO19/20 — free for GPIO now that power enters on the 5V pin) · 2 console (IO43/44).<br>
     PLANNED view (SCD30 + GPS): DHT22 frees IO4 → the GPS takes IO4 (UART2_RX) + IO15 (UART2_TX) + IO20 (1PPS capture) → <span class="m">30 used · IO19 the last clean spare</span>. The SCD30 itself needs no new pins (shares I2C).`,
