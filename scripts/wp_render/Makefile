@@ -137,8 +137,8 @@ tex-inventory:
 	    > /dev/null
 # keep the raw harness evidence next to the published frames (the
 # previous session's copies would otherwise go stale)
-	cp $(LOG) $(DOWNLOAD)/harness_$(ASSET).log
-	cp $(FRAMES)/stats.json $(DOWNLOAD)/render_stats.json
+	mkdir -p $(dir $(DOWNLOAD)/harness_$(ASSET).log) && cp $(LOG) $(DOWNLOAD)/harness_$(ASSET).log
+	mkdir -p $(dir $(DOWNLOAD)/render_stats.json) && cp $(FRAMES)/stats.json $(DOWNLOAD)/render_stats.json
 # scfeff: fresh structure dump for verify_render.py's texture merge
 # (su0303 keeps its session-15 analysis.json)
 ifeq ($(ASSET),scfeff)
