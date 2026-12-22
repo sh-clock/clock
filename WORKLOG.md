@@ -1308,3 +1308,33 @@ All S22/S23 feature work is committed+pushed at 1e1c3d4.
    + nvs_set_str/get_str/erase_key + vSemaphoreDelete shims.
 5. GREEN x4 suites plain+ASan: ws_selftest (engine+P4), net_selftest,
    sas_s24_selftest, bus_roundtrip. Evidence: download/ws_remote_s30/.
+
+## Session 31 (2026-12-22, branch s31-drop) — dropouts GT911 swipe fix (2/18 -> 18/18) + S29 history-swipe finding closed
+1. ROOT CAUSE (measured with an instrumented scratch harness, /tmp/diag, not
+   committed): ui_clock_face.c's wallpaper layer is a plain lv_obj that gets the
+   default theme's card pad_all=20 (lv_theme_default.c:263). The WP_PRESCALE
+   image is 797x477 (the exact transformed area of the 200x120 bake), centered
+   in the padded 800x480 container -> 19x19 px scrollable overflow. A horizontal
+   drag sets scroll_obj on the container (image measured scrolled to
+   [-238,2..558,478]); indev_gesture returns early while scroll_obj is set ->
+   LV_EVENT_GESTURE never reaches view_gesture_cb -> swipe never cycles
+   (drop_gt911_alive_swipes + drop_gt911_history_reached failed). Legacy
+   200x120-scaled image left the container unscrollable, hence pre-prescale green.
+2. FIX (root, widget flags): lv_obj_clear_flag(wallpaper, LV_OBJ_FLAG_SCROLLABLE)
+   in build_face — the backdrop must never scroll. PLUS S29 finding closed: a
+   swipe on the history page pressed the BARE screen (press_lock=0), so after the
+   first gesture's own view change LVGL re-targeted the still-pressed pointer on
+   the new screen and RESET the gesture latch (lv_indev.c re-target block:
+   gesture_sent=0, gesture_sum=0) -> the same swipe fired a SECOND gesture
+   (measured on the 7c617d6 tree: TWO ui_view_next calls 3->0 and 0->1 —
+   double-cycle; the S29 "stays on history" and this are one defect: one swipe
+   must equal one view cycle). ui_view_attach_gesture now sets
+   lv_obj_set_press_lock(screen, true). Stale S29 comment in scenario_dropouts
+   updated (no expectation changed).
+3. GATE REPAIR (pre-existing at f5993a3, verified via git stash): s30-ws merge
+   added freertos/queue.h to alarm_engine.h but host_harness/fake_idf lacked it
+   -> golden gate did not build. Minimal shim added (FreeRTOS.h already
+   typedefs QueueHandle_t).
+4. VERIFIED at product config: dropouts 18/18 plain+ASan; run_all 9/9 158/158
+   plain+ASan; goldens 19/19 byte-identical (NO re-pin); s3hw 11/11; faults
+   14/14. Evidence: download/dropouts_fix_s31/.

@@ -1471,17 +1471,21 @@ static void scenario_dropouts(void)
     assert_log("drop_gt911_history_reached", chip_text("Now ") != NULL,
                "third swipe reached the history page (readout '%s')",
                chip_text("Now ") ? chip_text("Now ") : "(null)");
-    /* OPEN PRODUCT FINDING (S29, reported not hacked around): a swipe on
-     * the HISTORY page does not cycle the view — measured: after a 4th
-     * swipe the active screen and frame stay on history (drop_06 is the
-     * history page, no digits, 87.6% same-pixel vs the hst_00 capture).
-     * The gesture fires from the clock/calendar/settings screens (the
-     * first three swipes cycled), so ui_view_next() is not reached from
-     * main/ui_history.c's screen. Needs on-target verification; not
-     * fixed here (outside harness ownership). The dead-chip proof
-     * below runs from the history view: a dead GT911 must change
-     * nothing regardless of the view. */
-    swipe_left();                             /* observed: stays on history */
+    /* S29 OPEN FINDING FIXED (session 31): a swipe on the HISTORY page
+     * used to mis-cycle — the S29 measurement was "stays on history";
+     * the S31 reproduction (S29 tree 7c617d6, +8KB pool, instrumented)
+     * measured the same swipe DOUBLE-cycling (history -> clock ->
+     * calendar in one gesture). Root cause: a swipe landing on a bare
+     * screen area presses the SCREEN (press_lock=0 — lv_obj's
+     * constructor only press-locks parented objects); the first
+     * gesture's own view change makes LVGL re-target the still-pressed
+     * pointer on the newly loaded screen (indev_proc_press re-search),
+     * which RESETS the gesture latch (gesture_sent=0, gesture_sum=0) —
+     * the rest of the same swipe fires a second LV_EVENT_GESTURE and
+     * the view advances twice. Fixed in ui_view_attach_gesture()
+     * (press_lock on the gesture screens): one swipe = exactly one
+     * cycle, verified by measurement. */
+    swipe_left();                             /* -> back to the clock face */
     /* now kill it: the sim source stops feeding samples — exactly the
      * dead-chip case (poll task finds no chip; no new samples) */
     g_world.gt911_alive = false;

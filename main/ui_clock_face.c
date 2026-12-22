@@ -241,6 +241,23 @@ void ui_view_attach_gesture(lv_obj_t *screen)
         return;
     }
     lv_obj_add_event_cb(screen, view_gesture_cb, LV_EVENT_GESTURE, NULL);
+    /* One view cycle per physical swipe. A swipe that lands on a bare
+     * screen area (no widget: the history page's plot region, the
+     * calendar/settings card margins) presses the SCREEN itself, which
+     * LVGL leaves press_lock=0 (lv_obj_constructor only sets
+     * press_lock when a parent exists). When the first gesture cycles
+     * the view mid-press, LVGL re-searches the still-pressed pointer on
+     * the newly loaded screen (indev_proc_press: act_obj != NULL &&
+     * !press_lock -> pointer_search_obj) and that re-target RESETS the
+     * gesture latch (gesture_sent=0, gesture_sum=0) — the rest of the
+     * same swipe then fires a SECOND LV_EVENT_GESTURE on the new
+     * screen and the view advances twice (measured: history swipe ->
+     * clock -> calendar in one gesture, the S29 finding). Press-locking
+     * the gesture screens keeps the press on the screen it started on,
+     * so the latch survives and one swipe cycles exactly one view.
+     * (Parented widgets already default to press_lock=1; taps and the
+     * settings panel's own vertical scroll are unaffected.) */
+    lv_obj_set_press_lock(screen, true);
 }
 
 /* Set label to the current wall time (HH:MM:SS). Used by the 1 Hz tick
@@ -274,11 +291,23 @@ static void build_face(void)
     ui_theme_apply(scr);
 
     /* Wallpaper layer: in ACTIVE the glTF scene draws here (runtime
-     * attaches); every other mode is pure black. */
+     * attaches); every other mode is pure black. Not SCROLLABLE: it is
+     * a fixed fullscreen backdrop holding exactly one centered image.
+     * The default theme's card style puts 20 px of padding on every
+     * plain lv_obj, and the S29 pre-scaled wallpaper image (797x477 —
+     * the exact transformed area of the 200x120 bake) overflows the
+     * padded 800x480 container by 19 px in each axis, so a horizontal
+     * swipe used to become a container SCROLL: LVGL suppresses
+     * LV_EVENT_GESTURE once scroll_obj is set (lv_indev.c
+     * indev_gesture: "if(indev->pointer.scroll_obj) return;") and the
+     * view never cycled — the dropouts GT911 swipe failure. The legacy
+     * 200x120-scaled image left the same container unscrollable, which
+     * is why the swipe worked before WP_PRESCALE. */
     wallpaper = lv_obj_create(scr);
     lv_obj_set_size(wallpaper, lv_pct(100), lv_pct(100));
     lv_obj_set_style_bg_color(wallpaper, lv_color_hex(0x000000), 0);
     lv_obj_set_style_border_width(wallpaper, 0, 0);
+    lv_obj_clear_flag(wallpaper, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_center(wallpaper);
 
     s_wp_attached = false;
