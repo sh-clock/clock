@@ -23,6 +23,26 @@ REPO="$WT"
 LVGL=${LVGL_SRC:-$REPO/managed_components/lvgl__lvgl}
 [ -d "$LVGL/src" ] || LVGL=$(ls -d /home/z/.cache/Espressif/ComponentManager/service_*/lvgl__lvgl_9.6.0* 2>/dev/null | head -1)
 
+# s31: pinned-tarball fallback, the same 4th step build_host_harness.sh
+# has — a fresh CI checkout (or a clean worktree like this one) has
+# neither the dev sandbox ComponentManager cache nor managed_components,
+# so without this the stress build simply failed there. Same pinned
+# upstream v9.6.0 URL + sha256 as the host harness (goldens byte-ident
+# between tarball and managed-component source was verified S20).
+if [ ! -d "$LVGL/src" ]; then
+    LVGL_URL=https://github.com/lvgl/lvgl/archive/refs/tags/v9.6.0.tar.gz
+    LVGL_SHA256=b20ee3acc1bba13c62d854f9ebd62e4c51e0b443b1e0225892e86442defa84df
+    LVGL="$OUT/lvgl-9.6.0"
+    if [ ! -d "$LVGL/src" ]; then
+        echo "no LVGL source (no cache, no managed_components) — fetching pinned v9.6.0 tarball"
+        curl -sSL -o "$OUT/lvgl-9.6.0.tar.gz" "$LVGL_URL" || exit 1
+        echo "$LVGL_SHA256  $OUT/lvgl-9.6.0.tar.gz" | sha256sum -c - || exit 1
+        tar xzf "$OUT/lvgl-9.6.0.tar.gz" -C "$OUT" \
+            --wildcards "lvgl-9.6.0/src/*" "lvgl-9.6.0/include/*" \
+            "lvgl-9.6.0/lvgl.h" "lvgl-9.6.0/lv_version.h" || exit 1
+    fi
+fi
+
 SAN=""
 [ "$1" = "asan" ] && SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -g"
 

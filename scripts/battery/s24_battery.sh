@@ -17,6 +17,9 @@
 #   [12] renderer-input staging (PPMs / run_*.log / stats.json /
 #        findings.json copied from scratch into LOG_DIR/histB24 so a
 #        sandbox recycle cannot orphan them)
+#   [13]-[19] s31: the protocol/dataplane suites (bus round-trip,
+#        net ingest, ws engine+P4, sas §8.5, history store, OTA
+#        Ed25519, OTA stream/epoch) — previously in no aggregate.
 #
 # The stress_s20 history runs (run_historyday/warm/sparse) stay SEPARATE
 # (unchanged contract): this battery does not run them, but step [12]
@@ -38,7 +41,12 @@
 #           recycles, which is why [12] copies out of it)
 set -u
 
-REPO="${REPO:-/home/z/my-project/repos/clock}"
+# s31: REPO default is now WORKTREE-RELATIVE (this script lives in
+# <repo>/scripts/battery, so ../.. is the invoking checkout). The old
+# default (/home/z/my-project/repos/clock) silently ran the MAIN
+# checkout's suites from any worktree — the same bug class session-30
+# caught in stress_s20/build.sh. $REPO still overrides.
+REPO="${REPO:-$(cd "$(dirname "$0")/../.." && pwd)}"
 LOG_DIR="${1:-${LOG_DIR:-/home/z/my-project/download/stress_s28/logs}}"
 BASE="${BASE:-/home/z/my-project/download/gltf_openitems_s22/baseline_head}"
 SCRATCH="${SCRATCH:-/tmp/histB24}"
@@ -162,6 +170,55 @@ make -C scripts/host_harness verify-snapshots > "$LOG_DIR/golden_gate.log" 2>&1
 GOLDEN_RC=$?
 echo "GOLDEN_RC=$GOLDEN_RC"; tail -5 "$LOG_DIR/golden_gate.log"
 register golden_gate "$GOLDEN_RC"
+
+# ---- [13]-[19] s31: the protocol/dataplane suites, previously in NO
+# aggregate at all (session-30 verbatim-P1 audit: "none of the
+# sas/net/ws/ota suites are in CI — host-test covers only the wp/UI
+# chains"; the battery only ran the wp/UI chains too). Each runner is
+# worktree-relative, runs plain + ASan/UBSan and exits non-zero on any
+# failed check — see each run.sh header for what it proves.
+echo "--- [13] bus frame round-trip (bus_proto.c) ---"
+bash scripts/bus_roundtrip_run.sh > "$LOG_DIR/bus_roundtrip.log" 2>&1
+BUS_RC=$?
+echo "BUS_ROUNDTRIP_RC=$BUS_RC"; tail -1 "$LOG_DIR/bus_roundtrip.log"
+register bus_roundtrip "$BUS_RC"
+
+echo "--- [14] net ingest selftest (net_rows/crypto/row_json/clock_app) ---"
+bash scripts/net_selftest/run.sh > "$LOG_DIR/net_selftest.log" 2>&1
+NET_RC=$?
+echo "NET_SELFTEST_RC=$NET_RC"; tail -1 "$LOG_DIR/net_selftest.log"
+register net_selftest "$NET_RC"
+
+echo "--- [15] ws selftest (engine + P4 hop) ---"
+bash scripts/ws_selftest/run.sh > "$LOG_DIR/ws_selftest.log" 2>&1
+WS_RC=$?
+echo "WS_SELFTEST_RC=$WS_RC"; tail -1 "$LOG_DIR/ws_selftest.log"
+register ws_selftest "$WS_RC"
+
+echo "--- [16] sas §8.5 setup-channel selftest ---"
+bash scripts/sas_s24_selftest/run.sh > "$LOG_DIR/sas_selftest.log" 2>&1
+SAS_RC=$?
+echo "SAS_SELFTEST_RC=$SAS_RC"; tail -1 "$LOG_DIR/sas_selftest.log"
+register sas_selftest "$SAS_RC"
+
+echo "--- [17] sensor-history store selftest ---"
+bash scripts/history_selftest/run.sh > "$LOG_DIR/history_selftest.log" 2>&1
+HIST_RC=$?
+echo "HISTORY_SELFTEST_RC=$HIST_RC"; tail -1 "$LOG_DIR/history_selftest.log"
+register history_selftest "$HIST_RC"
+
+echo "--- [18] OTA Ed25519 host selftest ---"
+bash scripts/ota_selftest.sh > "$LOG_DIR/ota_selftest.log" 2>&1
+OTA_RC=$?
+echo "OTA_SELFTEST_RC=$OTA_RC"; tail -1 "$LOG_DIR/ota_selftest.log"
+register ota_selftest "$OTA_RC"
+
+echo "--- [19] OTA stream/epoch host selftest ---"
+bash scripts/ota_stream_selftest.sh > "$LOG_DIR/ota_stream_selftest.log" 2>&1
+OTAS_RC=$?
+echo "OTA_STREAM_SELFTEST_RC=$OTAS_RC"; tail -1 "$LOG_DIR/ota_stream_selftest.log"
+register ota_stream_selftest "$OTAS_RC"
+
 
 echo "--- [12] stage renderer inputs: scratch -> $LOG_DIR/histB24 ---"
 STAGE="$LOG_DIR/histB24"
