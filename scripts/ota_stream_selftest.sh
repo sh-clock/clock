@@ -79,11 +79,34 @@ echo "== v5.5 §18.4 streaming rules (gates + MAC layouts + reassembly) =="
     "$WORK/sig.hex" "$WORK/pub2.hex" "$WORK/sig2.hex"
 
 echo
+echo "== same suite under ASan + UBSan (s31: closed the sanitizer gap —
+every other C suite in this chain already ran plain+ASan/UBSan) =="
+# -fno-sanitize=shift-base: vendored orlp/ed25519 (ref10) deliberately
+# left-shifts negative int64 (two's-complement idiom, benign UB class);
+# only that check class is suppressed — ASan + all other UBSan stay on.
+gcc -O1 -g -std=gnu99 -Wall -Wextra -Werror -I"$BP/include" -I"$ED" \
+    -fsanitize=address,undefined -fno-sanitize=shift-base \
+    -fno-sanitize-recover=all \
+    -fno-omit-frame-pointer \
+    "$REPO/scripts/ota_stream_host_test.c" \
+    "$BP/bus_proto.c" \
+    "$ED/fe.c" "$ED/ge.c" "$ED/sc.c" "$ED/sha512.c" "$ED/verify.c" \
+    -o "$WORK/ota_stream_host_test_asan" -lcrypto
+"$WORK/ota_stream_host_test_asan" "$WORK/img.bin" "$WORK/pub.hex" \
+    "$WORK/sig.hex" "$WORK/pub2.hex" "$WORK/sig2.hex"
+
+echo
 echo "== regression: v5.5 key-epoch / offer MAC host test =="
 gcc -O2 -std=gnu99 -Wall -Wextra -Werror -I"$BP/include" \
     "$REPO/scripts/ota_epoch_host_test.c" -o "$WORK/ota_epoch_host_test" \
     -lcrypto
 "$WORK/ota_epoch_host_test"
+gcc -O1 -g -std=gnu99 -Wall -Wextra -Werror -I"$BP/include" \
+    -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -fno-omit-frame-pointer \
+    "$REPO/scripts/ota_epoch_host_test.c" -o "$WORK/ota_epoch_host_test_asan" \
+    -lcrypto
+"$WORK/ota_epoch_host_test_asan"
 
 echo
 echo "OTA STREAM HOST SELFTEST PASSED"

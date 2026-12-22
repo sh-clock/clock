@@ -103,11 +103,15 @@ static int hmac_ok(const uint8_t key[32], const uint8_t *msg, size_t len,
 
 static void layout_tests(void)
 {
-    /* revision tripwire: bumped per protocol revision. v5.5 -> v5.8
-     * (0x0508): v5.6 WS-radar frames, v5.7 chunked ROWS_BATCH, v5.8
-     * §8.5 setup-channel rewrite — all additive, no OTA body changed
-     * (the K_ota_bus un-enrollability is documented in bus_proto.h). */
-    check(BUS_PROTO_VER == 0x0508, "BUS_PROTO_VER is v5.8 (0x0508)");
+    /* revision tripwire: bumped per protocol revision. v5.5 -> v5.9
+     * (0x0509): v5.6 WS-radar frames, v5.7 chunked ROWS_BATCH, v5.8
+     * §8.5 setup-channel rewrite, v5.9 §18.4 PRESENCE sketch slot
+     * live (session 30) — all additive, no OTA body changed
+     * (the K_ota_bus un-enrollability is documented in bus_proto.h).
+     * s31: this pin went stale (still 0x0508) when session 30 bumped
+     * the product to 0x0509 — nothing ran this suite, so it broke
+     * silently; it is now in the CI host-test job. */
+    check(BUS_PROTO_VER == 0x0509, "BUS_PROTO_VER is v5.9 (0x0509)");
     check(sizeof(bus_ota_begin_t) == 104 &&
           offsetof(bus_ota_begin_t, sig) == 8 &&
           offsetof(bus_ota_begin_t, hmac) == 72,

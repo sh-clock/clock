@@ -110,3 +110,53 @@ jobs:
       # host_harness Makefile lands with a different gate target.
       - name: Host UI-harness golden-snapshot gate
         run: make -C scripts/host_harness verify-snapshots
+
+  # Host-side protocol/dataplane selftest gate (session 31). The
+  # session-30 verbatim-P1 audit found NONE of the sas/net/ws/ota
+  # suites were in CI — the host-test job above covers only the wp/UI
+  # chains, and the ota_stream version tripwire had in fact already
+  # gone stale unnoticed (BUS_PROTO_VER pin still 0x0508 after the
+  # v5.9 bump; fixed + now wired here). Every suite below compiles the
+  # REAL product sources from the checked-out working tree against
+  # fake-IDF shims on host gcc + OpenSSL, runs plain AND under
+  # ASan/UBSan, and exits non-zero on any failed check — a failure in
+  # any step fails this job (no check is weakened):
+  #   bus_proto frame layout, net row-ingest chain, ws engine + P4
+  #   hop (remote control), §8.5 setup channel, sensor-history store,
+  #   OTA Ed25519 + streaming/epoch rules.
+  # stress_s20 is deliberately NOT here: at s31 HEAD the `dropouts`
+  # scenario is red (gt911 swipe asserts 2/18, the session-30b open
+  # product defect, main/) — wire it in once that lands. Runtime is no
+  # blocker: plain build + full 9-scenario run measured at ~2 min.
+  host-protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install host deps (gcc, make, OpenSSL headers, python3 + cryptography)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc binutils make python3 python3-pip python3-venv libssl-dev
+          python3 -m venv "$HOME/.hp-venv"
+          "$HOME/.hp-venv/bin/pip" install --upgrade pip
+          "$HOME/.hp-venv/bin/pip" install cryptography
+          # the ota selftest fixtures sign with a plain `python3` call
+          # from cryptography — make it resolve to the venv everywhere
+          echo "$HOME/.hp-venv/bin" >> "$GITHUB_PATH"
+      - name: Bus frame round-trip (real bus_proto.c, plain + ASan/UBSan)
+        run: bash scripts/bus_roundtrip_run.sh
+      - name: Net row-ingest selftest (real net_rows/crypto_engine/row_json/clock_app)
+        run: bash scripts/net_selftest/run.sh
+      - name: WS remote-control selftest (real ws_frame/ws_client + P4 hop)
+        run: bash scripts/ws_selftest/run.sh
+      - name: SAS setup-channel selftest (§8.5, real setup_channel/crypto_engine)
+        run: bash scripts/sas_s24_selftest/run.sh
+      - name: Sensor-history store selftest (real sensor_history.c, 7 modes)
+        run: bash scripts/history_selftest/run.sh
+      - name: OTA Ed25519 selftest (vendored verify subset, RFC 8032 + 256 KiB image)
+        run: bash scripts/ota_selftest.sh
+      - name: OTA stream/epoch selftest (real bus_proto.c OTA gates + key rotation)
+        run: bash scripts/ota_stream_selftest.sh

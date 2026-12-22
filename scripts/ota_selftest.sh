@@ -57,4 +57,22 @@ PY
     "$WORK/ota_sig.hex"
 
 echo
+echo "== same suite under ASan + UBSan (s31: closed the sanitizer gap) =="
+# -fno-sanitize=shift-base: the vendored orlp/ed25519 (ref10) field
+# arithmetic deliberately left-shifts negative int64 (two's-complement
+# idiom, well-defined on every real target, UB per the C standard).
+# Only that ONE check class is suppressed for the vendored objects —
+# all memory-error (ASan) and all other UBSan checks stay on.
+gcc -O1 -g -std=c99 -Wall -Wextra -Werror -I"$ED" \
+    -fsanitize=address,undefined -fno-sanitize=shift-base \
+    -fno-sanitize-recover=all \
+    -fno-omit-frame-pointer \
+    "$REPO/scripts/ota_ed25519_host_test.c" \
+    "$ED/fe.c" "$ED/ge.c" "$ED/sc.c" "$ED/sha512.c" "$ED/verify.c" \
+    -o "$WORK/ota_ed25519_host_test_asan"
+"$WORK/ota_ed25519_host_test_asan"          # RFC 8032 vectors under ASan
+"$WORK/ota_ed25519_host_test_asan" "$WORK/ota_image.bin" \
+    "$WORK/ota_pub.hex" "$WORK/ota_sig.hex"
+
+echo
 echo "OTA ED25519 HOST SELFTEST PASSED"

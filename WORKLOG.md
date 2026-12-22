@@ -1308,3 +1308,50 @@ All S22/S23 feature work is committed+pushed at 1e1c3d4.
    + nvs_set_str/get_str/erase_key + vSemaphoreDelete shims.
 5. GREEN x4 suites plain+ASan: ws_selftest (engine+P4), net_selftest,
    sas_s24_selftest, bus_roundtrip. Evidence: download/ws_remote_s30/.
+
+## Session 31 (2026-12-22, branch s31-chain) — test-chain audit + CI coverage for net/ws/p4/sas/history/ota selftests
+
+Mission: "audit your testing chain (your emulators)" + close the session-30
+verbatim-P1 gap ("none of the sas/net/ws/ota/stress_s20 suites are in CI —
+host-test covers only the wp/UI chains"). Scope: scripts/** +
+.github/workflows/** only. Full evidence: download/test_chain_audit_s31/.
+
+1. AUDIT (all harnesses/selftests): every suite compiles the REAL product
+   files from the invoking worktree (all worktree-relative); fake-IDF
+   surface drift check (product #includes + CONFIG_ refs vs fake headers
+   vs target sdkconfig.p4) found NO active-path drift — but see 5.
+2. CLOSED THE CI GAP: new `host-protocol` job in ci.yml (parallel to
+   host-test, same style, no check weakened — any suite failure fails the
+   job): bus_roundtrip, net_selftest, ws_selftest (engine+P4), sas, history,
+   ota_selftest, ota_stream_selftest — all plain+ASan/UBSan, all measured
+   green exactly as CI invokes them (runtimes 1-41 s each; job budget 15 min).
+   Also wired all seven into the s24 battery as steps [13]-[19].
+3. FINDINGS FIXED (scripts/-owned):
+   - F1 P1: ota_stream+epoch host tests pinned BUS_PROTO_VER 0x0508 after
+     session-30's v5.9 bump — ota_stream_selftest was RED at f5993a3
+     because nothing ever ran it (the exact gap this session closes).
+   - F2 P1: s24_battery.sh REPO default hardcoded to the MAIN checkout
+     (same class as the S30 stress build.sh bug) — now worktree-relative.
+   - F3 P2: stress_s20 build.sh had no CI-safe LVGL fallback — added the
+     pinned sha256-verified v9.6.0 tarball chain (same as host_harness).
+   - F4 P2: ota selftests had no sanitizer run — added ASan/UBSan variants
+     (-fno-sanitize=shift-base only for the vendored ref10 negative-shift
+     idiom, documented).
+   - F5 P2: bus_roundtrip_test.c had no runner/sanitizer/wiring — new
+     scripts/bus_roundtrip_run.sh.
+   - F10 P0: host_harness fake_idf lacked freertos/queue.h after S30's
+     250bd94 added it to alarm_engine.h (ws/stress fakes got it, host
+     harness did not) — the CI host-test golden gate could NOT BUILD at
+     HEAD. Fixed with a pure include shim (no API added; fake FreeRTOS.h
+     already had the stub); gate re-proven 19/19 byte-identical, 42 s.
+4. stress_s20 CI DECISION (measured): build 66 s + 9-scenario run 41 s
+   (fits any budget) but RED at HEAD — dropouts gt911 swipe 2/18 asserts
+   (S30b open product defect, main/, product-fix agent's). NOT wired:
+   a known-red suite would redden every push; excluding the scenario
+   would weaken it. Wire it when the product fix lands (LVGL blocker F3
+   already removed). Documented in the workflow comment.
+5. BATTERY: full end-to-end run from the worktree (REPO fix proven:
+   repo=/tmp/s31_chain): first run 18/19 — golden_gate rc=2 (the F10
+   queue.h drift, found by this audit); after the shim fix the FULL
+   battery PASSes 19/19 (exit 0), goldens 19/19 byte-identical.
+   Evidence: download/test_chain_audit_s31/ (README + logs/).
