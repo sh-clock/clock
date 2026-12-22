@@ -411,9 +411,9 @@ static void alarm_ws_relay(const clock_alarm_event_t *ev)
     size_t al = strlen(ev->alarm.id);
     if (al >= sizeof(e.alm)) al = sizeof(e.alm) - 1;
     memcpy(e.alm, ev->alarm.id, al);
-    size_t dl = strlen(ev.date);
+    size_t dl = strlen(ev->date);
     if (dl >= sizeof(e.date)) dl = sizeof(e.date) - 1;
-    memcpy(e.date, ev.date, dl);
+    memcpy(e.date, ev->date, dl);
     send_frame(BUS_T_ALARM_EVENT, (const uint8_t *)&e, sizeof(e));
 }
 
