@@ -366,7 +366,12 @@ struct {
     int ssd1306_on;
     int screen_off_count, screen_on_count;
     int ld6003_off_count;
-    int suspend_calls;
+    int suspend_calls;     /* legacy direct-call wiring (pre-6e17932) */
+    int telemetry_calls;   /* bus_client_telemetry() count (the current
+                            * product wiring, power_modes.c:169) */
+    int telemetry_night;   /* ...of which night-mode frames (the engine
+                            * latches radios-suspended from these,
+                            * bus_server.c:88) */
 } g_pwr = {
     /* Boot state = the panel/radar hardware reset state, not -1: the
      * display driver leaves the panel ON after its init sequence and
@@ -428,7 +433,15 @@ void bus_client_send_exit_proof(const char *alm, const char *date)
 bool bus_client_engine_alive(void) { return true; }
 void bus_client_telemetry(uint8_t clock_mode)   /* power_modes.c:169 */
 {
-    (void)clock_mode;
+    /* The current product wiring (6e17932): night radio-suspend travels
+     * as TELEMETRY — bus_server.c latches radios_suspended from the
+     * night modes it parses. Record the frames so the harness can prove
+     * the signal actually leaves power_modes on every night entry. */
+    g_pwr.telemetry_calls++;
+    if (clock_mode == CLOCK_MODE_NIGHT_STANDBY ||
+        clock_mode == CLOCK_MODE_NIGHT_SLEEP) {
+        g_pwr.telemetry_night++;
+    }
 }
 
 /* ================= display stubs ================= */

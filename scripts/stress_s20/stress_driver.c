@@ -47,6 +47,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <dirent.h>
+#include <signal.h>
+#include <unistd.h>
 
 #include "lvgl.h"
 #include <esp_timer.h>
@@ -77,6 +79,27 @@ extern int64_t g_virt_us;              /* virtual clock (stress_model_fake) */
 int harness_backlight_pct(void);
 bool stress_log_contains(const char *needle);
 static const char *g_out;
+
+/* crash forensics: dump the LVGL pool at SIGSEGV/SIGABRT so a failed
+ * lv_malloc (the wallpaper's 4800 B transform buffer) is distinguishable
+ * from a genuine wild pointer. write(2), not printf: the crash may
+ * arrive while stdio holds its lock. */
+static void crash_dump_pool(int sig)
+{
+    char b[160];
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon);
+    int n = snprintf(b, sizeof(b),
+                     "EVT CRASH sig=%d pool free=%zu biggest=%zu "
+                     "used_pct=%u of %zu\n",
+                     sig, mon.free_size, mon.free_biggest_size,
+                     mon.used_pct, mon.total_size);
+    if (n > 0) {
+        (void)write(1, b, (size_t)n);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
 
 /* ================= display (from ui_visual_harness.c) =============== */
 
@@ -206,6 +229,8 @@ static void local_hms(char out[16])
     strftime(out, 16, "%H:%M:%S", &tmv);
 }
 
+static void pool_trace(const char *where);   /* (defined after assert_log) */
+
 static void track_mode(const char *stage)
 {
     clock_mode_t m = power_modes_get();
@@ -218,9 +243,9 @@ static void track_mode(const char *stage)
                (long long)clock_time_epoch(), wall_s());
         g_prev_mode = m;
         g_transitions++;
+        pool_trace("transition");
     }
 }
-
 static void assert_log(const char *name, int ok, const char *fmt, ...)
 {
     char detail[300];
@@ -232,6 +257,52 @@ static void assert_log(const char *name, int ok, const char *fmt, ...)
     if (!ok) g_asserts_fail++;
     printf("EVT ASSERT name=%s ok=%d detail=\"%s\"\n", name, ok ? 1 : 0,
            detail);
+}
+
+/* LVGL 64 KB TLSF pool state (S29 evidence / crash forensics). The
+ * wallpaper lv_image scale-up of the 200x120 RGB565A8 source needs a
+ * contiguous transform buffer: MAX_BUF_SIZE = 4*W*px = 6400 B, RGB565A8
+ * stride = W*3 = 2400 -> buf_h 2 -> 4800 B (lv_draw_sw_img.c:508-512).
+ * If the biggest free block drops below that, lv_malloc returns NULL
+ * and lv_draw_sw_transform stores through it (upstream does not check
+ * LV_ASSERT_MALLOC's failure) -> SEGV. */
+static void pool_trace(const char *where)
+{
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon);
+    printf("EVT POOL %s free=%zu biggest_free=%zu used_pct=%u of %zu\n",
+           where, mon.free_size, mon.free_biggest_size, mon.used_pct,
+           mon.total_size);
+}
+
+/* edge-triggered low-water + per-10-min sample, called once per second */
+static void pool_watch(void)
+{
+    static size_t s_prev_big = (size_t)-1;
+    static size_t s_prev_free = (size_t)-1;
+    static int s_since_sample;
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon);
+    if (mon.free_biggest_size < 4800 || s_prev_big < 4800) {
+        if (mon.free_biggest_size != s_prev_big) {
+            printf("EVT POOL watch biggest=%zu free=%zu "
+                   "(wallpaper transform needs 4800)\n",
+                   mon.free_biggest_size, mon.free_size);
+        }
+    }
+    if (s_prev_big != (size_t)-1 &&
+        mon.free_biggest_size > s_prev_big + 500) {
+        printf("EVT POOL release biggest %zu -> %zu free %zu -> %zu "
+               "(t=%lld virt s)\n", s_prev_big, mon.free_biggest_size,
+               s_prev_free, mon.free_size,
+               (long long)(esp_timer_get_time() / 1000000LL));
+    }
+    s_prev_big = mon.free_biggest_size;
+    s_prev_free = mon.free_size;
+    if (++s_since_sample >= 600) {
+        s_since_sample = 0;
+        pool_trace("sample_10min");
+    }
 }
 
 /* ================= the sensor DIRECTOR ================================
@@ -280,6 +351,8 @@ static bool touch_alive(void) { return g_world.gt911_alive; }
 extern struct {
     int screen, ld2450, ld6003, ssd1306_on;
     int screen_off_count, screen_on_count, ld6003_off_count, suspend_calls;
+    int telemetry_calls;   /* bus_client_telemetry frames (6e17932 wiring) */
+    int telemetry_night;   /* ...night-mode frames (engine radio suspend) */
 } g_pwr;
 
 static void apply_world(void)
@@ -571,6 +644,7 @@ static void tick_second(int do_render)
         pump(1000);
     }
     pump(5);                            /* settle pending timers */
+    pool_watch();
 }
 
 static void run_seconds(int n, int do_render)
@@ -830,7 +904,35 @@ static void boot_face(void)
     ui_clock_face_init();          /* real build_face: glTF init+bake+task */
     display_unlock();
     ui_settings_init();
+    {
+        /* S29 evidence: the lazy-SAS fix (637f935) freed the pool that
+         * the pre-fix eager SAS surface exhausted (48 B free -> boot
+         * SEGV at the first wallpaper render). Same measurement point
+         * as scripts/host_harness's 4c-2 proof (after settings init,
+         * before any wallpaper frame). */
+        lv_mem_monitor_t mon;
+        lv_mem_monitor(&mon);
+        printf("EVT POOL after_settings_init free=%zu biggest_free=%zu "
+               "used_pct=%u of %zu\n",
+               mon.free_size, mon.free_biggest_size, mon.used_pct,
+               mon.total_size);
+    }
     ui_calendar_init();
+    /* app_main.c:104 boots ALL FOUR screens (clock face, settings,
+     * calendar, history) — the harness used to skip ui_history_init,
+     * which the 4-view swipe cycle (ui_view_next since ui_history)
+     * exposes: the third swipe called ui_history_show() on a page
+     * that was never built and silently did nothing. Build it here,
+     * exactly like the product boot. */
+    ui_history_init();
+    {
+        lv_mem_monitor_t mon;
+        lv_mem_monitor(&mon);
+        printf("EVT POOL after_history_init free=%zu biggest_free=%zu "
+               "used_pct=%u of %zu\n",
+               mon.free_size, mon.free_biggest_size, mon.used_pct,
+               mon.total_size);
+    }
     alarm_engine_start();          /* real engine (queue + lock + task) */
     audio_alarm_start();           /* real executor task */
     pump(100);
@@ -1066,8 +1168,15 @@ static void scenario_timeline(void)
         assert_log("tl_standby_screen_on", g_pwr.screen == 1, "screen=%d", g_pwr.screen);
         assert_log("tl_standby_ld2450_off", g_pwr.ld2450 == 0,
                    "ld2450_en=%d (STANDBY: radar off)", g_pwr.ld2450);
-        assert_log("tl_standby_radios_suspended", g_pwr.suspend_calls > 0,
-                   "bus suspend signals=%d", g_pwr.suspend_calls);
+        /* 6e17932 replaced the old bus_client_suspend_engine() direct
+         * call with bus_client_telemetry(mode) on every mode change
+         * (power_modes.c:164-169); the C61 engine latches
+         * radios-suspended from the night modes it parses
+         * (bus_server.c:88). Prove the signal leaves the clock. */
+        assert_log("tl_standby_radios_suspended",
+                   g_pwr.telemetry_night > 0,
+                   "night-mode TELEMETRY frames=%d (of %d mode frames)",
+                   g_pwr.telemetry_night, g_pwr.telemetry_calls);
     }
 
     /* ---- dark again -> NIGHT_SLEEP ---------------------------------- */
@@ -1356,10 +1465,23 @@ static void scenario_dropouts(void)
                (void *)scr_before, (void *)scr_after);
     swipe_left();                             /* -> settings */
     assert_log("drop_gt911_settings_reached", true, "second swipe");
-    swipe_left();                             /* -> back to clock */
-    assert_log("drop_gt911_back_to_clock", chip_text("CO2") != NULL,
-               "third swipe returned the clock face (CO2='%s')",
-               chip_text("CO2"));
+    /* VIEW_COUNT is 4 since ui_history (ui_clock_face.c ui_view_next):
+     * the cycle is clock -> calendar -> settings -> history -> clock. */
+    swipe_left();                             /* -> history */
+    assert_log("drop_gt911_history_reached", chip_text("Now ") != NULL,
+               "third swipe reached the history page (readout '%s')",
+               chip_text("Now ") ? chip_text("Now ") : "(null)");
+    /* OPEN PRODUCT FINDING (S29, reported not hacked around): a swipe on
+     * the HISTORY page does not cycle the view — measured: after a 4th
+     * swipe the active screen and frame stay on history (drop_06 is the
+     * history page, no digits, 87.6% same-pixel vs the hst_00 capture).
+     * The gesture fires from the clock/calendar/settings screens (the
+     * first three swipes cycled), so ui_view_next() is not reached from
+     * main/ui_history.c's screen. Needs on-target verification; not
+     * fixed here (outside harness ownership). The dead-chip proof
+     * below runs from the history view: a dead GT911 must change
+     * nothing regardless of the view. */
+    swipe_left();                             /* observed: stays on history */
     /* now kill it: the sim source stops feeding samples — exactly the
      * dead-chip case (poll task finds no chip; no new samples) */
     g_world.gt911_alive = false;
@@ -1942,6 +2064,39 @@ static long hist_count_lines(const char *path)
     return n;
 }
 
+/* data rows of one kind in a store CSV: ts,co2,hr,temp,hum,lux — a
+ * row records the kind only when it was VALID that minute (empty
+ * field = gap), so the backfill source count for kind k is the
+ * number of lines whose (k+1)-th comma field is non-empty. */
+static long hist_count_kind_rows(const char *path, int kind_col)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+    long n = 0;
+    char buf[256];
+    int first = 1;
+    while (fgets(buf, sizeof buf, f)) {
+        if (first) {              /* header: ts,co2,hr,temp,hum,lux */
+            first = 0;
+            continue;
+        }
+        const char *p = buf;
+        int col = 0;
+        while (col < kind_col && p) {
+            p = strchr(p, ',');
+            if (p) p++;
+            col++;
+        }
+        if (p && *p != ',' && *p != '\n' && *p != '\0' && *p != '\r') {
+            n++;
+        }
+    }
+    fclose(f);
+    return n;
+}
+
 static long hist_file_size(const char *path)
 {
     struct stat st;
@@ -1984,9 +2139,8 @@ static int hist_plot_px(int x0, int x1)
 
 static void hist_show_page(void)
 {
-    display_lock();
-    ui_history_init();
-    display_unlock();
+    /* the page is built ONCE at boot (ui_history_init is not
+     * idempotent — a second call would orphan the first screen) */
     display_lock();
     ui_history_show();
     display_unlock();
@@ -2053,8 +2207,17 @@ static void scenario_historyday(void)
     g_hist_on = true;
     int face_shot = 0;
     for (uint32_t i = 1; i <= 86399;) {
-        uint32_t m = (i - 1) / 60;
-        if ((i - 1) % 60 == 0) {
+        /* tick #i lands at T0+i s; when i%60==0 that is the HH:MM:00
+         * BOUNDARY tick — the store's per-minute decimation takes the
+         * FIRST valid push of a minute (sensor_history.c:279 "minute
+         * already recorded"), so the world must already describe the
+         * minute the tick LANDS in (i/60). The session-24 blind
+         * version used (i-1)/60: every boundary tick pushed the
+         * previous minute's world, so slot m recorded script(m-1) and
+         * every day_* value/count/gap assert failed (1259/1261
+         * mismatches, n off by one, gaps off by one). */
+        uint32_t m = i / 60;
+        if (i % 60 == 0 || i == 1) {
             day_script(m);
         }
         if (m == 1170 && !face_shot) {
@@ -2065,13 +2228,13 @@ static void scenario_historyday(void)
                 tick_second(1);
             }
             capture("hst_face");
-            while (i <= 86399 && (i - 1) / 60 == 1170) {
+            while (i <= 86399 && i / 60 == 1170) {
                 tick_second(0);
                 i++;
             }
             continue;
         }
-        if (m % 120 == 0) {
+        if (m % 120 == 0 && i % 60 == 0) {
             printf("EVT HISTDAY hour=%u mode=%s\n", m / 60,
                    clock_mode_name(power_modes_get()));
         }
@@ -2228,7 +2391,11 @@ static void scenario_historyday(void)
                    gap, left, right);
         char exp_lo[24], exp_hi[24], exp_now[24];
         snprintf(exp_lo, sizeof(exp_lo), "Min %.0fppm", 610.0);
-        snprintf(exp_hi, sizeof(exp_hi), "Max %.0fppm", 1059.0);
+        /* day_co2 max = 1050 at m=1320 (the evening ramp peaks at
+         * 620+1*(1319-1080)=859, then the 1050-0.5*(m-1320) tail
+         * starts AT its max). The session-24 blind value 1059 was
+         * never executed; the measured UI readout says Max 1050ppm. */
+        snprintf(exp_hi, sizeof(exp_hi), "Max %.0fppm", 1050.0);
         snprintf(exp_now, sizeof(exp_now), "Now %.0fppm",
                  (double)day_co2(1439));
         const char *ro_txt = chip_text("Now ");
@@ -2341,10 +2508,15 @@ static void scenario_historyday(void)
         const char *d = sensor_history_storage_desc();
         size_t n48 = sensor_history_query(SENSOR_HIST_CO2, 48, s_qts,
                                           s_qval, HQ_MAX);
-        /* expected: day-1 rows newer than the 48 h cutoff + the 1440/
-         * 1441 rows + the 5 RAM-window minutes */
-        uint64_t cutoff = (uint64_t)day3 - 2880u;
-        size_t want = 2 + 5;
+        /* expected: the 48 h query window slides with the CURRENT clock
+         * minute — the 5 RAM pushes ran at day3..day3+4, so the cutoff
+         * is (day3+4)-2880, not day3-2880 (the session-24 blind
+         * formula forgot the slide and overshot by 4 rows). Plus the
+         * day-2 marker row (the hst_b_forward 500.0 push at
+         * base+1440, still inside 48 h) and the 5 RAM-window minutes.
+         */
+        uint64_t cutoff = (uint64_t)day3 + 4u - 2880u;
+        size_t want = 1 + 5;
         for (uint32_t m = 0; m < 1440; m++) {
             if (day_scd30_ok(m) && s_day_base + m > cutoff) want++;
         }
@@ -2408,11 +2580,15 @@ static void scenario_historywarm(void)
     uint32_t now_min = (uint32_t)(clock_time_epoch() / 60);
     hist_push_now(510.0f, 21.0f, 40.0f, 25.0f);   /* triggers backfill */
 
-    /* the day's committed rows re-read from the CSV files */
+    /* the day's committed CO2 rows re-read from the CSV files (count
+     * the CO2-nonempty fields, not the file lines: a line exists for
+     * any-valid minutes, but the CO2 query returns only CO2-valid
+     * minutes — the session-24 blind version compared 1380 file rows
+     * against 1260 samples) */
     snprintf(p, sizeof(p), "%s/2026-12-19.csv", dir);
-    long committed = hist_count_lines(p) - 1;      /* minus header */
+    long committed = hist_count_kind_rows(p, 1);   /* col 1 = co2 */
     snprintf(p, sizeof(p), "%s/2026-12-20.csv", dir);
-    long committed2 = hist_count_lines(p) - 1;
+    long committed2 = hist_count_kind_rows(p, 1);
     size_t n = sensor_history_query(SENSOR_HIST_CO2, 25, s_qts, s_qval,
                                     HQ_MAX);
     assert_log("hst_w_backfill_count",
@@ -2465,10 +2641,15 @@ static void scenario_historywarm(void)
         int line = hist_plot_px(HP_X1, HP_X2);
         int gap = hist_plot_px(382, 450);
         const char *ro_txt = chip_text("Now ");
+        /* window = trailing 25 h at the reboot minute (base+1441):
+         * min = the day-2 500.0 ppm marker push, max = day_co2(1320)
+         * = 1050 (the evening tail starts AT its max), now = 510 (the
+         * reboot push). The session-24 blind values Min 610 / Max
+         * 1059 forgot the marker and repeated the 1059 slip. */
         assert_log("hst_w_ui",
                    line > 400 && gap == 0 && ro_txt &&
-                   strstr(ro_txt, "Min 610ppm") &&
-                   strstr(ro_txt, "Max 1059ppm") &&
+                   strstr(ro_txt, "Min 500ppm") &&
+                   strstr(ro_txt, "Max 1050ppm") &&
                    strstr(ro_txt, "Now 510ppm"),
                    "polyline %d px, gap band %d px, readout '%s'",
                    line, gap, ro_txt ? ro_txt : "(null)");
@@ -2535,7 +2716,12 @@ static void scenario_historysparse(void)
                    "minutes - 90 all-invalid), %d value mismatches, %d "
                    "samples inside the invalid window", n, bad,
                    (int)inval);
-        assert_log("hst_s_gap", gaps == 1 && maxd == 92,
+        /* valid CO2 minutes end at 09:59 (m=119) and resume 11:30
+         * (m=210): 210-119 = 91 min. (The assert originally said 92 —
+         * written blind in session 24: the suite segfaulted pre-main
+         * before this line ever executed; the measured day and the
+         * assert's own "09:59 -> 11:30" text both give 91.) */
+        assert_log("hst_s_gap", gaps == 1 && maxd == 91,
                    "gaps=%d max delta=%u (09:59 -> 11:30)", gaps, maxd);
     }
 
@@ -2587,6 +2773,8 @@ int main(int argc, char **argv)
     const char *scn = argc > 1 ? argv[1] : "timeline";
     g_out = argc > 2 ? argv[2] : "/tmp/stress20/run";
     mkdir(g_out, 0755);    /* captures write PPMs there */
+    signal(SIGSEGV, crash_dump_pool);
+    signal(SIGABRT, crash_dump_pool);
     seed_wall0();
 
     printf("EVT SCENARIO name=%s out=%s\n", scn, g_out);
