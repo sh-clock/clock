@@ -1248,3 +1248,38 @@ All S22/S23 feature work is committed+pushed at 1e1c3d4.
 - 24c/25/26 (pushed main 47bb0af, s24-wip e77951a): P0 net manifest infinite-loop + Kconfig RAM_HOURS 12..168 → CI GREEN all 5 jobs (S3 dram0 closed via PSRAM rings). WS/net/SAS/P1 suites brought green (61/61, 55/55, 34/34 ×2 each).
 - 27: audits saved: download/audit_dataplane_s27 (P0 cache eviction, P1 skip_value numbers + net_task bit), download/audit_crypto_s27 (§8.5 conformant — no P0), download/audit_chain_s27 (F1 pool, F2 fault chips, F3 battery rc, F4 renderer).
 - 28 (uncommitted→committing now): POOL agent — LVGL 64KB pool exhaustion P0 fixed via lazy SAS surface (free 48B→4712B, teardown exact) + INVERTED MATCH/NO MATCH BUTTONS P0 caught (user_data=index); F2 root cause was a vacuous ink-mask pixel check (product honest, 985 RGB px change) — check rewritten to true RGB; visual chain ALL GREEN (goldens 19/19 ASan too, s3hw 11/11, faults 14/14, history+ws green); evidence download/p1_fixes_s24. CACHE agent — §7 live-set session marker + §12 slide + §13 roll-off eviction, skip_value full JSON numbers, net_task level-bit 300s cadence, done_at u32 fidelity, ws future-ts wrap-safe; net_selftest 55→104 checks GREEN ×2; regressions green; evidence download/cache_fixes_s28. BATT agent — battery RC aggregation (subshell bug: RCs were set inside the tee pipeline — could never be checked), bytecheck sha256 rc bug, LOG_DIR staging out of /tmp, renderer hardened (missing PPM hard-fail, actual HEAD, blank-PPM check); mock-proven 31/31; scripts copied to scripts/battery/; evidence download/battery_fixes_s28.
+
+## Session 30 (2026-12-22) — §10 WS remote control: exit_proof HALF-DEAD fixed, ui-status PRESENCE relay wired
+
+1. TRACE (§10 v5.0): clock->ui status/ring/silenced/snoozed ALL WIRED
+   (P4 alarm engine -> ws sink alarm_ws_relay -> BUS_T_ALARM_EVENT ->
+   C61 ws_client -> WS frames; status from TELEMETRY -> ws_client_set_
+   presence + missed latch). ui->clock: (a) exit_proof HALF-DEAD — the
+   chain reached the P4 (EXIT_PROOF_SEALED -> notify_exit_proof) but
+   only closed the escalation slot: the ringing alarm never ended
+   (audio ramp/LED kept playing, banner stayed, ALARM mode never
+   released; the local LD2450-absence proof ended alarms properly).
+   (b) ui status state DEAD at the C61 log line — BUS_T_PRESENCE was
+   an unhandled §18.4 sketch slot on both sides.
+2. FIXED (a): alarm_engine.c notify_exit_proof_locked ENDS the ringing
+   alarm (slot match alm+date -> end_one SILENCED); public wrapper
+   takes s_lock (bus-RX caller); presence_tick uses the locked variant
+   with the RING's occurrence date (midnight edge) and no double-emit.
+3. FIXED (b): ws_pt_parse_status (ws_frame.c) + ws_client.c RX relay
+   (present/night -> PRESENCE(1), away -> 0, null/absent/unknown/
+   clock-src -> nothing) -> bus_server_presence (BUS_T_PRESENCE u8,
+   sketch slot live, doc rev v5.9) -> bus_client.c case ->
+   alarm_engine_phone_presence. Two-source presence model (radar wins
+   when it has data; phone covers radar-dark windows; else unknown —
+   no accrual): the session-21 night-alarm regression is preserved
+   (proven). No wire format changed.
+4. TESTS: ws_selftest extended (status codec + PRESENCE roundtrip + RX
+   relay matrix) + NEW p4_selftest.c (REAL bus_client/alarm_engine/
+   alarm_state/clock_app/row_json on a fake UART, virtual-time 1 Hz
+   scheduler): S1 remote proof ends ringing alarm + no re-ring; S5
+   dark-radar regression; S2 phone-away absence proof (+EXIT_PROOF
+   frame to the C61); S3 phone-present cancel; S4 radar shadows phone;
+   S6 no-ops. Fake nvs blob 256->2048B (row-cache mirror overflowed),
+   + nvs_set_str/get_str/erase_key + vSemaphoreDelete shims.
+5. GREEN x4 suites plain+ASan: ws_selftest (engine+P4), net_selftest,
+   sas_s24_selftest, bus_roundtrip. Evidence: download/ws_remote_s30/.

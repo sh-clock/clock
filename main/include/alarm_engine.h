@@ -9,6 +9,7 @@
 #include <esp_err.h>
 #include <stdbool.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,8 +50,20 @@ void alarm_engine_set_presence(bool person_present);
  * the room". Absence accrual is HELD (stamp cleared, nothing latched,
  * nothing marked present); the next set_presence() verdict starts the
  * absence clock fresh, so powered-off silence can never age into the
- * §11 exit rule. */
+ * §11 exit rule. The PHONE source survives this call: it covers
+ * exactly the radar's blind windows (see alarm_engine_phone_presence).
+ */
 void alarm_engine_presence_unknown(void);
+
+/* Phone-presence source (§10 ui status "state", advisory — relayed by
+ * the engine as the §18.4 sketch PRESENCE frame from bus_client.c):
+ * true = the ui reported "present"/"night" (the user is home, night =
+ * asleep at home), false = "away". Only feeds the effective verdict
+ * while the radar has no data (the room sensor outranks the carried
+ * phone when it can actually see the room); a phone "away" that holds
+ * for CLOCK_ALARM_EXIT_ABSENCE_SECONDS while the radar is dark ends a
+ * ringing require_exit alarm — "person left => alarm ends" (§11). */
+void alarm_engine_phone_presence(bool present);
 
 /* Called by the event pump when a ring event is observed (opens the
  * escalation slot for require_exit alarms). */

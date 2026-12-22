@@ -7,6 +7,11 @@
  * validates incoming exit_proofs (replay window on the authenticated
  * ts + occ match against the outstanding require_exit occurrence).
  *
+ * §10 ui status frames (advisory, src=ui) carry the phone's
+ * user-presence verdict — relayed to the P4 as the §18.4 sketch
+ * PRESENCE frame via bus_server_presence() (the P4 folds it into its
+ * alarm-engine presence model; §18.3 "P4 owns presence sensing").
+ *
  * §10 direction discipline: the clock NEVER sends exit_proof — the P4's
  * local proof is sealed here and validated against the outstanding
  * occurrence instead (§18.3 "seal", §10 clock-class origin ban).
@@ -223,6 +228,11 @@ static void ws_missed_clear(const char *alm)
 /* Declared by bus_server.c (device) / the selftest fake (host). */
 extern void bus_server_exit_proof_sealed(const char *alm, const char *date,
                                           const char *occ);
+/* Declared by bus_server.c (device) / the selftest fake (host): relay
+ * the phone's §10 status "state" to the P4 as the §18.4 sketch
+ * PRESENCE frame (u8 present) — the P4's alarm-engine presence model
+ * consumes it (bus_client.c -> alarm_engine_phone_presence). */
+extern void bus_server_presence(bool present);
 
 /* Accept iff occ matches the derivation for (alm, date) AND a
  * require_exit occurrence is outstanding (§10/§11). On success the
@@ -415,9 +425,39 @@ static void ws_rx_frame(const char *data, int len)
         return;
     }
     if (f.kind == WS_KIND_STATUS) {
-        /* ui status is advisory (§10); the clock has no PRESENCE bus
-         * consumer (the §18.4 sketch reserves it) — log only. */
-        ESP_LOGI(TAG, "ui status (advisory): %.*s", (int)f.pt_len, f.pt);
+        /* §10 ui status (advisory): src=ui carries the phone's
+         * user-presence verdict ("state" present/away/night) — relay it
+         * to the P4 as the §18.4 sketch PRESENCE frame, where the
+         * alarm-engine presence model consumes it (radar-dark windows).
+         * A src=clock frame on a clock-class connection is a DO
+         * echo/violation: log + drop. */
+        ws_status_pt_t st;
+        if (ws_pt_parse_status((const char *)f.pt, &st) != 0) {
+            ESP_LOGW(TAG, "ui status dropped (malformed)");
+            return;
+        }
+        if (strcmp(st.src, "ui") != 0) {
+            ESP_LOGW(TAG, "status src '%s' on a clock-class link — dropped "
+                     "(§10 classes)", st.src);
+            return;
+        }
+        bool present;
+        if (st.state[0] == 0) {
+            return;   /* state absent/null: the phone has no verdict */
+        } else if (strcmp(st.state, "present") == 0 ||
+                   strcmp(st.state, "night") == 0) {
+            /* night = the user is home (asleep) — NOT absence. */
+            present = true;
+        } else if (strcmp(st.state, "away") == 0) {
+            present = false;
+        } else {
+            ESP_LOGW(TAG, "ui status state '%s' unknown — dropped (§17)",
+                     st.state);
+            return;
+        }
+        ESP_LOGI(TAG, "ui status: state=%s -> PRESENCE relay (present=%d)",
+                 st.state, present);
+        bus_server_presence(present);
         return;
     }
     ws_event_pt_t ev;

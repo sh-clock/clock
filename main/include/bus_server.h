@@ -53,6 +53,12 @@ void bus_server_ota_abort(uint8_t reason);
 void bus_server_exit_proof_sealed(const char *alm, const char *date,
                                   const char *occ);
 
+/* §10 ui status "state" (advisory) -> §18.4 sketch PRESENCE relay
+ * (BUS_T_PRESENCE, u8 present): the phone's user-presence verdict,
+ * mapped by ws_client.c ("present"/"night" -> 1, "away" -> 0). The P4
+ * folds it into its alarm-engine presence model (radar-dark windows). */
+void bus_server_presence(bool present);
+
 #ifdef __cplusplus
 }
 #endif

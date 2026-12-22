@@ -196,6 +196,8 @@ typedef struct { char alm[48]; char date[11]; char occ[17]; } sealed_t;
 static sealed_t g_sealed[16];
 static int g_nsealed;
 static int g_exit_proof_tx_seen;   /* frames the CLIENT sent containing exit_proof */
+static int g_presence_calls;       /* §10 ui status -> PRESENCE relays (session 30) */
+static int g_presence_log[64];
 
 static void auth_header(char *out, size_t cap)
 {
@@ -215,6 +217,17 @@ void bus_server_exit_proof_sealed(const char *alm, const char *date, const char 
         g_nsealed++;
     }
     printf("[bus] EXIT_PROOF_SEALED %s %s occ=%s\n", alm, date, occ);
+}
+
+/* session 30: the engine relays the phone's §10 status "state" verdict
+ * to the P4 as the §18.4 sketch PRESENCE frame (ws_client.c RX path). */
+void bus_server_presence(bool present)
+{
+    if (g_presence_calls < 64) {
+        g_presence_log[g_presence_calls] = present ? 1 : 0;
+    }
+    g_presence_calls++;
+    printf("[bus] PRESENCE relay present=%d\n", present ? 1 : 0);
 }
 
 /* ---- server side (loopback socket) --------------------------------------- */
@@ -485,6 +498,24 @@ int main(void)
         CHECK(ws_replay_ok(now - 120, now) == 1 && ws_replay_ok(now + 120, now) == 1 &&
               ws_replay_ok(now - 121, now) == 0 && ws_replay_ok(now + 121, now) == 0,
               "replay window: ±120 accept, ±121 reject");
+
+        /* session 30: §10 status plaintext parse (ui state -> PRESENCE) */
+        ws_status_pt_t st;
+        CHECK(ws_pt_parse_status("{\"src\":\"ui\",\"state\":\"away\",\"battery\":null}",
+                                 &st) == 0 &&
+              strcmp(st.src, "ui") == 0 && strcmp(st.state, "away") == 0,
+              "status pt parse ui/away (battery ignored)");
+        CHECK(ws_pt_parse_status("{\"src\":\"ui\",\"state\":null}", &st) == 0 &&
+              strcmp(st.src, "ui") == 0 && st.state[0] == 0,
+              "state:null -> empty string (no verdict)");
+        CHECK(ws_pt_parse_status("{\"src\":\"ui\"}", &st) == 0 &&
+              st.state[0] == 0, "absent state field -> empty string");
+        CHECK(ws_pt_parse_status("{\"src\":\"clock\",\"state\":\"night\",\"missed\":[]}",
+                                 &st) == 0 &&
+              strcmp(st.src, "clock") == 0 && strcmp(st.state, "night") == 0,
+              "clock status parses (missed array ignored)");
+        CHECK(ws_pt_parse_status("{\"battery\":90,\"charging\":true}", &st) != 0,
+              "no src field -> malformed");
     }
 
     printf("\n== (a2) new bus frames roundtrip (BUS_T_ALARM_EVENT/_EXIT_PROOF_SEALED) ==\n");
@@ -509,6 +540,11 @@ int main(void)
         n = bus_frame_encode(BUS_T_EXIT_PROOF_SEALED, (const uint8_t *)&q, sizeof(q), wire);
         CHECK(bus_frame_parse(wire, n, &f) == (int)n && f.type == BUS_T_EXIT_PROOF_SEALED &&
               f.len == sizeof(q), "sealed-proof bus frame roundtrip");
+        /* session 30: the §18.4 sketch PRESENCE frame (u8 present) */
+        uint8_t p1 = 1;
+        n = bus_frame_encode(BUS_T_PRESENCE, &p1, 1, wire);
+        CHECK(bus_frame_parse(wire, n, &f) == (int)n && f.type == BUS_T_PRESENCE &&
+              f.len == 1 && f.body[0] == 1, "PRESENCE bus frame roundtrip");
     }
 
     printf("\n== (e1) reconnect backoff 30->600 s with jitter (no listener) ==\n");
@@ -692,6 +728,7 @@ int main(void)
     CHECK(g_exit_proof_tx_seen == 0, "still no exit_proof originated by the clock");
 
     /* ui status frame is advisory; clock-class ring from the server is dropped */
+    int presence_before = g_presence_calls;
     m = xframe(fr, WS_KIND_STATUS, ws_time_now(), "{\"src\":\"ui\",\"state\":\"present\"}");
     srv_send_record(0x02, fr, (int)m);
     snprintf(pt, sizeof(pt),
@@ -701,7 +738,44 @@ int main(void)
     srv_send_record(0x02, fr, (int)m);
     sealed_before = g_nsealed;
     fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
-    CHECK(g_nsealed == sealed_before, "clock-class ring + ui status ignored (§10 classes)");
+    CHECK(g_nsealed == sealed_before, "clock-class ring ignored (§10 classes)");
+    CHECK(g_exit_proof_tx_seen == 0, "still no exit_proof originated by the clock");
+
+    printf("\n== (b2) §10 ui status state -> PRESENCE relay ==\n");
+    /* "present" above already relayed: */
+    CHECK(g_presence_calls == presence_before + 1 &&
+          g_presence_log[g_presence_calls - 1] == 1,
+          "ui status present -> PRESENCE(1) relay");
+    m = xframe(fr, WS_KIND_STATUS, ws_time_now(), "{\"src\":\"ui\",\"state\":\"away\"}");
+    srv_send_record(0x02, fr, (int)m);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
+    CHECK(g_presence_calls == presence_before + 2 &&
+          g_presence_log[g_presence_calls - 1] == 0,
+          "ui status away -> PRESENCE(0) relay");
+    m = xframe(fr, WS_KIND_STATUS, ws_time_now(), "{\"src\":\"ui\",\"state\":\"night\"}");
+    srv_send_record(0x02, fr, (int)m);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
+    CHECK(g_presence_calls == presence_before + 3 &&
+          g_presence_log[g_presence_calls - 1] == 1,
+          "ui status night -> PRESENCE(1) relay (user home, asleep)");
+    /* no verdict -> no relay */
+    m = xframe(fr, WS_KIND_STATUS, ws_time_now(), "{\"src\":\"ui\",\"state\":null}");
+    srv_send_record(0x02, fr, (int)m);
+    m = xframe(fr, WS_KIND_STATUS, ws_time_now(), "{\"src\":\"ui\"}");
+    srv_send_record(0x02, fr, (int)m);
+    /* unknown state value -> dropped (§17 unknown fields, but the state
+     * VALUE is the payload — an unknown one carries no verdict) */
+    m = xframe(fr, WS_KIND_STATUS, ws_time_now(), "{\"src\":\"ui\",\"state\":\"jogging\"}");
+    srv_send_record(0x02, fr, (int)m);
+    /* clock-class echo on a clock connection -> dropped (§10 classes) */
+    m = xframe(fr, WS_KIND_STATUS, ws_time_now(), "{\"src\":\"clock\",\"state\":\"away\"}");
+    srv_send_record(0x02, fr, (int)m);
+    /* malformed (no src) -> dropped */
+    m = xframe(fr, WS_KIND_STATUS, ws_time_now(), "{\"battery\":90}");
+    srv_send_record(0x02, fr, (int)m);
+    fs_poll_only(now_us_real() + RX_SETTLE_MS * 1000ULL);
+    CHECK(g_presence_calls == presence_before + 3,
+          "null/absent/unknown/clock-src/malformed states relay NOTHING");
 
     printf("\n== (e2) ping cadence 300s±60 + periodic status piggyback ==\n");
     {
