@@ -193,3 +193,18 @@ int ws_pt_parse_event(const char *pt, ws_event_pt_t *out)
     get_str(pt, "occ", out->occ, sizeof(out->occ));
     return 0;
 }
+
+int ws_pt_parse_status(const char *pt, ws_status_pt_t *out)
+{
+    if (!pt) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (get_str(pt, "src", out->src, sizeof(out->src)) != 0) {
+        return -1;   /* §10: src is the one mandatory-ish field */
+    }
+    /* state is optional/null (§10 "fields optional/null") — absent or
+     * null stays "" (get_str returns -1 on a non-string value). */
+    get_str(pt, "state", out->state, sizeof(out->state));
+    return 0;
+}

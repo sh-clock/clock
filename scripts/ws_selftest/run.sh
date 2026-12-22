@@ -17,6 +17,18 @@
 #      the engine) from scripted alarm-engine interactions
 #   6. reconnect backoff 30->600 s with jitter + ping cadence 300±60 s
 #      + periodic status frames piggybacked on the ping cadence
+#   7. session 30: §10 ui status "state" -> PRESENCE relay (away -> 0,
+#      present/night -> 1, null/absent/unknown/clock-src -> no relay)
+#
+# PLUS the P4-hop binary (session 30, p4_selftest.c): the REAL
+# bus_client.c + alarm_engine.c + alarm_state.c + clock_app.c +
+# row_json.c against the same shims plus a fake driver/uart (RX
+# injection / TX capture) — one case per §10-wired command that must
+# act on the P4: EXIT_PROOF_SEALED ends the ringing alarm,
+# PRESENCE(0) absence-proofs it, PRESENCE(1) cancels, radar shadows
+# the phone, night regression stays fixed. Both binaries run plain +
+# ASan/UBSan.
+#
 # Usage: scripts/ws_selftest/run.sh   — exit 0 = all green.
 
 set -euo pipefail
@@ -46,9 +58,30 @@ echo "== plain run =="
 echo
 echo "== ASan + UBSan run =="
 "$WORK/ws_selftest_asan" || RC=1
+
+echo
+echo "== host compile (P4 hop: real bus_client/alarm_engine/alarm_state/clock_app/row_json) =="
+P4SRC=("$REPO/main/bus_client.c" "$REPO/main/alarm_engine.c"
+       "$REPO/main/alarm_state.c" "$REPO/main/clock_app.c"
+       "$REPO/main/row_json.c" "$REPO/main/bus_proto.c"
+       "$SELF/fake_idf/fake_impl.c" "$SELF/p4_selftest.c")
+"$CC" "${COMMON[@]}" -include "$SELF/p4_sdkconfig.h" \
+      "${P4SRC[@]}" -o "$WORK/p4_selftest" -lpthread -lcrypto
+"$CC" "${COMMON[@]}" -include "$SELF/p4_sdkconfig.h" \
+      -fsanitize=address,undefined -fno-omit-frame-pointer \
+      "${P4SRC[@]}" -o "$WORK/p4_selftest_asan" -lpthread -lcrypto
+echo "compiled clean"
+
+echo
+echo "== P4 hop plain run =="
+"$WORK/p4_selftest" || RC=1
+echo
+echo "== P4 hop ASan + UBSan run =="
+"$WORK/p4_selftest_asan" || RC=1
+
 echo
 if [ "$RC" -eq 0 ]; then
-    echo "WS SELFTEST PASSED (plain + ASan/UBSan)"
+    echo "WS SELFTEST PASSED (engine + P4 hop, plain + ASan/UBSan)"
 else
     echo "WS SELFTEST FAILED"
 fi

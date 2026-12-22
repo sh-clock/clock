@@ -146,11 +146,16 @@ extern "C" {
  * the "v5.7 chunked ROWS_BATCH" block below), 0x0508 by the §8.5
  * setup-channel rewrite (ephemeral X25519 + K_setup + SAS + the
  * CLI-sealed provisioning payload — see the v5.8 change note above;
- * one new frame id appended at the end, no renumbering). This is the
- * LOGICAL protocol revision carried in the docs, NOT the wire frame
- * version: v5.x bodies are appended-to and stay parseable, so
- * BUS_VERSION above stays 1 and no frame field carries this number. */
-#define BUS_PROTO_VER 0x0508
+ * one new frame id appended at the end, no renumbering), 0x0509 by
+ * the §10 ui-status PRESENCE relay (the reserved v5.0 sketch id
+ * BUS_T_PRESENCE gets its real producer + consumer: engine relays the
+ * phone's §10 status "state" verdict, ws_client.c maps
+ * "present"/"night"->1 / "away"->0; no new frame id, no layout
+ * change). This is the LOGICAL protocol revision carried in the docs,
+ * NOT the wire frame version: v5.x bodies are appended-to and stay
+ * parseable, so BUS_VERSION above stays 1 and no frame field carries
+ * this number. */
+#define BUS_PROTO_VER 0x0509
 #define BUS_FRAME_OVERHEAD 10              // magic(2)+ver+type+len(2)=6 header + crc(4) after body
 #define BUS_BODY_MAX 65535                 // len is u16
 #define BUS_UART_BAUD 2000000              // ">= 2 Mbaud" per §18.4
@@ -159,7 +164,11 @@ extern "C" {
 #define BUS_T_CONFIG_VER   0x01             // u32 ep
 #define BUS_T_ROWS_BATCH   0x02             // rows_bundle_t
 #define BUS_T_EVENT        0x03             // bus_event_t
-#define BUS_T_PRESENCE     0x04             // u8 present
+#define BUS_T_PRESENCE     0x04             // u8 present — §10 ui status "state"
+                                              // relay (v5.9: bus_server_presence
+                                              // -> bus_client.c -> alarm_engine_
+                                              // phone_presence; "present"/"night"
+                                              // = user home, "away" = gone)
 #define BUS_T_TIME         0x05             // bus_time_t
 #define BUS_T_NET_STATE    0x06             // bus_net_state_t
 #define BUS_T_OTA_BLOCK     0x07             // bus_ota_block_t (v5.5 §18.4 streaming;

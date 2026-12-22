@@ -93,6 +93,19 @@ typedef struct {
 } ws_event_pt_t;
 int ws_pt_parse_event(const char *pt, ws_event_pt_t *out);
 
+/* Parse a status plaintext (§10 "status plaintext (JSON, both
+ * directions, fields optional/null)"): src ("clock"|"ui") and state
+ * ("present"|"away"|"night"). battery/charging/missed have no
+ * clock-side consumer and are ignored; unknown fields are ignored
+ * (§17). Absent or null fields stay EMPTY STRINGS — state "" means
+ * "no verdict" (the ui sent nothing useful; nothing is relayed).
+ * Returns 0 on a well-formed status (src present), -1 otherwise. */
+typedef struct {
+    char src[8];      /* "clock"|"ui" or "" */
+    char state[12];   /* "present"|"away"|"night" or "" (absent/null) */
+} ws_status_pt_t;
+int ws_pt_parse_status(const char *pt, ws_status_pt_t *out);
+
 #ifdef __cplusplus
 }
 #endif

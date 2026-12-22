@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <time.h>
 #include "fake_sched.h"
+#include "freertos/semphr.h"
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -209,8 +210,13 @@ int xTaskCreatePub(task_fn_t fn, const char *name, int stack, void *arg, int pri
 void vTaskDelayPub(uint32_t ms) { vTaskDelayPublic(ms); }
 
 /* ---- NVS ------------------------------------------------------------------ */
+/* val sized for the P4-side row-cache mirror blob (up to 12
+ * clock_alarm_t ≈ 1680 B, clock_app.c clock_row_cache_save_nvs) — the
+ * p4_selftest drives the real clock_app.c path; 256 B (the original
+ * size) silently overflowed on every replace. */
+#define NVS_VAL_MAX 2048
 #define NVS_MAX 32
-static struct { char ns[16]; char key[16]; uint8_t val[256]; size_t len; int used; } g_nvs[NVS_MAX];
+static struct { char ns[16]; char key[16]; uint8_t val[NVS_VAL_MAX]; size_t len; int used; } g_nvs[NVS_MAX];
 int nvs_open(const char *ns, int mode, nvs_handle_t *h) { (void)ns; (void)mode; *h = 1; return 0; }
 void nvs_close(nvs_handle_t h) { (void)h; }
 int nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
@@ -218,7 +224,7 @@ int nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
 int nvs_get_u32(nvs_handle_t h, const char *key, uint32_t *v)
 { size_t l = 4; uint32_t tmp; int r = nvs_get_blob(h, key, &tmp, &l); if (r == 0 && l == 4) { *v = tmp; return 0; } return 0x1102; }
 int nvs_set_blob(nvs_handle_t h, const char *key, const void *v, size_t len)
-{ (void)h; int slot = -1; for (int i = 0; i < NVS_MAX; i++) { if (g_nvs[i].used && strcmp(g_nvs[i].key, key) == 0) { slot = i; break; } if (!g_nvs[i].used && slot < 0) slot = i; } if (slot < 0) return 0x1102; g_nvs[slot].used = 1; strncpy(g_nvs[slot].key, key, 15); memcpy(g_nvs[slot].val, v, len); g_nvs[slot].len = len; return 0; }
+{ (void)h; if (len > NVS_VAL_MAX) return 0x1102; int slot = -1; for (int i = 0; i < NVS_MAX; i++) { if (g_nvs[i].used && strcmp(g_nvs[i].key, key) == 0) { slot = i; break; } if (!g_nvs[i].used && slot < 0) slot = i; } if (slot < 0) return 0x1102; g_nvs[slot].used = 1; strncpy(g_nvs[slot].key, key, 15); memcpy(g_nvs[slot].val, v, len); g_nvs[slot].len = len; return 0; }
 int nvs_set_u32(nvs_handle_t h, const char *key, uint32_t v) { return nvs_set_blob(h, key, &v, 4); }
 int nvs_commit(nvs_handle_t h) { (void)h; return 0; }
 void nvs_test_put(const char *ns, const char *key, const void *v, size_t len)
@@ -235,3 +241,30 @@ void *xSemaphoreCreateMutexPubImpl(void) { return fs_mutex_create(); }
 int xSemaphoreTakePubImpl(void *m, uint32_t to) { (void)to; fs_mutex_take(m); return 1; }
 int xSemaphoreGivePubImpl(void *m) { fs_mutex_give(m); return 1; }
 void vTaskDelay(uint32_t ms) { vTaskDelayPublic(ms); }
+
+/* ---- NVS extras (p4_selftest): string values + erase ----------------------- */
+int nvs_set_str(nvs_handle_t h, const char *key, const char *str)
+{
+    return nvs_set_blob(h, key, str, strlen(str) + 1);
+}
+int nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len)
+{
+    size_t l = *len;
+    int r = nvs_get_blob(h, key, out, &l);
+    if (r == 0 && l >= 1) {
+        out[l - 1] = 0;   /* tolerate a stored non-NUL blob */
+        *len = l;
+    }
+    return r;
+}
+int nvs_erase_key(nvs_handle_t h, const char *key)
+{
+    for (int i = 0; i < NVS_MAX; i++) {
+        if (g_nvs[i].used && strcmp(g_nvs[i].key, key) == 0) {
+            g_nvs[i].used = 0;
+            return 0;
+        }
+    }
+    return 0x1102;   /* ESP_ERR_NVS_NOT_FOUND */
+}
+void vSemaphoreDelete(SemaphoreHandle_t m) { (void)m; /* leak-by-design: bounded test lifetimes */ }

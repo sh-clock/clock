@@ -47,3 +47,9 @@ int nvs_commit(nvs_handle_t h);
 void nvs_test_put(const char *ns, const char *key, const void *v, size_t len);
 void fs_lock(void);
 void fs_unlock(void);
+
+/* ---- NVS extras the P4-side sources use (p4_selftest, session 30) ---- */
+#define ESP_ERR_NVS_NOT_FOUND 0x1102
+int nvs_set_str(nvs_handle_t h, const char *key, const char *str);
+int nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len);
+int nvs_erase_key(nvs_handle_t h, const char *key);

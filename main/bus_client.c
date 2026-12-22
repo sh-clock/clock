@@ -217,6 +217,20 @@ static void handle_frame(const bus_frame_t *f)
         }
         break;
     }
+    case BUS_T_PRESENCE: {
+        /* §10 ui status "state" (advisory), relayed by the engine as
+         * the §18.4 sketch PRESENCE frame (u8 present): the phone's
+         * user-presence verdict — "present"/"night" = user home,
+         * "away" = gone (mapped engine-side in ws_client.c). Feeds the
+         * alarm-engine presence model, which covers the radar's blind
+         * windows (night modes cut the LD2450): a held phone "away"
+         * ends a ringing require_exit alarm per §11 ("person left =>
+         * alarm ends"), exactly like the LD2450 absence proof. */
+        if (f->len >= 1) {
+            alarm_engine_phone_presence(!!f->body[0]);
+        }
+        break;
+    }
     case BUS_T_SAS_SHOW: {
         /* §8.5 step 3: the engine relays the 6 SAS digits for the
          * display (the CLI shows its own). Body = 6 ASCII digits +
@@ -333,7 +347,7 @@ static void bus_rx_task(void *arg)
              * parsed enough to know and it can't fit, resync. */
             if (have >= 6) {
                 uint16_t flen = (uint16_t)buf[4] | ((uint16_t)buf[5] << 8);
-                if (flen + BUS_FRAME_OVERHEAD > sizeof(buf) && have == sizeof(buf)) {
+                if ((size_t)flen + BUS_FRAME_OVERHEAD > sizeof(buf) && have == sizeof(buf)) {
                     /* drop the unframeable header bytes */
                     have = 0;
                 }

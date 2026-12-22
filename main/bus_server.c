@@ -405,3 +405,15 @@ void bus_server_exit_proof_sealed(const char *alm, const char *date,
     ws_strlcpy(p.occ, sizeof(p.occ), occ);
     send_frame(BUS_T_EXIT_PROOF_SEALED, (const uint8_t *)&p, sizeof(p));
 }
+
+/* §10 ui status "state" (advisory) -> §18.4 sketch PRESENCE relay
+ * (engine -> app, u8 present): the phone's user-presence verdict
+ * ("present"/"night" = user home, "away" = gone — mapped in
+ * ws_client.c). The P4's alarm-engine presence model consumes it
+ * through bus_client.c -> alarm_engine_phone_presence; it covers the
+ * radar's blind windows (night modes cut the LD2450, §18.3). */
+void bus_server_presence(bool present)
+{
+    uint8_t b = present ? 1 : 0;
+    send_frame(BUS_T_PRESENCE, &b, 1);
+}

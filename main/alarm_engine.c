@@ -169,18 +169,11 @@ static void schedule_tick(void)
     }
 }
 
-/* ---- escalation (§11: 5-min re-ring, 360-min cap -> MISSED) ------------- */
-
-void alarm_engine_notify_exit_proof(const char *alm, const char *date)
-{
-    for (int i = 0; i < ESCALATION_SLOTS; i++) {
-        if (g_eng.esc[i].active && strcmp(g_eng.esc[i].alm, alm) == 0 &&
-            strcmp(g_eng.esc[i].date, date) == 0) {
-            g_eng.esc[i].active = false;
-            ESP_LOGI(TAG, "exit proof accepted for %s", alm);
-        }
-    }
-}
+/* ---- escalation (§11: 5-min re-ring, 360-min cap -> MISSED) -------------
+ *
+ * Exit-proof termination lives BELOW (after end_one/the ring tracking
+ * it needs): a validated proof must END the ringing alarm, not just
+ * close the escalation slot. */
 
 void alarm_engine_silence(const char *alm)
 {
@@ -324,10 +317,31 @@ static char s_ring_date[RING_SLOTS][11]; /* occurrence date of each ring
                                           * silenced/snoozed must carry
                                           * the ring's date, not "") */
 static int s_ring_n;
-static bool s_person_present = true;
-static bool s_presence_known = true;    /* false = radar off/disconnected
-                                         * (no data — NOT "nobody home") */
-static uint32_t s_absent_since;          /* epoch the LD2450 said "gone" */
+
+/* ---- room-presence model (§11 "person left => alarm ends") ----------------
+ * Two honest sources feed ONE effective verdict:
+ *   radar  — the LD2450 while powered+connected (sensor task calls
+ *            alarm_engine_set_presence / _presence_unknown; night modes
+ *            cut the radar, §18.3);
+ *   phone  — the ui's §10 status "state" (advisory), relayed engine->P4
+ *            as the §18.4 sketch PRESENCE frame (bus_client.c ->
+ *            alarm_engine_phone_presence). "present"/"night" = the user
+ *            is home (night = asleep at home); "away" = gone.
+ * Effective verdict = radar when it has data, else the phone, else
+ * unknown — and unknown is NOT absence (honest-sensor principle: no
+ * absence accrues without a source actually reporting; a night alarm
+ * must not read powered-off silence as "nobody home"). The
+ * s_person_present/s_presence_known pair below IS the effective
+ * verdict; sources recompute it through presence_recompute_locked,
+ * which keeps the edge rules: present cancels absence, the first
+ * known-absent verdict after unknown starts the clock NOW. */
+static bool s_person_present = true;   /* EFFECTIVE verdict (see above) */
+static bool s_presence_known = true;
+static bool s_radar_present = true;    /* LD2450 source */
+static bool s_radar_known = true;
+static bool s_phone_present;           /* §10 ui status source */
+static bool s_phone_known;
+static uint32_t s_absent_since;          /* epoch the last source said "gone" */
 static bool s_absent_latched;            /* N s of absence => person left */
 
 /* Called from ring() — always inside the locked tick. */
@@ -401,6 +415,63 @@ static void end_one(const clock_alarm_t *a, clock_alarm_event_kind_t kind)
     ring_untrack(a->id);
 }
 
+/* ---- exit proof (§10 ui->clock event, relayed by the C61; §18.3) --------
+ * A VALIDATED proof ends the alarm, not just the escalation re-ring
+ * bookkeeping: without this the remote path stopped the 5-min re-rings
+ * but left the current ring playing (audio ramp + WS2812 flash keep
+ * running — audio_alarm only stops on SILENCED/MISSED/SNOOZED — and
+ * the banner stayed up via alarm_is_active). The local LD2450-absence
+ * proof has always ended it through end_one(SILENCED) below; the
+ * remote path must do exactly the same. Caller holds s_lock. Returns
+ * whether an outstanding occurrence matched (and was ended). */
+static bool notify_exit_proof_locked(const char *alm, const char *date)
+{
+    bool hit = false;
+    for (int i = 0; i < ESCALATION_SLOTS; i++) {
+        if (g_eng.esc[i].active && strcmp(g_eng.esc[i].alm, alm) == 0 &&
+            strcmp(g_eng.esc[i].date, date) == 0) {
+            g_eng.esc[i].active = false;
+            hit = true;
+            ESP_LOGI(TAG, "exit proof accepted for %s", alm);
+        }
+    }
+    if (!hit) {
+        return false;   /* no outstanding require_exit occurrence */
+    }
+    clock_alarm_t alarms[CLOCK_ALARM_MAX];
+    size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+    for (size_t i = 0; i < n; i++) {
+        if (!alarms[i].require_exit || strcmp(alarms[i].id, alm) != 0) {
+            continue;
+        }
+        bool ringing = false;
+        for (int k = 0; k < s_ring_n; k++) {
+            if (strcmp(s_ring[k], alarms[i].id) == 0) {
+                ringing = true;
+                break;
+            }
+        }
+        if (ringing) {
+            end_one(&alarms[i], CLOCK_ALARM_SILENCED);
+        }
+    }
+    return true;
+}
+
+/* Called from the bus RX task (BUS_T_EXIT_PROOF_SEALED — the C61
+ * sealed + validated a WS §10 exit_proof against the outstanding
+ * occurrence) and, in its locked form, from presence_tick (the local
+ * LD2450-absence proof, which already holds s_lock). */
+void alarm_engine_notify_exit_proof(const char *alm, const char *date)
+{
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    notify_exit_proof_locked(alm, date);
+    xSemaphoreGive(s_lock);
+}
+
 void alarm_user_silence(void)
 {
     if (!s_lock) {
@@ -472,65 +543,107 @@ void alarm_user_snooze(uint16_t minutes)
     xSemaphoreGive(s_lock);
 }
 
-/* ---- presence feed (tri-state at the source) -----------------------
- * A POWERED, CONNECTED LD2450 reports present/absent. An off (night
- * modes) or disconnected radar reports nothing — and no-data is NOT
- * absence (honest-sensor principle): absence must accrue only while
- * the radar can actually see the room. Else a night alarm reads hours
- * of powered-off silence as "nobody home" and silences itself in the
- * first tick (the alarm_override_schedule ring would never be
- * audible). The caller (sensor task) feeds verdicts only while the
- * radar is up; unknown otherwise. */
-void alarm_engine_set_presence(bool person_present)
+/* ---- presence feed (tri-state at the source, two sources) -------
+ * See the model block above. Public setters only record a SOURCE
+ * verdict; presence_recompute_locked folds the sources into the
+ * effective verdict under the lock. The caller (sensor task) feeds
+ * radar verdicts only while the radar is up; the bus RX task feeds
+ * phone verdicts when the engine relays a §10 ui status PRESENCE
+ * frame. */
+
+/* Caller holds s_lock. src names the logging source ("LD2450"/"phone"). */
+static void presence_recompute_locked(const char *src)
 {
-    if (!s_lock) {
+    bool known, present;
+    if (s_radar_known) {
+        known = true;
+        present = s_radar_present;
+    } else if (s_phone_known) {
+        known = true;
+        present = s_phone_present;
+    } else {
+        known = false;
+        present = false;
+    }
+    if (!known) {
+        if (s_presence_known) {
+            ESP_LOGI(TAG, "%s: no data (off/disconnected) — presence unknown",
+                     src);
+        }
+        s_presence_known = false;
+        s_absent_since = 0;
+        s_absent_latched = false;
         return;
     }
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (person_present) {
+    if (present) {
         if (!s_person_present) {
-            ESP_LOGI(TAG, "LD2450: person present again");
+            ESP_LOGI(TAG, "%s: person present again", src);
         }
         s_person_present = true;
         s_presence_known = true;
         s_absent_since = 0;
         s_absent_latched = false;
     } else if (s_person_present || !s_presence_known) {
-        /* present->absent edge, or the FIRST verdict after a no-data
-         * gap (the radar was just powered on, e.g. ALARM mode entry):
-         * the absence clock starts NOW — never from a stale pre-gap
-         * stamp. */
+        /* present->absent edge, or the FIRST known verdict after a
+         * no-data gap (a source just powered on / the phone just
+         * reported): the absence clock starts NOW — never from a
+         * stale pre-gap stamp. */
         s_person_present = false;
         s_presence_known = true;
         s_absent_since = (uint32_t)clock_time_epoch();
-        ESP_LOGI(TAG, "LD2450: nobody in the room");
+        ESP_LOGI(TAG, "%s: nobody in the room", src);
     }
+}
+
+void alarm_engine_set_presence(bool person_present)
+{
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_radar_present = person_present;
+    s_radar_known = true;
+    presence_recompute_locked("LD2450");
     xSemaphoreGive(s_lock);
 }
 
 /* No-data feed (radar powered off or disconnected): hold absence
  * accrual — stamp cleared, nothing latched, nothing marked present.
  * The next set_presence() verdict starts from a fresh state, so
- * absence cannot age across a powered-off gap. */
+ * absence cannot age across a powered-off gap. The PHONE source
+ * survives: it covers exactly the radar's blind windows. */
 void alarm_engine_presence_unknown(void)
 {
     if (!s_lock) {
         return;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_presence_known) {
-        ESP_LOGI(TAG, "LD2450: no data (off/disconnected) — presence unknown");
-    }
-    s_presence_known = false;
-    s_absent_since = 0;
-    s_absent_latched = false;
+    s_radar_known = false;
+    presence_recompute_locked("LD2450");
     xSemaphoreGive(s_lock);
 }
 
-/* LD2450 absence -> exit proof ends the ringing require_exit alarms
+/* §10 ui status "state" (advisory), relayed by the engine as the
+ * §18.4 sketch PRESENCE frame: the phone's user-presence verdict.
+ * present=true is "present"/"night" (the user is home — night means
+ * asleep at home, NOT absent); false is "away". */
+void alarm_engine_phone_presence(bool present)
+{
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_phone_present = present;
+    s_phone_known = true;
+    presence_recompute_locked("phone");
+    xSemaphoreGive(s_lock);
+}
+
+/* Room absence (LD2450, or the phone's §10 "away" via PRESENCE when the
+ * radar is dark) -> exit proof ends the ringing require_exit alarms
  * (§11: "person left => alarm ends"). Runs on the alarm task tick so
- * engine state is single-threaded here; the public setter above only
- * records the verdict. */
+ * engine state is single-threaded here; the public setters above only
+ * record the verdict. */
 static void presence_tick(void)
 {
     if (s_ring_n == 0 || !s_presence_known || s_person_present ||
@@ -566,12 +679,22 @@ static void presence_tick(void)
             continue;
         }
         if (a->require_exit) {
-            alarm_engine_notify_exit_proof(a->id, today);
-            bus_client_send_exit_proof(a->id, today);
-            ESP_LOGI(TAG, "exit proof (LD2450 absence %us) for %s",
+            /* Proof on the occurrence the alarm RANG on (a ring after
+             * midnight belongs to its ring date): the locked variant
+             * also ENDS the ringing alarm (SILENCED emit), so only the
+             * alarms it could not match fall through to end_one. */
+            const char *rd = ring_date_of(a->id);
+            const char *occ_date = rd[0] ? rd : today;
+            bool ended = notify_exit_proof_locked(a->id, occ_date);
+            bus_client_send_exit_proof(a->id, occ_date);
+            ESP_LOGI(TAG, "exit proof (room absence %us) for %s",
                      (unsigned)(now - s_absent_since), a->id);
+            if (!ended) {
+                end_one(a, CLOCK_ALARM_SILENCED);
+            }
+        } else {
+            end_one(a, CLOCK_ALARM_SILENCED);
         }
-        end_one(a, CLOCK_ALARM_SILENCED);
     }
     /* Person is gone: any pending snooze re-ring of theirs dies too. */
     for (int j = 0; j < CLOCK_ALARM_MAX; j++) {
