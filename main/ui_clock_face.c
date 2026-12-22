@@ -25,6 +25,12 @@
 #include "display.h"
 #if CONFIG_CLOCK_GLT_WALLPAPER
 #include "gltf_wallpaper.h"
+/* S29 pool-P0 fix (declared here, not in the private-ish header, so
+ * the CONFIG-off build never sees it): attach variant that hands the
+ * widget a display-sized PRE-SCALED buffer (built with LVGL's own
+ * lv_draw_sw_transform — byte-identical pixels) so the draw is 1:1
+ * and the SW renderer never allocates a transform chunk. */
+extern bool gltf_wallpaper_attach_scaled(lv_obj_t *wp, const lv_point_t *pivot);
 #endif
 
 static lv_obj_t *scr;
@@ -291,14 +297,29 @@ static void build_face(void)
             lv_obj_t *wp = lv_image_create(wallpaper);
             lv_image_set_src(wp, &gltf_wallpaper_image_dsc);
             lv_image_set_antialias(wp, false);
-            lv_obj_center(wp);
-            lv_display_t *disp = lv_display_get_default();
-            int32_t dw = lv_display_get_horizontal_resolution(disp);
-            int32_t dh = lv_display_get_vertical_resolution(disp);
-            /* 256 = LV_ZOOM_IMAGE_NONE: scale up 200->disp_w / 120->disp_h
-             * around the image center pivot (lv_image default). */
-            lv_image_set_scale_x(wp, (uint32_t)dw * 256u / 200u);
-            lv_image_set_scale_y(wp, (uint32_t)dh * 256u / 120u);
+            /* S29 pool P0: a scaled lv_image forces lv_draw_sw_transform
+             * to lv_malloc a temp chunk (up to 6400 B at 800x480 RGB565)
+             * from the 64 KB pool on EVERY draw — boot-fatal with the
+             * product 4-screen boot (free 4544 / biggest 3280 B).
+             * Instead the module pre-scales the bake into a display-
+             * sized buffer with the same transform call (byte-identical
+             * pixels) and this widget draws it 1:1: the identity path
+             * allocates nothing. Fallback when the display buffer
+             * can't be allocated: the legacy on-the-fly scale-up. */
+            lv_point_t pivot_px;
+            lv_image_get_pivot(wp, &pivot_px);
+            if (gltf_wallpaper_attach_scaled(wp, &pivot_px)) {
+                lv_obj_center(wp);
+            } else {
+                lv_display_t *disp = lv_display_get_default();
+                int32_t dw = lv_display_get_horizontal_resolution(disp);
+                int32_t dh = lv_display_get_vertical_resolution(disp);
+                lv_obj_center(wp);
+                /* 256 = LV_ZOOM_IMAGE_NONE: scale up 200->disp_w /
+                 * 120->disp_h around the image center pivot. */
+                lv_image_set_scale_x(wp, (uint32_t)dw * 256u / 200u);
+                lv_image_set_scale_y(wp, (uint32_t)dh * 256u / 120u);
+            }
             gltf_wallpaper_attach(wp);
             s_wp_attached = true;
         }

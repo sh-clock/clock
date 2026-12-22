@@ -92,6 +92,17 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <lvgl.h>
+/* S29: the display-size pre-scale calls LVGL's SW transform directly.
+ * Only the real LVGL component tree exposes these headers (its root is
+ * on the include path of the product + stress builds); the wp_render
+ * host harness compiles this file against a minimal fake lvgl.h that
+ * has no src/ tree and never attaches an lv_image, so the pre-scale
+ * compiles out there (WP_PRESCALE below). */
+#if __has_include("src/draw/lv_draw_image_private.h")
+#define WP_PRESCALE 1
+#include "src/draw/sw/lv_draw_sw_transform.h"
+#include "src/draw/lv_draw_image_private.h"
+#endif
 
 #include "gltf_wallpaper.h"
 #include "gltf_tex.h"
@@ -1300,6 +1311,48 @@ bool gltf_wallpaper_step(uint16_t *out, int w, int h)
     return true;
 }
 
+/* ---- display-size pre-scale (S29 LVGL-pool P0 fix) ----------------------
+ * A scaled lv_image (scale != 256) makes LVGL 9.6's SW renderer run
+ * lv_draw_sw_transform on EVERY draw, which lv_malloc()s a temp chunk
+ * from the SAME 64 KB pool (MAX_BUF_SIZE-derived; up to 6400 B at
+ * 800x480 RGB565, more for narrow clips). After the product-faithful
+ * 4-screen boot the pool has free 4544 B / biggest 3280 B, so the
+ * wallpaper draw was boot-fatal at product config.
+ *
+ * Fix: keep the 200x120 bake (byte-pinned by the wp_render suites) and
+ * push the transform OUT of the draw path — wp_task_body() runs each
+ * baked frame through the very same lv_draw_sw_transform() call the
+ * widget's scaled draw used (same transformed area, same pivot, same
+ * scale, antialias off), into a persistent display-sized PSRAM buffer
+ * (2 fps, ~384k nearest writes at 800x480 — cheaper than the per-draw
+ * transform it replaces). The UI's lv_image then draws that buffer
+ * 1:1: img_draw_core takes the plain-copy path (no transform, no
+ * lv_malloc, no pool pressure). Pixel identity holds by construction:
+ * identical transform inputs, and lv_draw_sw_transform documents
+ * partial rendering as pixel-deterministic. Out-of-image samples
+ * (non-integer scale edges) land in the unused A8 tail / color 0 —
+ * the same transparent-edge result the on-the-fly draw produced.
+ * Compiles only against the real LVGL (WP_PRESCALE); the fake-LVGL
+ * host bake harnesses never run it. */
+#if WP_PRESCALE
+static uint8_t *s_out;                  /* PSRAM: transformed frame (RGB565 color plane + A8 tail) */
+static int32_t s_out_w, s_out_h;        /* transformed size, px */
+static lv_area_t s_out_area;            /* transformed dest area, image-local coords */
+static lv_draw_image_dsc_t s_out_draw;  /* transform params (pivot/scale/AA off) */
+static bool s_out_on;                   /* s_out valid: wp_task_body pre-scales */
+static lv_image_dsc_t s_out_dsc;        /* the 1:1 src handed to the UI's lv_image */
+
+static void wp_expand(void)
+{
+    /* dest_area = the transformed area in image-local coordinates —
+     * exactly what the widget's scaled draw passed to
+     * transform_and_recolor (blend_area minus the untransformed image
+     * coords), so the anchor/step fixed-point math is bit-identical. */
+    lv_draw_sw_transform(&s_out_area, s_fb, WP_W, WP_H, WP_W * 2,
+                         &s_out_draw, NULL, LV_COLOR_FORMAT_RGB565, s_out);
+}
+#endif /* WP_PRESCALE */
+
 /* ---- render task ------------------------------------------------------- */
 
 /* ONE iteration of the gltf_wp task's loop body (the task itself adds
@@ -1325,6 +1378,11 @@ bool wp_task_body(uint16_t *fb)
     if (!gltf_wallpaper_step(fb, WP_W, WP_H)) {
         return false;
     }
+#if WP_PRESCALE
+    if (s_out_on) {
+        wp_expand();      /* S29: pre-scale into the display buffer */
+    }
+#endif
     display_lock();
     if (s_img) {                              /* re-read under lock */
         lv_obj_invalidate(s_img);
@@ -1386,6 +1444,74 @@ void gltf_wallpaper_attach(lv_obj_t *img_or_null)
 {
     s_img = img_or_null;
 }
+
+#if WP_PRESCALE
+/* S29: attach variant that pre-scales at the widget's DISPLAYED size.
+ * Called after the widget got the 200x120 src (so lv_image_get_pivot
+ * resolves the same LV_PCT(50)-of-(w-1) pivot the scaled draw used)
+ * and BEFORE lv_obj_center()/scale setup. On success the widget's src
+ * is swapped to the display-sized 1:1 buffer (the caller must NOT
+ * set lv_image scale afterwards). On failure (no memory for the
+ * display buffer) returns false and leaves the widget untouched — the
+ * caller falls back to the legacy on-the-fly lv_image scale-up. */
+bool gltf_wallpaper_attach_scaled(lv_obj_t *wp, const lv_point_t *pivot)
+{
+    lv_display_t *disp = lv_display_get_default();
+    if (!disp || !wp || !pivot || !s_fb) {
+        return false;
+    }
+    int32_t dw = lv_display_get_horizontal_resolution(disp);
+    int32_t dh = lv_display_get_vertical_resolution(disp);
+    if (dw <= 0 || dh <= 0) {
+        return false;
+    }
+    /* EXACTLY the scales ui_clock_face.c's legacy path derived. */
+    uint16_t sx = (uint16_t)((uint32_t)dw * 256u / WP_W);
+    uint16_t sy = (uint16_t)((uint32_t)dh * 256u / WP_H);
+
+    lv_area_t a;
+    lv_image_buf_get_transformed_area(&a, WP_W, WP_H, 0, sx, sy, pivot);
+    int32_t tw = lv_area_get_width(&a);
+    int32_t th = lv_area_get_height(&a);
+    if (tw <= 0 || th <= 0 || tw > 4096 || th > 4096) {
+        return false;
+    }
+    if (!s_out || s_out_w != tw || s_out_h != th) {
+        free(s_out);
+        s_out = wp_alloc((size_t)tw * (size_t)th * 3u); /* RGB565 plane + A8 tail */
+        if (!s_out) {
+            s_out_w = s_out_h = 0;
+            s_out_on = false;
+            return false;
+        }
+        memset(s_out, 0, (size_t)tw * (size_t)th * 3u);
+        s_out_w = tw;
+        s_out_h = th;
+    }
+
+    s_out_area = a;
+    memset(&s_out_draw, 0, sizeof(s_out_draw));
+    s_out_draw.pivot = *pivot;
+    s_out_draw.scale_x = sx;
+    s_out_draw.scale_y = sy;
+    s_out_draw.rotation = 0;
+    s_out_draw.antialias = false;   /* ui_clock_face sets the widget AA off too */
+    s_out_on = true;
+
+    wp_expand();    /* first frame before the 2 fps task ticks */
+
+    memset(&s_out_dsc, 0, sizeof(s_out_dsc));
+    s_out_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_out_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_out_dsc.header.w = tw;
+    s_out_dsc.header.h = th;
+    s_out_dsc.header.stride = tw * 2;
+    s_out_dsc.data = s_out;
+    s_out_dsc.data_size = (uint32_t)tw * (uint32_t)th * 2u;
+    lv_image_set_src(wp, &s_out_dsc);
+    return true;
+}
+#endif /* WP_PRESCALE */
 
 #else /* !CONFIG_CLOCK_GLT_WALLPAPER: linkable no-op stubs */
 
