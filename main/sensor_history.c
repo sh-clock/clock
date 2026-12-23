@@ -18,9 +18,6 @@
  *         DAT2=IO41 DAT3=IO42 CMD=IO44 VDD=LDO_VO4 CLK=IO43
  *         VSS=GND  DAT0=IO39 DAT1=IO40 — the ESP32-P4 slot-0 fixed
  *         IOMUX pins, so SDMMC_SLOT_CONFIG_DEFAULT needs no remap.
- *   S3    tester has no SD slot — wear-levelled FAT on the internal
- *         "storage" data partition (partitions.csv, OTA layout intact)
- *         at /history (IDF wear_levelling example pattern).
  *   host  plain files under $SENSOR_HISTORY_DIR (default
  *         /tmp/clock_history) — for the graph-UI harness and selftest.
  *   off   CONFIG_CLOCK_SD_HISTORY=n: RAM window only, honest desc().
@@ -57,7 +54,6 @@
 
 #define SENSOR_HIST_BACKEND_HOST  1   /* plain files on the host harness */
 #define SENSOR_HIST_BACKEND_SDMMC 2   /* P4: TF card via SDMMC + FATFS   */
-#define SENSOR_HIST_BACKEND_WL    3   /* S3: wear-levelled FAT partition */
 #define SENSOR_HIST_BACKEND_NONE  4   /* no persistent layer             */
 
 #if defined(__linux__) || (defined(__APPLE__) && defined(__MACH__))
@@ -82,9 +78,6 @@
 #include "sdmmc_cmd.h"
 #include "driver/sdmmc_host.h"
 #define SENSOR_HIST_BACKEND SENSOR_HIST_BACKEND_SDMMC
-#elif CONFIG_CLOCK_SD_HISTORY && CONFIG_IDF_TARGET_ESP32S3
-#include "esp_vfs_fat.h"
-#define SENSOR_HIST_BACKEND SENSOR_HIST_BACKEND_WL
 #else
 #define SENSOR_HIST_BACKEND SENSOR_HIST_BACKEND_NONE
 #endif
@@ -141,8 +134,8 @@ typedef struct {
 
 #if defined(CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY)
 #include "esp_attr.h"
-/* 113 KB of rings: internal SRAM is scarce (S3 dram0_0_seg overflowed by
- * 1920 B in CI); every PSRAM target moves the rings to external RAM. */
+/* 113 KB of rings: internal SRAM is scarce; every PSRAM target moves
+ * the rings to external RAM. */
 #define HIST_RING_ATTR EXT_RAM_BSS_ATTR
 #else
 #define HIST_RING_ATTR
@@ -161,7 +154,7 @@ static uint32_t s_cur_min;    /* last minute recorded live (0 = none) */
  * READER (sensor_history_query, the UI task) takes HIST_LOCK() only
  * for two O(1) snapshots — (seq, head, count) before the scan and
  * (seq) after — so the ring scan + sample copy (a PSRAM walk that
- * costs ~0.5-1 ms with IRQs masked on the S3 target) runs entirely
+ * costs ~0.5-1 ms with IRQs masked) runs entirely
  * OUTSIDE the critical section. Plain static (NOT HIST_RING_ATTR): it
  * lives in internal SRAM even on PSRAM builds, so the locked
  * snapshots never touch external RAM. */
@@ -463,8 +456,6 @@ static uint32_t s_last_flush_s;     /* uptime seconds of last commit   */
 static char s_root_dir[128];
 #elif SENSOR_HIST_BACKEND == SENSOR_HIST_BACKEND_SDMMC
 static sdmmc_card_t *s_card;
-#elif SENSOR_HIST_BACKEND == SENSOR_HIST_BACKEND_WL
-static wl_handle_t s_wl = WL_INVALID_HANDLE;
 #endif
 
 static uint32_t hist_uptime_s(void)
@@ -477,10 +468,8 @@ static const char *hist_root(void)
 {
 #if SENSOR_HIST_BACKEND == SENSOR_HIST_BACKEND_HOST
     return s_root_dir;
-#elif SENSOR_HIST_BACKEND == SENSOR_HIST_BACKEND_SDMMC
-    return "/sdcard/history";
 #else
-    return "/history";
+    return "/sdcard/history";
 #endif
 }
 
@@ -847,33 +836,6 @@ esp_err_t sensor_history_storage_init(void)
     s_storage_ok = true;
     snprintf(s_desc, sizeof s_desc, "TF card /sdcard (SDMMC 4-bit, "
              "RAM window %dh)", SENSOR_HIST_RAM_HOURS);
-    hist_backfill((uint32_t)(clock_time_epoch() / 60));
-    ESP_LOGI(TAG, "history: %s", s_desc);
-    return ESP_OK;
-
-#else   /* SENSOR_HIST_BACKEND_WL */
-    /* S3 tester: no SD slot — wear-levelled FAT on the internal
-     * "storage" data partition (partitions.csv; OTA layout untouched).
-     * format_if_mount_failed=true: a blank factory partition needs its
-     * first format; this partition is ours, not user data. */
-    esp_vfs_fat_mount_config_t mount_config = {
-        .format_if_mount_failed = true,
-        .max_files = 4,
-    };
-    esp_err_t ret = esp_vfs_fat_spiflash_mount_rw_wl("/history", "storage",
-                                                    &mount_config, &s_wl);
-    if (ret != ESP_OK) {
-        s_storage_ok = false;
-        snprintf(s_desc, sizeof s_desc,
-                 "flash storage mount failed (%s) — in-RAM window only",
-                 esp_err_to_name(ret));
-        ESP_LOGW(TAG, "history: %s", s_desc);
-        return ret;
-    }
-    s_storage_ok = true;
-    snprintf(s_desc, sizeof s_desc,
-             "flash /history (wear-levelled FAT, RAM window %dh)",
-             SENSOR_HIST_RAM_HOURS);
     hist_backfill((uint32_t)(clock_time_epoch() / 60));
     ESP_LOGI(TAG, "history: %s", s_desc);
     return ESP_OK;

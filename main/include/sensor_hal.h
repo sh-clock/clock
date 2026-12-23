@@ -36,28 +36,22 @@ extern "C" {
 #define SENSOR_HAL_LD6003_EN 7         // TPS62827 EN
 #define SENSOR_HAL_VEML7700_INT 8
 #define SENSOR_HAL_AMP_SD     9
-#if CONFIG_IDF_TARGET_ESP32S3
-/* S3 tester: GPIO10 is the ILI9488 SPI CS (CLOCK_S3_LCD_CS default),
- * so the WS2812 data line moves to a free pin there (provisional —
- * match the tester's actual wiring). */
-#define SENSOR_HAL_WS2812_DIN 48
-#else
 #define SENSOR_HAL_WS2812_DIN 10        /* P4 pin map: IO10 WS_DIN */
-#endif
 #define SENSOR_HAL_I2S_BCLK   4
 #define SENSOR_HAL_I2S_LRC    5
 #define SENSOR_HAL_I2S_DIN    6
+/* INMP441 mic on I2S1 RX (S35): SCK/WS/SD on the adjacent clean
+ * spares IO11/12/13 (p4_v18.html: IO11 clean spare; IO12/13 free
+ * since the C61-RPC UART lives on IO14/15 — grep: no firmware user
+ * of 12/13; the doc's "IO12/13 -> C61 handshake/reset" line is the
+ * RETIRED joystick plan). */
+#define SENSOR_HAL_INMP_SCK   11
+#define SENSOR_HAL_INMP_WS    12
+#define SENSOR_HAL_INMP_SD    13
 #define SENSOR_HAL_BACKLIGHT_PIN 26   // WT99 P4 DSI backlight PWM
 
-#if CONFIG_IDF_TARGET_ESP32S3
-/* S3 tester: IO16 is wired as TFT_BL in the DOC deck, but the s3hw
- * firmware drives BL on IO15 (sdkconfig.s3hw B0 divergence), so IO16
- * has no firmware user — plain input for the alarm switch. */
-#define SENSOR_HAL_ALARM_SW   16
-#else
 /* P4: IO22 — clean spare GPIO (p4_v17 pin map; no driver touches it). */
 #define SENSOR_HAL_ALARM_SW   22
-#endif
 
 /* ---- sensor drivers (hw or sim, one flag decides) ------------------------ */
 

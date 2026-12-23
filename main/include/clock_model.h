@@ -1,8 +1,9 @@
 #pragma once
 /*
- * clock_model.h — shared data model for the whole clock (P4 app, C61 engine,
- * S3 tester). Mirrors protocol v5.0 row types (alarms, calendar buckets,
- * todos) plus the sensor snapshot and power-mode state machine.
+ * clock_model.h — shared data model for the whole clock (P4 app, C61
+ * engine, sim builds). Mirrors protocol v5.0 row types (alarms,
+ * calendar buckets, todos) plus the sensor snapshot and power-mode
+ * state machine.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -143,6 +144,9 @@ typedef struct {
     bool     wallpaper_on;                      // ACTIVE wallpaper render
     uint8_t  display_brightness;                 // backlight percent 10..100
     uint16_t hardsw_period_min;                  // hard-switch re-fire period, min (5..120)
+    /* Wake words (S35 INMP441): template-matched 'clock on/off' */
+    bool     wake_word_enabled;
+    uint8_t  wake_word_sensitivity;              // 0 lax .. 100 strict
     /* WiFi/AP credentials are NOT here: they live in the engine's NVS */
 } clock_settings_t;
 

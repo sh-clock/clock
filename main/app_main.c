@@ -1,6 +1,6 @@
 /*
- * app_main.c — P4 application + S3 tester entry point (the C61 engine
- * entry is engine_main.c, selected by CLOCK_ENGINE_BUILD).
+ * app_main.c — P4 application entry point (the C61 engine entry is
+ * engine_main.c, selected by CLOCK_ENGINE_BUILD).
  *
  * Boot order (L4: alarm authority boots from cache, engine never
  * blocks it):
@@ -41,6 +41,8 @@
 #include "ota_update.h"
 #include "audio_alarm.h"
 #include "display.h"
+#include "wake_word.h"
+#include "inmp441.h"
 #include "app_main.h"
 #if !CONFIG_CLOCK_SENSOR_SIM
 #include "sensors_hw.h"
@@ -70,17 +72,21 @@ static esp_err_t boot(void)
 
     ESP_RETURN_ON_ERROR(pps_time_init(), TAG, "pps time");
 
-    /* Sensor history store (graph UI data): TF card on P4, internal
-     * storage partition on S3. Degrades to the in-RAM window with one
-     * LOGW if the card/partition is absent — never blocks boot (the
-     * module logs its own errors). Must run before the sensor task. */
+    /* Sensor history store (graph UI data): TF card on P4. Degrades to
+     * the in-RAM window with one LOGW if the card is absent — never
+     * blocks boot (the module logs its own errors). Must run before the
+     * sensor task. */
     sensor_history_storage_init();
 
 #if CONFIG_CLOCK_SENSOR_SIM
     ESP_LOGW(TAG, "*** SENSOR SIMULATION ACTIVE (CONFIG_CLOCK_SENSOR_SIM) ***");
 #else
     sensors_hw_init();
+    /* INMP441 mic (wake words): own init so a missing mic never
+     * blocks boot — the engine then reports not-connected. */
+    inmp441_init();
 #endif
+    ESP_RETURN_ON_ERROR(wake_word_start(), TAG, "wake word");
     ESP_RETURN_ON_ERROR(display_init(), TAG, "display");
     /* User brightness (settings restored by clock_app_init above): the
      * panel init leaves the backlight at full; apply the saved percent
@@ -89,7 +95,7 @@ static esp_err_t boot(void)
     /* ui_clock_face_init() rebuilds the face screen (lv_obj_del /
      * lv_obj_create / lv_scr_load in build_face()) while the LVGL pump
      * is ALREADY running (esp_lvgl_port's task on P4 hw, the manual
-     * lv_pump_task on sim/S3) — so it must run under the display lock
+     * lv_pump_task on sim) — so it must run under the display lock
      * like every other UI mutation from app context. */
     display_lock();
     ui_clock_face_init();
@@ -179,6 +185,15 @@ void sensor_task(void *arg)
             alarm_engine_presence_unknown();
         }
         power_modes_tick();
+        /* Wake words: drain the mic into the template matcher (a poll
+         * miss costs nothing; the sim path serves injected words). */
+        {
+            static int16_t mic[INMP441_CHUNK];
+            int n = inmp441_read(mic, INMP441_CHUNK);
+            if (n > 0) {
+                wake_word_feed(mic, n);
+            }
+        }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }

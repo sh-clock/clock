@@ -1,7 +1,7 @@
 set(app_sources "")
 
 if(NOT CONFIG_CLOCK_ENGINE_BUILD)
-    # ---- P4 application / S3 tester ----
+    # ---- P4 application ----
     list(APPEND app_sources
         app_main.c
         clock_app.c
@@ -13,6 +13,7 @@ if(NOT CONFIG_CLOCK_ENGINE_BUILD)
         ui_calendar.c
         ui_history.c
         ui_theme.c
+        wake_word.c
         status_display.c
         status_font.c
         display.c
@@ -37,6 +38,7 @@ if(NOT CONFIG_CLOCK_ENGINE_BUILD)
         third_party/ed25519/src/sha512.c
         third_party/ed25519/src/verify.c
         )
+    list(APPEND app_sources inmp441.c)
     if(CONFIG_CLOCK_SENSOR_SIM)
         list(APPEND app_sources sensors_sim.c sim_hw.c)
     else()
@@ -79,7 +81,7 @@ if("$ENV{IDF_TARGET}" STREQUAL "esp32c61")
             esp_http_client esp-tls esp_websocket_client
     )
 else()
-    # ---- P4 app / S3 tester personality ----
+    # ---- P4 app personality ----
     # glTF wallpaper: cgltf is header-only (INCLUDE_DIRS) and room.glb is
     # embedded as _binary_room_glb_start/_end. App-only — never the C61
     # engine branch above (no LVGL there).
@@ -98,12 +100,12 @@ else()
     list(APPEND app_sources gltf_tex.c)
     # glTF wallpaper: cgltf is header-only (INCLUDE_DIRS) and the selected
     # GLB (Kconfig CLOCK_GLT_ASSET) is embedded as
-    # _binary_<name>_glb_start/_end. App-only — never the C61 engine branch
-    # above (no LVGL there). scfeff.glb 1,175,648 B (default) vs
-    # su0303.glb 902,224 B vs room.glb 8,344 B (app image deltas ~+1.13 MB
-    # and ~+894 KB over room: verified builds with scfeff — p4 clock.bin
-    # 2,402,624 B and s3hw clock.bin 2,066,032 B, 43%/51% free in the
-    # 4 MB factory partition).
+    # _binary_<name>_glb_start/_end. App-only — never the C61 engine
+    # branch above (no LVGL there). scfeff.glb 1,175,648 B (default) vs
+    # su0303.glb 902,224 B vs room.glb 8,344 B (app image deltas
+    # ~+1.13 MB and ~+894 KB over room: verified build with scfeff —
+    # p4 clock.bin 2,402,624 B, 43% free in the 4 MB factory
+    # partition).
     if(CONFIG_CLOCK_GLT_ASSET_SCFEFF)
         set(WP_GLB "assets/scfeff.glb")
     elseif(CONFIG_CLOCK_GLT_ASSET_SU0303)

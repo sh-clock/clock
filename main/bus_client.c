@@ -5,10 +5,8 @@
  * Hardware note: the user pin map assigns UART1 (IO32/33) to the
  * LD2450 radar, so the bus cannot use UART1. The P4 runs the bus on
  * UART4 on dedicated pins (IO14/15, board routing to the C61's own
- * UART). In CONFIG_CLOCK_SENSOR_SIM builds (S3 SIM tester) the engine
- * is emulated by a loopback task on UART2 (sim-only pins 21/20). The
- * S3 real-hw tester (CONFIG_CLOCK_SENSOR_SIM=n) has NO C61 attached:
- * no bus UART is installed at all and c61_up honestly stays false.
+ * UART). In CONFIG_CLOCK_SENSOR_SIM builds the engine is emulated by
+ * a loopback task on UART2 (sim-only pins 21/20).
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -39,20 +37,11 @@ static const char *TAG = "bus";
 #define BUS_UART_NUM   UART_NUM_4
 #define BUS_TX_PIN     14   /* P4 IO14 -> C61 RX (free on user pin map) */
 #define BUS_RX_PIN     15   /* P4 IO15 <- C61 TX (free on user pin map) */
-#elif CONFIG_IDF_TARGET_ESP32S3
-/* S3 SIM tester only — the real-hw S3 tester installs no bus UART at
- * all (see bus_client_start): sim loopback, sim-only pins. UART2 was
- * exonerated as the QEMU-freeze cause (a minimal app with this exact
- * UART2 init boots fine in QEMU); the S12 stall is a timing-dependent
- * app-level deadlock under investigation (leading theory: heap
- * pressure — the gltf bake logs "no mem" on a ~202 KiB heap). */
-#define BUS_UART_NUM   UART_NUM_2
-#define BUS_TX_PIN     21   /* sim-only: no real peripheral on S3 hw */
-#define BUS_RX_PIN     20
 #else
-#define BUS_UART_NUM   UART_NUM_1
-#define BUS_TX_PIN     4
-#define BUS_RX_PIN     5
+/* SIM build: loopback, sim-only pins (UART2). */
+#define BUS_UART_NUM   UART_NUM_2
+#define BUS_TX_PIN     21   /* sim-only */
+#define BUS_RX_PIN     20
 #endif
 #define BUS_BUF        4096
 
@@ -376,11 +365,6 @@ static void bus_rx_task(void *arg)
 static SemaphoreHandle_t s_tx_lock;   /* alarm/sensor/audio callers */
 static void send_frame(uint8_t type, const void *body, uint16_t len)
 {
-#if CONFIG_IDF_TARGET_ESP32S3 && !CONFIG_CLOCK_SENSOR_SIM
-    /* S3 hw tester: no C61 attached — nothing listens on any wire. */
-    (void)type; (void)body; (void)len;
-    return;
-#endif
     if (!s_tx_lock) {
         return;   /* bus not started: no listener on any wire */
     }
@@ -471,24 +455,14 @@ void bus_client_ota_ack(const bus_ota_ack_t *a)
 esp_err_t bus_client_start(void)
 {
     /* §10 wiring FIRST (before any early return) so every personality
-     * — including the S3 hw tester with no bus at all — installs the
-     * alarm-engine -> WS emission sink; send_frame degrades to a no-op
-     * when no wire is up (L4: alarms never block on the bus). */
+     * installs the alarm-engine -> WS emission sink; send_frame
+     * degrades to a no-op when no wire is up (L4: alarms never block
+     * on the bus). */
     alarm_engine_set_ws_sink(alarm_ws_relay);
 #if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
-    /* v5.2 setup watcher runs FIRST so it also fires on the S3 hw
-     * tester (which has no bus and returns right below): the panel
-     * degrades with a log instead of waiting silently. The announce
-     * handler itself is armed by the bus rx task on builds with one. */
+    /* v5.2 setup watcher: the announce handler itself is armed by the
+     * bus rx task. */
     ESP_RETURN_ON_ERROR(setup_channel_p4_start(), TAG, "setup watcher");
-#endif
-#if CONFIG_IDF_TARGET_ESP32S3 && !CONFIG_CLOCK_SENSOR_SIM
-    /* S3 hw tester: standalone screen tester, NO C61 attached — do NOT
-     * install any bus UART (GPS owns UART2, LD2450 owns UART1).
-     * bus_client_engine_alive() then honestly reports the coprocessor
-     * down: c61_up stays false. */
-    ESP_LOGI(TAG, "S3 hw tester: no C61 bus, c61_up stays false");
-    return ESP_OK;
 #endif
     const uart_config_t cfg = {
         .baud_rate = BUS_UART_BAUD,
@@ -524,21 +498,21 @@ esp_err_t bus_client_start(void)
 
 #if defined(CONFIG_CLOCK_SENSOR_SIM) && CONFIG_CLOCK_SENSOR_SIM
     /* Engine simulation: a local task that emits heartbeats so the
-     * statusbar logic is exercised on the tester. UART4 TX/RX pins are
-     * jumpered in the sim by writing to the RX buffer directly (no
-     * physical loopback wire): we call handle_frame ourselves. */
+     * statusbar logic is exercised. Frames are injected in the sim by
+     * writing to the RX path directly (no physical loopback wire): we
+     * call handle_frame ourselves. */
     if (xTaskCreate(bus_engine_sim_task, "bussim", 4096, NULL, 7, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 #endif
-    ESP_LOGI(TAG, "bus client up (uart4 @ %d baud, pins %d/%d)",
-             BUS_UART_BAUD, BUS_TX_PIN, BUS_RX_PIN);
+    ESP_LOGI(TAG, "bus client up (uart%d @ %d baud, pins %d/%d)",
+             BUS_UART_NUM, BUS_UART_BAUD, BUS_TX_PIN, BUS_RX_PIN);
     return ESP_OK;
 }
 
 #if defined(CONFIG_CLOCK_SENSOR_SIM) && CONFIG_CLOCK_SENSOR_SIM
-/* Emulates the C61 engine WITHOUT the physical wire (the tester has no
- * C61): builds the frames and feeds them straight into the RX path. */
+/* Emulates the C61 engine WITHOUT the physical wire: builds the frames
+ * and feeds them straight into the RX path. */
 void bus_engine_sim_task(void *arg)
 {
     vTaskDelay(pdMS_TO_TICKS(500));

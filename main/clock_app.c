@@ -1,7 +1,7 @@
 /*
  * clock_app.c — central app object: owns the sensor snapshot, the row
  * cache (plaintext alarms/calendar/todos), settings, and the power-mode
- * state machine. Runs on P4 (app) and S3 (tester).
+ * state machine. Runs on the P4 app and sim builds.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -51,6 +51,8 @@ void clock_settings_defaults(clock_settings_t *s)
     s->wallpaper_on = true;
     s->display_brightness = 100;
     s->hardsw_period_min = 20;   /* session 34: hard-switch re-fire period (min) */
+    s->wake_word_enabled = false;   /* S35: opt-in until templates are trained */
+    s->wake_word_sensitivity = 60;
 }
 
 static clock_app_t g_app;

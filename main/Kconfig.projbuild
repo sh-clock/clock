@@ -5,7 +5,7 @@ menu "Clock configuration"
         default n
         help
             Selects the split-clock engine personality. On the C61 target this
-            is forced on; on S3/P4 it stays off.
+            is forced on; on the P4 app it stays off.
 
     config CLOCK_SENSOR_SIM
         bool "Simulate all sensors (one flag for the whole repo)"
@@ -110,7 +110,7 @@ menu "Clock configuration"
             salt="", info="clock-v5/setup"), the 6-digit SAS comparison
             (relayed to the P4 display), and the CLI's sealed
             {"aes1","auth_clock"} payload unsealed + persisted to NVS.
-            P4/S3 app: courier + display (pairing QR in Settings, needs
+            P4 app: courier + display (pairing QR in Settings, needs
             CONFIG_LV_USE_QRCODE for the QR itself; SAS digits + the
             confirm/deny buttons). The P4 runs NO crypto in the pairing
             path — it never sees K_setup, AES1 or AUTH_CLOCK.
@@ -120,7 +120,7 @@ menu "Clock configuration"
         range 3 120
         default 10
         help
-            Graceful degradation on builds with no engine (S3 tester):
+            Graceful degradation on builds with no engine:
             after this many seconds without a SETUP_ANNOUNCE the setup
             watcher logs and continues with the existing key source.
 
@@ -178,13 +178,11 @@ menu "Clock configuration"
     config CLOCK_SD_HISTORY
         bool "Persistent sensor history for the graph UI"
         default y if IDF_TARGET_ESP32P4
-        default y if IDF_TARGET_ESP32S3
         default n
         help
             Stores minute-resolution sensor history as daily CSV files:
-            on the TF card (SDMMC + FATFS at /sdcard) for the P4 app, on
-            the internal "storage" data partition (wear-levelled FAT at
-            /history) for the S3 tester. Card/partition absent or failing
+            on the TF card (SDMMC + FATFS at /sdcard) for the P4 app.
+            Card absent or failing
             degrades honestly to the in-RAM window (one LOGW,
             sensor_history_storage_ok() == false). The RAM ring always
             records, with or without this option.
@@ -196,9 +194,8 @@ menu "Clock configuration"
         help
             Size of the per-sensor-kind RAM ring (samples are 8 bytes:
             unix-minute timestamp + float). 48 h = 5 kinds x 2880
-            samples = ~113 KB. Keep in mind on PSRAM-less builds (the
-            QEMU S3 sim) this is internal SRAM; lower it there if the
-            link gets tight.
+            samples = ~113 KB. Keep in mind on PSRAM-less builds this is
+            internal SRAM; lower it there if the link gets tight.
 
     config CLOCK_SD_HISTORY_RETAIN_DAYS
         int "Days of daily CSV history files retained"
@@ -210,147 +207,6 @@ menu "Clock configuration"
             store rolls over to a new day (bounds card wear and space;
             ~70 KB/day at one line per minute).
 
-    menu "S3 LCD (MSP3520/ILI9488)"
-        config CLOCK_S3_LCD_MOSI
-            int "MOSI GPIO"
-            default 11
-            help
-                MSP3520 SPI TFT data line (S3 tester only).
-
-        config CLOCK_S3_LCD_SCLK
-            int "SCLK GPIO"
-            default 12
-            help
-                MSP3520 SPI TFT clock line (S3 tester only).
-
-        config CLOCK_S3_LCD_CS
-            int "CS GPIO"
-            default 10
-            help
-                MSP3520 SPI TFT chip select (S3 tester only).
-
-        config CLOCK_S3_LCD_DC
-            int "D/C GPIO"
-            default 13
-            help
-                MSP3520 SPI TFT data/command line (S3 tester only).
-
-        config CLOCK_S3_LCD_RST
-            int "RST GPIO"
-            default 14
-            help
-                MSP3520 SPI TFT reset line (S3 tester only).
-
-        config CLOCK_S3_LCD_BL
-            int "Backlight GPIO"
-            default 15
-            help
-                MSP3520 SPI TFT backlight, LEDC PWM (S3 tester only).
-
-        config CLOCK_S3_LCD_SPI_HZ
-            int "SPI clock (Hz)"
-            default 40000000
-            help
-                SPI clock is 40mhz (s3 only)
-
-        config CLOCK_ILI_MADCTL
-            hex "ILI9488 MADCTL base value (rotation/mirror/scan bits)"
-            range 0x00 0xFF
-            default 0x48
-            help
-                Base value (hex, 0x00-0xFF) written to the ILI9488 memory
-                access control register (0x36) at init. Bits: MY 0x80
-                (flip Y), MX 0x40 (flip X), MV 0x20 (swap X/Y), ML 0x10
-                (bottom-up line order), BGR 0x08 (colour order), MH 0x04
-                (right-to-left refresh). Default 0x48 = MX + BGR, the
-                value the bring-up driver was written against.
-
-                Precedence: the BGR (0x08) and MV (0x20) bits of the
-                final register value always come from CLOCK_ILI_BGR and
-                CLOCK_ILI_SWAP_XY - those two bools override the
-                corresponding bits of this base value. All other bits
-                are used exactly as written here.
-
-                On-panel symptoms of a wrong value: image mirrored
-                left/right -> wrong MX; upside down -> wrong MY; scan
-                direction odd -> MH/ML. Enable
-                CLOCK_ILI_BOOT_TESTPATTERN to see each change instantly.
-
-        config CLOCK_ILI_BGR
-            bool "ILI9488 BGR colour order bit (owns MADCTL bit 0x08)"
-            default y
-            help
-                Set = BGR panel colour order (typical MSP3520/ILI9488
-                module), clear = RGB. The 0x08 bit of the final MADCTL
-                always comes from this option; it overrides that bit of
-                CLOCK_ILI_MADCTL. Wrong value on-panel: red and blue
-                swap - red text looks blue, and the boot test pattern's
-                red and blue corners trade places.
-
-        config CLOCK_ILI_INVON
-            bool "ILI9488 INVON (invert display) in the init sequence"
-            default y
-            help
-                Sends INVON (0x21) during panel init, inverting the
-                panel's black/white polarity (typical for IPS cells).
-                Wrong value on-panel: photo-negative look - the black
-                background renders white and colours become their
-                complements (red looks cyan).
-
-        config CLOCK_ILI_XOFF
-            int "ILI9488 column address offset (px)"
-            range -100 100
-            default 0
-            help
-                Shift applied to both CASET (column window) values of
-                every draw. Some MSP3520 assemblies clip the 0-319 column
-                range differently; 0 (default) = no shift. The shifted
-                window is clipped into the native 0-319 range and the
-                pixel payload is cropped to match. Wrong
-                value on-panel: image shifted with a black stripe on one
-                side and the opposite edge cut off (the boot test
-                pattern's white border shows it directly).
-
-        config CLOCK_ILI_YOFF
-            int "ILI9488 row address offset (px)"
-            range -100 100
-            default 0
-            help
-                Shift applied to both RASET (row window) values of every
-                draw; 0 (default) = no shift, clipped into the native
-                0-479 range (payload cropped to match). Same symptom as
-                CLOCK_ILI_XOFF, but vertical.
-
-        config CLOCK_ILI_SWAP_XY
-            bool "ILI9488 MV bit, X/Y address exchange (owns MADCTL bit 0x20)"
-            default n
-            help
-                Sets the MV bit of the final MADCTL: the panel exchanges
-                row/column addressing. This option owns that bit; it
-                overrides the 0x20 bit of CLOCK_ILI_MADCTL. Default n -
-                the driver's software pipeline fills the panel through
-                portrait 320x480 windows. Enabling it is a diagnostic
-                probe for panels whose scan is wired landscape: expect a
-                rotated/garbled image, which identifies how the module's
-                scan is actually driven.
-
-        config CLOCK_ILI_BOOT_TESTPATTERN
-            bool "Draw a boot test pattern before LVGL starts"
-            default n
-            help
-                After panel init (MADCTL/INVON applied), clear the
-                native panel to black, draw a 1px white border and 16px
-                corner markers - red top-left, green top-right, blue
-                bottom-left, white bottom-right - in the panel's own
-                (native 320x480, no LVGL rotation) frame, hold ~2 s,
-                then let LVGL overwrite it. Read it like this: red
-                corner not at physical top-left -> mirror/rotation
-                (CLOCK_ILI_MADCTL MX/MY); red and blue corners swapped
-                -> CLOCK_ILI_BGR; background renders white ->
-                CLOCK_ILI_INVON wrong; border clipped on one edge /
-                black stripe -> CLOCK_ILI_XOFF / CLOCK_ILI_YOFF wrong.
-                Compiled out entirely when off (zero cost).
-    endmenu
 
 endmenu
 
@@ -358,11 +214,6 @@ config CLOCK_SIM_SCREEN_SMALL
     bool "Use a small sim screen canvas (240x160) for no-PSRAM testers"
     default n
     help
-        The S3 tester board is an ESP32-S3 N16R8 (16 MB flash + 8 MB
-        octal PSRAM; sdkconfig.s3hw enables CONFIG_SPIRAM in octal
-        mode), and the s3hw build drives the real panel anyway - it
-        does not use the sim canvas. Enable this only for sim builds
-        on PSRAM-less machines (e.g. the QEMU S3 sim, sdkconfig.s3):
-        the full 800x480 RGB888 sim framebuffer (1.15 MB) does not
-        fit in internal RAM there; the small 240x160 canvas needs
-        only 115 KB.
+        Small-canvas sim builds for low-RAM hosts: the full 800x480
+        RGB888 sim framebuffer (1.15 MB) may not fit in internal RAM
+        there; the small 240x160 canvas needs only 115 KB.

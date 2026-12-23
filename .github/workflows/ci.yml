@@ -14,12 +14,6 @@ jobs:
           - idf: esp32c61
             cfg: c61
             defaults: "sdkconfig.c61;sdkconfig.sim"
-          - idf: esp32s3
-            cfg: s3
-            defaults: "sdkconfig.s3;sdkconfig.sim"
-          - idf: esp32s3
-            cfg: s3hw
-            defaults: "sdkconfig.s3hw"
     steps:
       - uses: actions/checkout@v4
         with:

@@ -12,7 +12,7 @@
  * CLOCK_1PPS_TICK_LEAD_MS before the true edge so the rendered second
  * lands on the real one.
  *
- * This file is the P4-side authority. On the S3 tester, the same code
+ * This file is the P4-side authority. In sim builds, the same code
  * runs against a simulated PPS (esp_timer based) — see sensors_sim.c.
  *
  * SPDX-License-Identifier: GPL-3.0

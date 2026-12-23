@@ -3,8 +3,7 @@
  * Binary protocol: 55 AA | type | payload_len | payload | sum16 BE —
  * decoded by the pure codec in ld6003_frame.c (driver, sim, host tests
  * share it). Breath (payload[7]) has no clock_sensors_t field: decoded
- * but unused. On the S3 real-hw tester the module is NOT WIRED (no free
- * UART, see sensor_hal.h): honest not-connected stubs there.
+ * but unused.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -23,27 +22,8 @@
 
 static const char *TAG = "ld6003";
 
-/* UART controller is per-target (bus_client.c §18.4 pattern): the P4
- * pin map gives the LD6003 its own UART3 (IO18/19). The S3 only has
- * UART0..2 and on the real-hw tester all three are spoken for (UART0 =
- * console, UART1 = LD2450 radar, UART2 = GPS NMEA per sensor_hal.h),
- * so the LD6003 is NOT WIRED on that profile. */
-#if CONFIG_IDF_TARGET_ESP32S3 && !CONFIG_CLOCK_SENSOR_SIM
-
-void ld6003_init(void)
-{
-    ESP_LOGI(TAG, "LD6003 not wired on this profile (no free UART)");
-}
-
-void ld6003_poll(clock_sensors_t *sn)
-{
-    /* not wired: report disconnected, never a fake presence/HR */
-    sn->ld6003_connected = false;
-    sn->presence = false;
-    sn->hr_valid = false;
-}
-
-#else /* P4: real driver on UART3 */
+/* UART controller is per-target: the P4 pin map gives the LD6003 its
+ * own UART3 (IO18/19). */
 
 #define LD6003_UART UART_NUM_3
 
@@ -118,5 +98,3 @@ void ld6003_poll(clock_sensors_t *sn)
         sn->hr_valid = false;
     }
 }
-
-#endif /* P4: real LD6003 driver */

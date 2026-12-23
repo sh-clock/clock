@@ -1,10 +1,8 @@
 /*
  * display.c — panel bring-up + sim framebuffer. P4: MIPI-DSI ST7701S
- * (private/display_p4.inc). S3 hw: SPI ILI9488 MSP3520 (private/
- * display_s3.inc). Sim builds (S3 tester + CONFIG_CLOCK_SENSOR_SIM):
+ * (private/display_p4.inc). Sim builds (CONFIG_CLOCK_SENSOR_SIM):
  * LVGL 9 renders to the emulated panel so host tests can snapshot
- * pixels. Sim/P4 keep the 480x800 logical canvas; S3 hw gives a
- * 480x320 landscape canvas.
+ * pixels. Sim/P4 keep the 480x800 logical canvas.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -57,8 +55,7 @@ void display_backlight_user(void)
  *    the port lock instead (verified component header signatures:
  *      bool lvgl_port_lock(uint32_t timeout_ms);  -> false on timeout
  *      void lvgl_port_unlock(void);
- *  - sim + S3 real hw: this file's manual pump task (sim) /
- *    display_s3.inc's pump task (S3) serialize on s_lv_mutex.
+ *  - sim: this file's manual pump task serializes on s_lv_mutex.
  *
  * On the P4 path the port lock exists from lvgl_port_init() onward;
  * s_port_lock_ready (set by display_p4_init right after a successful
@@ -96,7 +93,7 @@ void display_unlock(void)
     }
 }
 
-#else /* sim + S3 real hw: repo mutex around the manual pump */
+#else /* sim: repo mutex around the manual pump */
 
 static SemaphoreHandle_t s_lv_mutex;
 
@@ -144,37 +141,9 @@ void display_power(bool on)
     }
 }
 
-#elif CONFIG_IDF_TARGET_ESP32S3 && !CONFIG_CLOCK_SENSOR_SIM
-
-/* Real panel (S3 tester): MSP3520 3.5" SPI TFT (ILI9488, 320x480
- * portrait-native, RGB565) on a manual-pump LVGL pipeline.
- * Implementation in private/display_s3.inc (keeps SPI/LCD headers out
- * of the sim path). */
-#include "display_s3.inc"
-
-esp_err_t display_init(void)
-{
-    return display_s3_init();
-}
-
-void display_set_backlight(uint8_t pct)
-{
-    display_s3_backlight(pct);
-}
-
-void display_power(bool on)
-{
-    display_s3_power(on);
-    /* Same as the P4 path: the .inc on-path hardcodes 100; re-apply
-     * the user brightness (DISPLAY section). */
-    if (on) {
-        display_backlight_user();
-    }
-}
-
 #else
 
-/* Sim/S3: LVGL renders into a draw buffer; flush blits into the
+/* Sim: LVGL renders into a draw buffer; flush blits into the
  * emulated panel. A FreeRTOS task pumps lv_timer.
  * Color format is FORCED to RGB888 to match the ST7701S panel emulator
  * (3 bytes/pixel) — the IDF default is RGB565 which mismatches the

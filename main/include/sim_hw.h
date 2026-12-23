@@ -31,7 +31,7 @@ extern "C" {
  * display_p4.inc). The sim panel here IS the logical canvas, so
  * screenshots/QEMU visual checks show exactly what the user sees. */
 #ifdef CONFIG_CLOCK_SIM_SCREEN_SMALL
-/* 240x160x3 = 115KB: fits S3 internal heap (~250KB after LVGL+app) */
+/* 240x160x3 = 115KB: small-canvas sim builds (low-RAM hosts) */
 #define SIM_HW_SCREEN_W 240
 #define SIM_HW_SCREEN_H 160
 #else
