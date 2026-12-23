@@ -58,11 +58,12 @@ static lv_obj_t *s_setup_sas_btns;
  * M3 sliders show the active value next to the track. The registry
  * maps a small integer tag (the event user_data) to the value label
  * and its formatter so the callbacks can refresh the text on every
- * change. Tags: 0..5 globals, 6..7 per-alarm (see below). */
+ * change. Tags: 0..5 globals, 8..9 globals (display / hard-switch),
+ * 6..7 per-alarm (see below). */
 
 typedef const char *(*slider_fmt_t)(int v);
 
-#define SLIDER_TAGS 9
+#define SLIDER_TAGS 10
 
 static struct {
     lv_obj_t    *lbl;
@@ -114,12 +115,22 @@ static const char *fmt_s30(int v)
     return b;
 }
 
+/* v is 5-minute units (1..24) -> "N min" (5..120 min, the hard-switch
+ * re-fire period's step). */
+static const char *fmt_min5(int v)
+{
+    static char b[16];
+    snprintf(b, sizeof(b), "%d min", v * 5);
+    return b;
+}
+
 /* ---- global settings callbacks ----------------------------------------
  * Tags: 0 = night lux threshold, 1 = alarm volume, 2 = absence timeout,
  * 3 = night start, 4 = day start, 5 = alarm ramp duration,
- * 8 = display brightness. The night/day sliders work in 5-minute units
- * (0..287) and the ramp in 30-second units so the knob snaps to a sane
- * step instead of a raw 0..3600 drag. */
+ * 8 = display brightness, 9 = hard-switch re-fire period. The
+ * night/day sliders work in 5-minute units (0..287) and the ramp in
+ * 30-second units so the knob snaps to a sane step instead of a raw
+ * 0..3600 drag. */
 
 static void slider_cb(lv_event_t *e)
 {
@@ -139,6 +150,7 @@ static void slider_cb(lv_event_t *e)
             s.day_start_mm = (uint8_t)((v % 12) * 5); break;
     case 5: s.alarm_ramp_seconds = (uint16_t)(v * 30); break;
     case 8: s.display_brightness = (uint8_t)v; break;
+    case 9: s.hardsw_period_min = (uint16_t)(v * 5); break;   /* 5-min units */
     default: return;
     }
     clock_settings_store(&s);
@@ -262,11 +274,12 @@ static lv_obj_t *s_pick_prev;
 static lv_obj_t *s_pick_next;
 static lv_obj_t *s_customize;       /* switch widget (state read in cb) */
 static lv_obj_t *s_alm_slider[2];   /* [0] ramp, [1] volume */
-static lv_obj_t *s_alm_switch[3];   /* [0] override, [1] light, [2] sound */
+static lv_obj_t *s_alm_switch[4];   /* [0] override, [1] light, [2] sound,
+                                        [3] hard switch (session 34) */
 
-/* Enable/disable the five per-alarm controls (greyed while the picker
- * shows an uncustomized alarm — they then display the globals the
- * alarm would inherit, per the M3 disabled-control pattern). */
+/* Enable/disable the per-alarm controls (greyed while the picker shows
+ * an uncustomized alarm — they then display the globals the alarm
+ * would inherit, per the M3 disabled-control pattern). */
 static void alm_set_enabled(bool en)
 {
     for (int i = 0; i < 2; i++) {
@@ -279,7 +292,7 @@ static void alm_set_enabled(bool en)
             lv_obj_add_state(s_alm_slider[i], LV_STATE_DISABLED);
         }
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (!s_alm_switch[i]) {
             continue;
         }
@@ -319,6 +332,8 @@ static void alm_reload(void)
         s_cur.flags = ALARM_OPT_ARMED |
                       (g.alarm_override_schedule ? ALARM_OPT_OVERRIDE : 0) |
                       ALARM_OPT_LIGHT | ALARM_OPT_SOUND;
+        /* ALARM_OPT_HARDSW stays clear in the preview (default OFF —
+         * no alarm is switch-controlled until the user arms it). */
     }
 
     if (s_pick_lbl) {
@@ -396,6 +411,13 @@ static void alm_reload(void)
             lv_obj_clear_state(s_alm_switch[2], LV_STATE_CHECKED);
         }
     }
+    if (s_alm_switch[3]) {
+        if (s_cur.flags & ALARM_OPT_HARDSW) {
+            lv_obj_add_state(s_alm_switch[3], LV_STATE_CHECKED);
+        } else {
+            lv_obj_clear_state(s_alm_switch[3], LV_STATE_CHECKED);
+        }
+    }
     alm_set_enabled(have && s_armed);
 }
 
@@ -460,7 +482,8 @@ static void alm_slider_cb(lv_event_t *e)
 }
 
 /* Per-alarm switches: 0 = cross night/day boundary, 1 = LED flash,
- * 2 = sound. */
+ * 2 = sound, 3 = hard alarm switch (THIS alarm re-fires periodically
+ * while the physical toggle on SENSOR_HAL_ALARM_SW reads ON). */
 static void alm_switch_cb(lv_event_t *e)
 {
     lv_obj_t *sw = lv_event_get_target(e);
@@ -489,6 +512,13 @@ static void alm_switch_cb(lv_event_t *e)
             s_cur.flags |= ALARM_OPT_SOUND;
         } else {
             s_cur.flags &= ~ALARM_OPT_SOUND;
+        }
+        break;
+    case 3:
+        if (on) {
+            s_cur.flags |= ALARM_OPT_HARDSW;
+        } else {
+            s_cur.flags &= ~ALARM_OPT_HARDSW;
         }
         break;
     default:
@@ -758,6 +788,12 @@ void ui_settings_init(void)
                s.alarm_ramp_seconds / 30, 5, fmt_s30, slider_cb);
     row_switch(panel, "Alarm may cross night/day boundary",
                s.alarm_override_schedule, switch_cb, 0);
+    /* Session 34: the hard alarm switch re-fire period. Knob works in
+     * 5-minute units (1..24 -> 5..120 min) so the drag snaps to the
+     * spec's step; consumer: alarm_engine.c hardsw_tick (cached on the
+     * switch's state-change edge, not per tick). */
+    row_slider(panel, "Switch re-fire period", 1, 24,
+               s.hardsw_period_min / 5, 9, fmt_min5, slider_cb);
 
     /* ---- PER-ALARM OVERRIDES (device-side record; consumer:
      * audio_alarm.c RING path applies an armed record over the
@@ -811,6 +847,8 @@ void ui_settings_init(void)
                                      false, alm_switch_cb, 1);
         s_alm_switch[2] = row_switch(panel, "Sound on ring",
                                      false, alm_switch_cb, 2);
+        s_alm_switch[3] = row_switch(panel, "Hard switch controls this alarm",
+                                     false, alm_switch_cb, 3);
 
         /* Initial state from the (NVS-restored) row cache + records. */
         alm_reload();

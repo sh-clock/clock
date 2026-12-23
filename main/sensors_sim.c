@@ -318,6 +318,25 @@ static void sim_gps(clock_sensors_t *sn)
 
 /* -------- sensor_hal API (sim implementation) ------------------------ */
 
+/* Hard alarm switch (session 34): a harness-controllable static, default
+ * OFF (open). The app NEVER calls the setter; the stress/visual
+ * harnesses flip it to script "switch on" scenarios. */
+static bool s_alarm_switch_on;
+
+void sensor_hal_sim_alarm_switch_set(bool on)
+{
+    if (on != s_alarm_switch_on) {
+        s_alarm_switch_on = on;
+        ESP_LOGI(TAG, "sim hard alarm switch %s",
+                 on ? "ON (closed)" : "OFF (open)");
+    }
+}
+
+bool sensor_hal_alarm_switch_on(void)
+{
+    return s_alarm_switch_on;
+}
+
 void sensor_hal_poll_all(void)
 {
     clock_sensors_t sn = {};

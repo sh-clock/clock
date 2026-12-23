@@ -49,6 +49,27 @@ extern "C" {
 #define SENSOR_HAL_I2S_DIN    6
 #define SENSOR_HAL_BACKLIGHT_PIN 26   // WT99 P4 DSI backlight PWM
 
+/* Hard alarm toggle switch (owner feature, session 34): physical SPST
+ * to GND with the internal pull-up, active LOW = ON (closed). ONE alarm
+ * is linked to it via the per-alarm ALARM_OPT_HARDSW record flag; while
+ * the switch reads ON the engine re-fires that alarm every
+ * clock_settings_t.hardsw_period_min minutes (in ADDITION to its normal
+ * hh:mm schedule). Pin choice, from the wiring docs:
+ *  - P4 (p4_v17): IO1 — a clean chip-level spare in the LP-GPIO domain
+ *    (VDD_LP, GPIO0-15 class; doc LP note: IO0/IO1 sit on the camera
+ *    FPC connector, not the J3/J4 headers). Firmware never touches it.
+ *  - S3 tester (s3_v9): IO38 — the doc row reads "input OK, LED idles
+ *    dark" (the exact input+pull-up active-LOW idiom). IO19 (the doc's
+ *    "last clean spare") is CLAIMED by the s3hw firmware (UART3 TX on
+ *    18/19 via ld6003_init + USB-Serial-JTAG secondary console,
+ *    sdkconfig.s3hw USJ lines), and IO5 is I2S LRC (the alarm audio
+ *    path) — both unusable for a switch input on that profile. */
+#if CONFIG_IDF_TARGET_ESP32S3
+#define SENSOR_HAL_ALARM_SW   38        /* S3 tester: IO38 */
+#else
+#define SENSOR_HAL_ALARM_SW    1        /* P4: IO1 (LP-GPIO domain) */
+#endif
+
 /* ---- sensor drivers (hw or sim, one flag decides) ------------------------ */
 
 /* Polls every sensor present in the current power mode; updates the
@@ -60,6 +81,11 @@ void sensor_hal_ld2450_power(bool on);    // RADAR_EN MOSFET
 void sensor_hal_ld6003_power(bool on);    // EN pin on TPS62827
 void sensor_hal_screen_power(bool on);
 void sensor_hal_ws2812_power(bool on);   // run LEDs from the alarm task
+
+/* Hard alarm switch (session 34): true while the SPST toggle is closed
+ * to GND (level 0, internal pull-up). Linked alarm re-fires on that
+ * edge — see alarm_engine.c hardsw_tick(). */
+bool sensor_hal_alarm_switch_on(void);
 
 /* GPS NMEA pump: parses $GxRMC/$GxGGA, sets the epoch (pps_time), and
  * updates gps fields in the snapshot. Called from its own task. */

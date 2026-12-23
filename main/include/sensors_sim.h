@@ -64,6 +64,12 @@ void sensors_sim_inject_fault(sensors_sim_sensor_t sensor,
 /* Current knob state (harness assertions). */
 sensors_sim_fault_t sensors_sim_fault_of(sensors_sim_sensor_t sensor);
 
+/* Hard alarm switch (session 34): harness-only knob mirroring the real
+ * SPST on SENSOR_HAL_ALARM_SW. Default OFF (open); flip it to script
+ * "switch ON -> periodic re-fires" scenarios in sim builds. The app
+ * reads it only through sensor_hal_alarm_switch_on(). */
+void sensor_hal_sim_alarm_switch_set(bool on);
+
 #ifdef __cplusplus
 }
 #endif

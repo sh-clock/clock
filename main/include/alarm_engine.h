@@ -102,6 +102,15 @@ typedef struct {
 #define ALARM_OPT_OVERRIDE  0x02   /* may cross the night/day boundary */
 #define ALARM_OPT_LIGHT     0x04   /* LED flash on ring */
 #define ALARM_OPT_SOUND     0x08   /* audio ramp on ring */
+#define ALARM_OPT_HARDSW    0x10   /* session 34: THE alarm the hard toggle switch drives (periodic re-fires while the switch reads ON) */
+
+/* ---- hard alarm switch introspection (session 34; harness-only) ------
+ * The stress scenarios assert on these between scripted switch flips:
+ * _linked() = an enabled alarm carries ALARM_OPT_HARDSW right now;
+ * _next_ts() = the scheduled epoch of the next periodic re-fire (0 when
+ * the switch is OFF / no alarm is linked). */
+bool alarm_engine_hardsw_linked(void);
+uint32_t alarm_engine_hardsw_next_ts(void);
 
 /* Returns true and fills *out when an ARMED record exists for the id
  * (a record with ALARM_OPT_ARMED clear reads as absent). */

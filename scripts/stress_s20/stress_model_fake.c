@@ -48,7 +48,8 @@
 /* ================= the app object ================= */
 
 /* REAL defaults (clock_settings_defaults in clock_app.c): 22:00 /
- * 07:00 / 5 lx / override on / 60% / 120 s / 10 min / wp on / 100%. */
+ * 07:00 / 5 lx / override on / 60% / 120 s / 10 min / wp on / 100% /
+ * hardsw period 20 min (session 34). */
 static clock_app_t g_app = {
     .settings = {
         .night_start_hh = 22, .night_start_mm = 0,
@@ -60,6 +61,7 @@ static clock_app_t g_app = {
         .absence_timeout_min = 10,
         .wallpaper_on = true,
         .display_brightness = 100,
+        .hardsw_period_min = 20,
     },
     /* statusbar inputs: a realistic mid-strength AP so line 2 reads
      * "C61:UP WIFI:84%" (status_display.c: 100*(rssi+100)/50, -58 ->
@@ -418,6 +420,14 @@ void sensor_hal_ssd1306_statusbar(const clock_status_t *st,
 }
 
 void sensor_hal_poll_all(void) { /* the DRIVER applies the scripted snapshot */ }
+
+/* ================= hard alarm switch (session 34) ====================
+ * Same sim-controllable static as sensors_sim.c: default OFF (open),
+ * scenario scripts flip it. The engine reads it via
+ * sensor_hal_alarm_switch_on() every 1 Hz tick. */
+static bool s_alarm_switch_on;
+bool sensor_hal_alarm_switch_on(void) { return s_alarm_switch_on; }
+void sensor_hal_sim_alarm_switch_set(bool on) { s_alarm_switch_on = on; }
 
 /* ================= bus client stubs ================= */
 

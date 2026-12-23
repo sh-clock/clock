@@ -142,6 +142,7 @@ typedef struct {
     /* Display (local UI DISPLAY section) */
     bool     wallpaper_on;                      // ACTIVE wallpaper render
     uint8_t  display_brightness;                 // backlight percent 10..100
+    uint16_t hardsw_period_min;                  // hard-switch re-fire period, min (5..120)
     /* WiFi/AP credentials are NOT here: they live in the engine's NVS */
 } clock_settings_t;
 

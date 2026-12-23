@@ -25,6 +25,7 @@
 #include "clock_model.h"
 #include "clock_app.h"
 #include "alarm_engine.h"
+#include "sensor_hal.h"   /* session 34: sensor_hal_alarm_switch_on() */
 #include "pps_time.h"
 #include "bus_client.h"
 
@@ -255,6 +256,172 @@ static void snooze_tick(void)
             }
         }
     }
+}
+
+/* ---- hard alarm switch (session 34) ------------------------------------
+ * Owner feature: a physical SPST toggle to GND (SENSOR_HAL_ALARM_SW,
+ * active LOW) picks ONE alarm (the unique enabled alarm whose armed
+ * alarm_opts record carries ALARM_OPT_HARDSW). While the switch reads
+ * ON, that alarm re-fires every hardsw_period_min minutes IN ADDITION
+ * to its normal hh:mm schedule — the switch ADDS periodic re-fires, it
+ * never disables the schedule. Rules:
+ *   (a) switch OFF: no periodic rings, and the schedule RESETS —
+ *       next_ts is recomputed from the moment it turns ON again
+ *       (next fire one full period after the ON edge);
+ *   (b) do not double-fire within the same minute as a schedule ring
+ *       (snooze/escalation re-rings already space themselves; a
+ *       last_ring within 60 s means a schedule/snooze ring just
+ *       sounded — skip this periodic one);
+ *   (c) last_fired self-suppression does NOT apply here — the whole
+ *       point is periodic re-fire;
+ *   (d) settings are cached and reloaded only on a switch-state CHANGE
+ *       edge (a settings read per 1 Hz tick would be needlessly heavy).
+ * The re-fire goes through ring(), so the RING executor applies the
+ * per-alarm opts (volume/ramp/light/sound) and ring_track/escalation
+ * behave identically to any other ring; the WS sink emits every
+ * periodic RING event, which is what the phone's remote-control view
+ * sees. Snooze slots are deliberately NOT reused: a user SNOOZE (or a
+ * presence-proof silence) must not re-arm the hard-switch re-fire —
+ * dedicated engine-local state, reset on every OFF edge. */
+typedef struct {
+    char     alm[48];       /* the linked alarm id ("" while unlinked) */
+    uint32_t next_ts;      /* absolute epoch (UTC) of the next re-fire */
+} hardsw_t;
+
+static hardsw_t g_hardsw;
+static bool     s_hardsw_last_on;   /* switch level last tick (edge det) */
+static bool     s_hardsw_active;    /* switch has been ON since the edge */
+static uint16_t s_hardsw_period;    /* cached hardsw_period_min (edge load) */
+static uint32_t s_hardsw_last_ring;  /* last re-fire epoch (double-fire guard) */
+
+static void hardsw_reset(void)
+{
+    g_hardsw.alm[0] = 0;
+    g_hardsw.next_ts = 0;
+    s_hardsw_active = false;
+    s_hardsw_last_ring = 0;
+}
+
+static void hardsw_tick(void)
+{
+    bool on = sensor_hal_alarm_switch_on();
+
+    /* (a)/(d) OFF edge: kill the schedule (next fire is recomputed on
+     * the next ON edge, one full period later — NOT resumed from the
+     * pre-OFF next_ts). Settings reload happens on BOTH edges (period
+     * may have been edited while the switch was off). */
+    if (on != s_hardsw_last_on) {
+        clock_settings_t s;
+        clock_settings_load(&s);
+        s_hardsw_period = s.hardsw_period_min;
+        if (s_hardsw_period < 5) {
+            s_hardsw_period = 5;   /* range floor (UI slider 5..120) */
+        }
+        s_hardsw_last_on = on;
+        if (!on) {
+            hardsw_reset();
+            ESP_LOGI(TAG, "hard switch OFF: periodic re-fires stopped");
+        } else {
+            s_hardsw_active = true;
+        }
+    }
+
+    if (!s_hardsw_active) {
+        return;
+    }
+
+    /* Relink every tick (cheap: one row-cache snapshot read; the rows
+     * may sync/change at any time, and the opts record is per-alarm). */
+    clock_alarm_t alarms[CLOCK_ALARM_MAX];
+    size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+    const clock_alarm_t *linked = NULL;
+    for (size_t k = 0; k < n; k++) {
+        if (!alarms[k].enabled) {
+            continue;
+        }
+        alarm_opts_t o;
+        if (alarm_opts_load(alarms[k].id, &o) &&
+            (o.flags & ALARM_OPT_HARDSW)) {
+            linked = &alarms[k];
+            break;   /* unique by contract: the settings picker arms ONE */
+        }
+    }
+    if (!linked) {
+        /* No linked alarm right now (flag cleared / row deleted /
+         * disabled): hold, keep the schedule empty. */
+        g_hardsw.alm[0] = 0;
+        g_hardsw.next_ts = 0;
+        return;
+    }
+    if (strcmp(g_hardsw.alm, linked->id) != 0) {
+        /* Link changed (different alarm now carries the flag): reset
+         * the schedule so the first re-fire is a full period out. */
+        snprintf(g_hardsw.alm, sizeof(g_hardsw.alm), "%s", linked->id);
+        g_hardsw.next_ts = 0;
+        s_hardsw_last_ring = 0;
+        ESP_LOGI(TAG, "hard switch linked to %s", linked->id);
+    }
+
+    uint32_t now = (uint32_t)clock_time_epoch();
+    if (g_hardsw.next_ts == 0) {
+        /* ON edge (or fresh link): first periodic fire one full period
+         * from now — "the user chooses the period", not an instant
+         * burst. */
+        g_hardsw.next_ts = now + (uint32_t)s_hardsw_period * 60u;
+        return;
+    }
+    /* Backward time step (GPS resync): re-arm, same as snooze_tick. */
+    if (now < s_hardsw_last_ring && s_hardsw_last_ring != 0) {
+        s_hardsw_last_ring = now;
+        g_hardsw.next_ts = now + (uint32_t)s_hardsw_period * 60u;
+        return;
+    }
+    if (now < g_hardsw.next_ts) {
+        return;
+    }
+    /* (b) double-fire guard: a schedule ring (or snooze/escalation
+     * re-ring) within the last 60 s already sounded this alarm — skip
+     * this periodic one, try again next period. */
+    if (s_hardsw_last_ring != 0 && now - s_hardsw_last_ring < 60u) {
+        g_hardsw.next_ts = now + (uint32_t)s_hardsw_period * 60u;
+        return;
+    }
+    char date[11];
+    time_t local = (time_t)now + clock_time_tz_offset();
+    struct tm tmv;
+    localtime_r(&local, &tmv);
+    strftime(date, sizeof(date), "%Y-%m-%d", &tmv);
+    /* (c) periodic ring: full opts/WS/ring-track treatment; the RING
+     * executor applies the per-alarm record exactly as for a schedule
+     * ring, and the WS sink flows each one to the phone. */
+    ring((const clock_alarm_t *)linked, date, now);
+    s_hardsw_last_ring = now;
+    g_hardsw.next_ts = now + (uint32_t)s_hardsw_period * 60u;
+}
+
+bool alarm_engine_hardsw_linked(void)
+{
+    clock_alarm_t alarms[CLOCK_ALARM_MAX];
+    size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+    for (size_t k = 0; k < n; k++) {
+        if (!alarms[k].enabled) {
+            continue;
+        }
+        alarm_opts_t o;
+        if (alarm_opts_load(alarms[k].id, &o) &&
+            (o.flags & ALARM_OPT_HARDSW)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t alarm_engine_hardsw_next_ts(void)
+{
+    if (!s_hardsw_active) {
+        return 0;
+    }
+    return g_hardsw.next_ts;
 }
 
 static void escalation_tick(void)
@@ -713,6 +880,7 @@ static void alarm_task(void *arg)
         }
         schedule_tick();
         snooze_tick();
+        hardsw_tick();
         escalation_tick();
         presence_tick();
         if (s_lock) {

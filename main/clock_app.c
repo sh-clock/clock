@@ -50,6 +50,7 @@ void clock_settings_defaults(clock_settings_t *s)
     s->absence_timeout_min = CONFIG_CLOCK_ABSENCE_TIMEOUT_MIN;
     s->wallpaper_on = true;
     s->display_brightness = 100;
+    s->hardsw_period_min = 20;   /* session 34: hard-switch re-fire period (min) */
 }
 
 static clock_app_t g_app;

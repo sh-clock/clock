@@ -1442,3 +1442,57 @@ host-test covers only the wp/UI chains"). Scope: scripts/** +
    zero remaining scan_key_int users; nothing else parses ld6003
    text). Stress battery deliberately not run per owner's instruction.
 
+6. HARD ALARM SWITCH (this session's second feature, owner's request;
+   separate agent — files touched: alarm_engine.c/h, ui_settings.c,
+   sensors_hw.c, sensors_sim.c/h, sensor_hal.h, clock_model.h (ONE
+   added settings field), clock_app.c, stress_model_fake.c):
+   - New hard switch API bool sensor_hal_alarm_switch_on() in
+     sensor_hal.h; three implementations: sensors_hw.c (GPIO input +
+     internal pull-up configured in sensors_hw_init, active LOW =
+     closed-to-GND = ON), sensors_sim.c (sim-controllable static,
+     default OFF + setter sensor_hal_sim_alarm_switch_set in
+     sensors_sim.h), stress_model_fake.c (same setter pattern for
+     scenario scripting).
+   - PIN EVIDENCE: P4 = GPIO1 (IO1 — clean spare per p4_v17 budget
+     line 1454, LP-GPIO/VDD_LP domain GPIO0-15 class same as BTN_WAKE
+     on IO3; doc LP note line 1705 says IO0/IO1 live on the camera FPC
+     connector, NOT the J3/J4 headers — so the physical wire lands on
+     the camera FPC or the pin is jumpered; firmware never touches IO1
+     today, grep-verified). S3 tester = GPIO38 (IO38 = the doc's "JOY_MID
+     — input OK, LED idles dark" row, exactly the input+pull-up idiom;
+     NOT IO19: the doc calls IO19 the "last clean spare" but the s3hw
+     firmware CLAIMS it — UART3 TX=19 via ld6003.c's uart_set_pin +
+     USB-Serial-JTAG secondary console (sdkconfig.s3hw USJ lines) — and
+     NOT IO5: that is I2S LRC (SENSOR_HAL_I2S_LRC, the alarm audio
+     path) in every non-sim profile).
+   - Engine: alarm_opts flag bit ALARM_OPT_HARDSW 0x10 (per-alarm,
+     chosen in the settings picker); hardsw_tick() after snooze_tick()
+     in the 1 Hz alarm task; dedicated static {alm[48], next_ts} (NOT
+     the snooze slots — a user snooze must not re-arm the re-fires);
+     edge rules: OFF edge kills the schedule and the next ON edge
+     recomputes next fire one full period out; settings cached and
+     reloaded ONLY on a state-change edge (no per-tick NVS reads);
+     double-fire guard skips a periodic ring if the alarm rang within
+     the last 60 s (schedule ring / snooze re-ring); last_fired
+     suppression deliberately NOT applied (periodic re-fire is the
+     feature); periodic rings go through ring() so per-alarm opts
+     (volume/ramp/light/sound) + ring_track/escalation + the WS RING
+     event (the phone's remote view) behave identically.
+   - Settings: hardsw_period_min (uint16_t, default 20, range 5..120
+     step 5) in clock_settings_t + clock_settings_defaults; new
+     global slider row "Switch re-fire period" in the ALARM section
+     (5-min units 1..24, fmt_min5, slider registry tag 9 — tag 8 is
+     display brightness); per-alarm picker gained the 4th switch row
+     "Hard switch controls this alarm" (s_alm_switch[3] extended 3->4,
+     alm_switch_cb tag 3, alm_reload refreshes it from the record
+     flags; uncustomized preview shows it OFF).
+   - Stress introspection exported for the future scenario battery:
+     alarm_engine_hardsw_linked() + alarm_engine_hardsw_next_ts()
+     (alarm_engine.h); stress_model_fake.c gains the switch static +
+     setter and mirrors the new settings default (hardsw_period_min=20).
+   - Gates: scripts/stress_s20/build.sh COMPILES GREEN (no run, per
+     owner's instruction — nm shows alarm_engine_hardsw_* +
+     hardsw_tick symbols in the binary); scripts/hw_syntax_check.sh
+     (new, uncommitted scratch-style gate) gcc -fsyntax-only's
+     sensors_hw.c (the one hw-path file the stress harness does not
+     compile) against driver/gpio.h + driver/i2c_master.h stubs — OK.

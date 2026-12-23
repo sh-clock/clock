@@ -62,6 +62,24 @@ void sensors_hw_init(void)
     gpio_config(&io);
     gpio_set_level(SENSOR_HAL_RADAR_EN, 1);
     gpio_set_level(SENSOR_HAL_LD6003_EN, 1);
+
+    /* Hard alarm switch (session 34): SPST to GND, input + internal
+     * pull-up, active LOW = ON. Input config only — no output level,
+     * nothing to power-gate. */
+    gpio_config_t sw = {
+        .pin_bit_mask = 1ULL << SENSOR_HAL_ALARM_SW,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+    };
+    gpio_config(&sw);
+}
+
+bool sensor_hal_alarm_switch_on(void)
+{
+    /* Closed to GND = ON. gpio_get_level returns int (0/1) on ESP-IDF;
+     * the bool cast keeps the sim/hw signatures identical. */
+    return gpio_get_level(SENSOR_HAL_ALARM_SW) == 0;
 }
 
 void sensor_hal_poll_all(void)
