@@ -221,24 +221,34 @@ static void sim_radars(clock_sensors_t *sn)
     }
 
     /* LD6003 fault modeling (ld6003.c: 3 s silent gap => disconnected,
-     * no fake presence/HR). */
+     * no fake presence/HR; breath/distance are 0 whenever presence is
+     * not reported — same semantics as the real driver's vital frame
+     * handling). */
     if (s_fault[SENSORS_SIM_LD6003] == SENSORS_SIM_FAULT_DISCONNECTED ||
         fault_fired(SENSORS_SIM_LD6003)) {
         sn->ld6003_connected = false;
         sn->presence = false;
         sn->hr_valid = false;
         sn->heart_rate_bpm = 0;
+        sn->breath_rpm = 0;
+        sn->ld6003_dist_cm = 0;
     } else if (s_fault[SENSORS_SIM_LD6003] != SENSORS_SIM_FAULT_NONE) {
         /* watchdog window: link up but no parseable frame */
         sn->ld6003_connected = true;
         sn->presence = false;
         sn->hr_valid = false;
         sn->heart_rate_bpm = 0;
+        sn->breath_rpm = 0;
+        sn->ld6003_dist_cm = 0;
     } else {
         sn->ld6003_connected = true;
         sn->presence = present;
         sn->hr_valid = present;
         sn->heart_rate_bpm = present ? (uint8_t)(62 + (t % 8)) : 0;
+        /* plausible vitals while present: breath 10-18 rpm, distance
+         * 600-1500 mm (payload carries cm) — 0 when absent, like hw */
+        sn->breath_rpm = present ? (uint8_t)(12 + (t % 7)) : 0;
+        sn->ld6003_dist_cm = present ? (uint16_t)(60 + (t % 91)) : 0;
     }
 
     /* ALARM mode powers the LD6003 down (brownout risk): it reports no
@@ -247,6 +257,8 @@ static void sim_radars(clock_sensors_t *sn)
         sn->presence = false;
         sn->hr_valid = false;
         sn->heart_rate_bpm = 0;
+        sn->breath_rpm = 0;
+        sn->ld6003_dist_cm = 0;
     }
     /* Feed the exit-proof verdict (LD2450 is the primary presence sensor
      * during ALARM; the engine ends a ringing alarm after

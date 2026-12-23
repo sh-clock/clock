@@ -1384,3 +1384,61 @@ host-test covers only the wp/UI chains"). Scope: scripts/** +
    queue.h drift, found by this audit); after the shim fix the FULL
    battery PASSes 19/19 (exit 0), goldens 19/19 byte-identical.
    Evidence: download/test_chain_audit_s31/ (README + logs/).
+
+## Session 34 (2026-12-23, branch s34-code) — LD6003 protocol truth-pass: invented JSON parser -> REAL binary 55 AA 0x30 frames
+1. GROUND TRUTH: the owner's WORKING LD6003 example (upload/main.c,
+   identical copy left in the worktree as ld6003_user_example.c, untracked)
+   proves the module runs the BASE heart-rate firmware and speaks BINARY,
+   not the JSON "present":1/"hr":62 text stream main/ld6003.c imagined:
+   frame = [55 AA] header · [type at frame[2], 0x30 = vital] ·
+   [payload_len at frame[3]] · payload · 16-bit ADDITIVE checksum
+   (sum of ALL bytes header..payload, big-endian in the last 2 bytes;
+   total_len = 4 + payload_len + 2). Vital payload (len>=32):
+   payload[0..5] device id, [6] HR bpm, [7] breath rpm, [8]!=0 presence,
+   [10..11] BE distance cm. Resync rule: idx==1 and byte!=0xAA =>
+   idx=(byte==0x55)?1:0.
+2. main/ld6003.c REWRITTEN (P4 path, structure verbatim from the owner's
+   loop, fitted to the nonblocking 1 Hz poll): static 128-byte frame
+   accumulator + static idx survive across polls (a frame spanning polls
+   is legal); ld6003_feed() implements the exact owner state machine —
+   0x55 gate, 0xAA gate with the resync rule, type at [2], len at [3],
+   additive checksum, total_len>sizeof(buf) resets sync (hostile
+   payload_len=255 -> 261 total can never overflow). COMPLETE VALID
+   frames (checksum OK, any type) feed the 3 s watchdog + set
+   connected; type 0x30 vital frames additionally update
+   presence/hr/hr_valid + the two NEW fields. Disconnect edge log
+   unchanged; scan_key_int and the whole JSON text path deleted.
+3. clock_sensors_t: added `uint8_t breath_rpm` + `uint16_t
+   ld6003_dist_cm` right after heart_rate_bpm/hr_valid (same comment
+   style). Init audit: hw/sim poll paths both zero-init the struct
+   (`= {}`); the S3 stub, the watchdog disconnect path and the sim
+   absent/ALARM-power-down paths explicitly zero both; clock_sensors_
+   store/load are whole-struct copies (seqlock) so the new fields ride
+   along automatically; all other initializers are memset(0)/designated
+   (harness fakes use designated init -> new fields = 0, safe).
+4. sensors_sim.c: sim fills breath_rpm 10-18 (12+t%7) and
+   ld6003_dist_cm 60..150 (600-1500 mm in the payload's cm unit) while
+   present, 0 when absent/disconnected/in-ALARM — mirrors hw semantics.
+5. SYNTAX GATE (the gap: ld6003.c is in NO host build — grep verified
+   stress_s20 build.sh SRCS and every CI selftest link sensors_sim/
+   sim_hw instead): new scripts/ld6003_syntax_check.sh — gcc
+   -fsyntax-only -Wall -Wextra -Werror against a fresh
+   scripts/ld6003_gate/fake_idf (esp_log/esp_err/esp_timer/freertos/
+   driver+uart shim following the stress_s20 fake pattern; stress_s20's
+   fake_idf has NO driver/uart.h, hence the separate tree) for BOTH
+   real-hw profiles: P4 (CONFIG_IDF_TARGET_ESP32P4) and the S3
+   not-wired stub (ESP32S3, SIM undefined). Both paths PASS.
+6. FUNCTIONAL PROOF (scratch, /tmp/ld6t, not committed): compiled the
+   real ld6003.c with a fake UART ring + virtual clock; 10/10 cases
+   green — valid frame in one drain; frame split across two polls;
+   bad checksum rejected; non-0x30 type = link-only; resync after
+   garbage (incl. the 0x55-as-second-byte corner); over-length reset
+   + recovery; 3 s watchdog disconnect zeroes every field; absent
+   person zeroes breath/dist; len<32 ignored. (Learned en route: one
+   mid-frame desync swallows the next frame too — the OWNER's exact
+   semantics, kept verbatim; a 0x55-gated stream recovers on the next
+   clean header.)
+7. NOT touched: alarm engine, power modes, all other parsers (grep:
+   zero remaining scan_key_int users; nothing else parses ld6003
+   text). Stress battery deliberately not run per owner's instruction.
+

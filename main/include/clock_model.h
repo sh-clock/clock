@@ -47,6 +47,8 @@ typedef struct {
     bool     presence;        // radar presence
     uint8_t  heart_rate_bpm;  // 0 = not detectable
     bool     hr_valid;
+    uint8_t  breath_rpm;      // breaths/min, 0 when absent
+    uint16_t ld6003_dist_cm;  // distance to subject, cm, 0 when absent
     /* LD2450 */
     bool     ld2450_present;  // someone in the room (gated, light rule)
     bool     ld2450_moving;   // any target above the wake-speed threshold

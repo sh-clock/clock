@@ -1,0 +1,14 @@
+/* esp_timer.h — ld6003 host syntax gate fake (same shape as the
+ * host_harness fake; a plain monotonic read is enough for a
+ * -fsyntax-only pass).
+ * SPDX-License-Identifier: GPL-3.0 */
+#pragma once
+#include <stdint.h>
+#include <time.h>
+
+static inline int64_t esp_timer_get_time(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
