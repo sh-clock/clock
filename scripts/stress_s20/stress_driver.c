@@ -1963,6 +1963,95 @@ static void scenario_nightalarm(void)
            g_render_ticks, g_rendered, g_skipped);
 }
 
+/* ---- 6b. HARD ALARM TOGGLE (S34: ALARM_OPT_SWITCH interlock) ---------- */
+
+static void scenario_alarmswitch(void)
+{
+    /* weekly 06:40 "Wake" with an ARMED opts record carrying the
+     * ALARM_OPT_SWITCH bit — the alarm is bound to the hard toggle. */
+    clock_alarm_t a[1];
+    memset(a, 0, sizeof(a));
+    snprintf(a[0].id, sizeof(a[0].id), "alm:44444444-4444-4444-8444-444444444444");
+    a[0].kind = CLOCK_ALARM_WEEKLY;
+    a[0].days = 0x7F; a[0].hh = 6; a[0].mm = 40;
+    snprintf(a[0].label, sizeof(a[0].label), "Wake");
+    a[0].enabled = true;
+    clock_row_cache_replace(a, 1);
+    alarm_opts_t o = {
+        .volume = 60, .ramp_s = 120,
+        .flags = ALARM_OPT_ARMED | ALARM_OPT_LIGHT | ALARM_OPT_SOUND |
+                 ALARM_OPT_SWITCH,
+    };
+    alarm_opts_store(a[0].id, &o);
+
+    seed_local(2026, 12, 18, 6, 0, 0);
+    apply_world();
+    tick_second(0);
+
+    /* ---- switch OFF: 06:40 must NOT ring, NOT be advertised ---------- */
+    sensor_sim_alarm_switch_set(false);
+    assert_log("asw_off_next_ts_hidden",
+               alarm_engine_next_ts() == 0,
+               "next_ts=%u (switch off: gated alarm invisible, no lie)",
+               (unsigned)alarm_engine_next_ts());
+    skip_until(2026, 12, 18, 6, 39);
+    run_seconds(60, 0);                       /* cross 06:40 with OFF */
+    run_seconds(5, 0);
+    assert_log("asw_off_no_ring",
+               g_tap_ring_count == 0 && power_modes_get() != CLOCK_MODE_ALARM,
+               "RINGs=%d after the gated minute (mode=%s)",
+               g_tap_ring_count, clock_mode_name(power_modes_get()));
+    assert_log("asw_off_next_ts_still_hidden",
+               alarm_engine_next_ts() == 0,
+               "next_ts=%u while off",
+               (unsigned)alarm_engine_next_ts());
+
+    /* ---- switch ON before the next day's ring: fires normally -------- */
+    sensor_sim_alarm_switch_set(true);
+    assert_log("asw_on_next_ts_visible",
+               alarm_engine_next_ts() != 0,
+               "next_ts=%u (switch on: next day 06:40 advertised)",
+               (unsigned)alarm_engine_next_ts());
+    skip_until(2026, 12, 19, 6, 39);
+    run_seconds(60, 0);                       /* 06:40:00 day 2 — fire */
+    assert_log("asw_on_rings",
+               g_tap_ring_count == 1 && sim_hw_audio_volume() == 5,
+               "RING #%d at 06:40 day 2, volume=%d%% (ramp started; mode "
+               "stays non-ALARM by design: no OVERRIDE flag + night window)",
+               g_tap_ring_count, sim_hw_audio_volume());
+    tap_button("SILENCE");
+    audio_drain();
+    tick_second(0);
+
+    /* ---- switch flips OFF mid-ring does not cancel: the ring is live;
+     * the interlock only gates the FIRE decision. (Checked on the next
+     * matching minute instead: flip OFF, prove no ring at day 3.) ----- */
+    sensor_sim_alarm_switch_set(false);
+    assert_log("asw_off_again_hidden",
+               alarm_engine_next_ts() == 0,
+               "next_ts=%u (off after a ring: invisible again)",
+               (unsigned)alarm_engine_next_ts());
+    skip_until(2026, 12, 20, 6, 39);
+    run_seconds(60, 0);                       /* 06:40 day 3 — gated */
+    assert_log("asw_off_day3_no_ring",
+               g_tap_ring_count == 1,
+               "RINGs=%d (day-3 06:40 skipped, last_fired not consumed by "
+               "the skipped day)", g_tap_ring_count);
+
+    /* ---- switch ON mid-day: day-4 06:40 fires (re-arm works) --------- */
+    sensor_sim_alarm_switch_set(true);
+    skip_until(2026, 12, 21, 6, 39);
+    run_seconds(60, 0);
+    assert_log("asw_on_day4_rings",
+               g_tap_ring_count == 2,
+               "RINGs=%d (day-4 06:40 fired after re-arm)", g_tap_ring_count);
+    tap_button("SILENCE");
+    audio_drain();
+    tick_second(0);
+    printf("EVT RENDER phase=alarmswitch ticks=%d rendered=%d skipped=%d\n",
+           g_render_ticks, g_rendered, g_skipped);
+}
+
 /* ================= 7. SENSOR-HISTORY (case 13, S24) ====================
  * The REAL store (main/sensor_history.c, host file backend under
  * $SENSOR_HISTORY_DIR) driven through the SAME sensor-task wiring
@@ -2796,6 +2885,8 @@ int main(int argc, char **argv)
         scenario_staticwake();
     } else if (strcmp(scn, "nightalarm") == 0) {
         scenario_nightalarm();
+    } else if (strcmp(scn, "alarmswitch") == 0) {
+        scenario_alarmswitch();
     } else if (strcmp(scn, "historyday") == 0) {
         scenario_historyday();
     } else if (strcmp(scn, "historywarm") == 0) {

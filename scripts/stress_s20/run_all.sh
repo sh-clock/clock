@@ -1,8 +1,8 @@
 #!/bin/bash
 # run_all.sh — run the FULL stress_s20 scenario set through one binary.
 #
-# The suite's 9 scenarios (stress_driver.c main dispatch):
-#   timeline ramp dropouts longrun staticwake nightalarm
+# The suite's 10 scenarios (stress_driver.c main dispatch):
+#   timeline ramp dropouts longrun staticwake nightalarm alarmswitch
 #   historyday (case 13, S24) historywarm historysparse
 #
 # Usage: run_all.sh <binary> <outdir> <suffix>
@@ -19,7 +19,7 @@ LOG="${2:?outdir}"
 SUF="${3:?suffix}"
 mkdir -p "$LOG"
 
-SCENARIOS="timeline ramp dropouts longrun staticwake nightalarm \
+SCENARIOS="timeline ramp dropouts longrun staticwake nightalarm alarmswitch \
 historyday historywarm historysparse"
 
 fails=0
@@ -57,5 +57,5 @@ for s in $SCENARIOS; do
         "$(echo "$f" | cut -d' ' -f1)" "$af" "${pool:-?}" "$((t1 - t0))"
     [ "$st" = "pass" ] || echo "    -> see $LOG/run_${SUF}_$s.log"
 done
-echo "scenarios failed: $fails / 9"
+echo "scenarios failed: $fails / 10"
 exit $((fails > 0))

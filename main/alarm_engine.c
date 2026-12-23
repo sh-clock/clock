@@ -28,6 +28,7 @@
 #include "sensor_hal.h"   /* session 34: sensor_hal_alarm_switch_on() */
 #include "pps_time.h"
 #include "bus_client.h"
+#include "sensor_hal.h"
 
 /* §10 occurrence-date helper: defined below the emitters; forward-
  * declared because target builds use -std=gnu23 (implicit decls are
@@ -37,6 +38,18 @@ static const char *ring_date_of(const char *alm);
 static const char *TAG = "alarm";
 
 /* ---- date helpers (fixed home-TZ offset; no DST) --------------------- */
+
+/* Switch-gated alarm helper: an alarm whose armed opts record carries
+ * ALARM_OPT_SWITCH rings only while the hard toggle reads ON. Switch
+ * off at fire time skips the minute WITHOUT consuming last_fired —
+ * the alarm re-fires at its next matching day/time once switched on. */
+static bool alarm_switch_gates(const clock_alarm_t *a)
+{
+    alarm_opts_t o;
+    return alarm_opts_load(a->id, &o) &&
+           (o.flags & ALARM_OPT_SWITCH) &&
+           !sensor_hal_alarm_switch();
+}
 
 /* tm_wday: 0=Sunday. Clock alarm days: bit0=Mon .. bit6=Sun. */
 static uint8_t day_bit_from_wday(int wday)
@@ -138,6 +151,11 @@ static void schedule_tick(void)
          * date <= last_fired" — lexicographic ISO date compare is
          * chronological. */
         if (a->last_fired_date[0] && strcmp(today, a->last_fired_date) <= 0) {
+            continue;
+        }
+        /* Hard-toggle interlock: skip the whole minute while OFF (no
+         * ring, no last_fired) — re-fires at the next match when ON. */
+        if (alarm_switch_gates(a)) {
             continue;
         }
         bool fire = false;
@@ -920,6 +938,11 @@ uint32_t alarm_engine_next_ts(void)
         }
         if (a->last_fired_date[0] && strcmp(today, a->last_fired_date) <= 0) {
             continue;   // suppressed today
+        }
+        /* Switch OFF: a gated alarm must not be advertised (it would
+         * never ring) — invisible in next_ts until switched on. */
+        if (alarm_switch_gates(a)) {
+            continue;
         }
         uint32_t candidate = 0;   /* UTC epoch of the next firing */
         if (a->kind == CLOCK_ALARM_ONCE) {

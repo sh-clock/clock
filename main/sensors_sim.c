@@ -316,6 +316,21 @@ static void sim_gps(clock_sensors_t *sn)
     sn->gps_connected = true;
 }
 
+/* -------- hard alarm toggle (S34) ---------------------------------------
+ * Sim of the SPST on SENSOR_HAL_ALARM_SW: default ON so plain builds
+ * behave exactly like before; the harness flips it via the setter. */
+static bool s_alarm_sw = true;
+
+bool sensor_hal_alarm_switch(void)
+{
+    return s_alarm_sw;
+}
+
+void sensor_sim_alarm_switch_set(bool on)
+{
+    s_alarm_sw = on;
+}
+
 /* -------- sensor_hal API (sim implementation) ------------------------ */
 
 /* Hard alarm switch (session 34): a harness-controllable static, default

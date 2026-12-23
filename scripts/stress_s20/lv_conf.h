@@ -19,10 +19,13 @@
  *                            p4:4434). No more unbounded glibc malloc
  *                            on host: a page that OOMs the 64 KB pool
  *                            here would OOM identically on target.
- *   LV_MEM_SIZE 65536      <- CONFIG_LV_MEM_SIZE=65536 (Builtin Malloc
- *                            Settings; s3hw:4015, p4:4412) — the TLSF
- *                            pool is a 64 KB array, mirroring the
- *                            target pool byte-for-byte.
+ *   LV_MEM_SIZE 77824      <- CONFIG_LV_MEM_SIZE=77824 (Builtin Malloc
+ *                            Settings; s3hw:4013, p4:4410) — the TLSF
+ *                            pool mirrors the target pool byte-for-byte.
+ *                            S34 bump 64K->76K: the HW-switch settings
+ *                            row's ~1.3 KB dropped biggest_free below
+ *                            the wallpaper transform's 4800 B need
+ *                            (the S29 SEGV class, caught by the suite).
  *
  * Display-level note (why 16 is the right mirror): the s3hw SPI panel
  * path renders RGB565 (main/private/display_s3.inc: RGB565 draw
@@ -40,7 +43,7 @@
  * implementation, never pixel values or heap layout. */
 #pragma once
 #define LV_COLOR_DEPTH 16
-#define LV_MEM_SIZE 65536
+#define LV_MEM_SIZE 77824
 #define LV_FONT_MONTSERRAT_14 1
 #define LV_FONT_MONTSERRAT_20 1
 #define LV_FONT_MONTSERRAT_28 1

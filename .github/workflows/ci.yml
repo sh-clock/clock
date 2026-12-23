@@ -124,13 +124,17 @@ jobs:
   #   bus_proto frame layout, net row-ingest chain, ws engine + P4
   #   hop (remote control), §8.5 setup channel, sensor-history store,
   #   OTA Ed25519 + streaming/epoch rules.
-  # stress_s20 is deliberately NOT here: at s31 HEAD the `dropouts`
-  # scenario is red (gt911 swipe asserts 2/18, the session-30b open
-  # product defect, main/) — wire it in once that lands. Runtime is no
-  # blocker: plain build + full 9-scenario run measured at ~2 min.
+  # stress_s20 full-suite gate (session 34): the s31 `dropouts`
+  # blocker landed in 796dd7e (backdrop-not-scrollable fix, 18/18), so
+  # the 9-scenario suite is wired below: build.sh (self-contained on a
+  # clean CI checkout — no managed_components there, so the pinned
+  # upstream LVGL v9.6.0 tarball fallback with sha256 verify kicks in),
+  # then run_all.sh, then a parsed gate. S31 measured ~66s build +
+  # ~41s run locally; job timeout raised 15 -> 25 min for the slower
+  # hosted-runner headroom.
   host-protocol:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -160,3 +164,49 @@ jobs:
         run: bash scripts/ota_selftest.sh
       - name: OTA stream/epoch selftest (real bus_proto.c OTA gates + key rotation)
         run: bash scripts/ota_stream_selftest.sh
+      # ---- stress_s20 full-suite gate (session 34) ------------------
+      # Scenarios: timeline ramp dropouts longrun staticwake nightalarm
+      # historyday historywarm historysparse (158 asserts at s34 HEAD).
+      - name: Stress build (real app sources + pinned LVGL v9.6.0)
+        run: bash scripts/stress_s20/build.sh
+      - name: Stress run (9 scenarios, plain build)
+        run: |
+          mkdir -p ci-out/stress20
+          set -o pipefail
+          bash scripts/stress_s20/run_all.sh \
+            /tmp/stress20/build/stress_s20 ci-out/stress20 plain \
+            | tee ci-out/stress20/summary.txt
+      # Parsed gate, not just exit codes: (1) run_all's own summary
+      # must read "scenarios failed: 0 / 9"; (2) every EVT ASSERT line
+      # in every run log must be ok=1 — the grep is field-anchored
+      # (^EVT ASSERT name=<token> ok=0) because a PASSING assert
+      # (historyday's hst_c_degraded) legitimately carries
+      # "storage_ok=0" inside its detail= text, and a loose substring
+      # grep would false-fail a green suite; (3) vacuous-green guard:
+      # the EVT SUMMARY asserts= total summed over all logs must be
+      # > 150.
+      - name: Stress gate (0 failed scenarios, 0 red assert lines, total asserts over 150)
+        run: |
+          cd ci-out/stress20
+          sf=$(sed -n 's/^scenarios failed: \([0-9]*\) \/ 9$/\1/p' summary.txt)
+          if [ -z "$sf" ]; then
+            echo "FATAL: no 'scenarios failed' summary line in summary.txt"
+            exit 1
+          fi
+          red=$(grep -hE '^EVT ASSERT name=[^ ]+ ok=0' run_plain_*.log | wc -l)
+          tot=$(awk '/^EVT SUMMARY asserts=/{sub(/^EVT SUMMARY asserts=/,"",$0); sub(/ .*/,"",$0); t+=$0} END{print t+0}' run_plain_*.log)
+          echo "gate: scenarios_failed=$sf red_assert_lines=$red total_asserts=$tot (want 0 / 0 / >150)"
+          [ "$sf" -eq 0 ] || { echo "gate FAIL: $sf scenario(s) failed"; exit 1; }
+          [ "$red" -eq 0 ] || { echo "gate FAIL: $red ok=0 assert line(s)"; exit 1; }
+          [ "$tot" -gt 150 ] || { echo "gate FAIL: only $tot total asserts (<= 150; vacuous run?)"; exit 1; }
+          echo "gate PASS: 9/9 scenarios, $tot asserts, all ok=1"
+      # Logs only (~100 KB): the PPM captures stay under /tmp/stress20
+      # on the runner and are deliberately NOT uploaded (artifact
+      # bloat — 10+ MB per scenario).
+      - name: Upload stress logs (logs only, no PPM captures)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress20-logs
+          path: ci-out/stress20
+          retention-days: 7
