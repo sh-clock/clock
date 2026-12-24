@@ -372,8 +372,15 @@ static void hardsw_tick(void)
     }
     if (strcmp(g_hardsw.alm, linked->id) != 0) {
         /* Link changed (different alarm now carries the flag): reset
-         * the schedule so the first re-fire is a full period out. */
-        snprintf(g_hardsw.alm, sizeof(g_hardsw.alm), "%s", linked->id);
+         * the schedule so the first re-fire is a full period out.
+         * alm[48] vs id[53]: truncation can't happen for a REAL row id
+         * ("alm:"+uuid4 = 44 chars); clamp like the snooze path. */
+        size_t aln = strlen(linked->id);
+        if (aln >= sizeof(g_hardsw.alm)) {
+            aln = sizeof(g_hardsw.alm) - 1;
+        }
+        memcpy(g_hardsw.alm, linked->id, aln);
+        g_hardsw.alm[aln] = '\0';
         g_hardsw.next_ts = 0;
         s_hardsw_last_ring = 0;
         ESP_LOGI(TAG, "hard switch linked to %s", linked->id);

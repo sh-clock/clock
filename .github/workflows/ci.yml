@@ -171,7 +171,7 @@ jobs:
             /tmp/stress20/build/stress_s20 ci-out/stress20 plain \
             | tee ci-out/stress20/summary.txt
       # Parsed gate, not just exit codes: (1) run_all's own summary
-      # must read "scenarios failed: 0 / 9"; (2) every EVT ASSERT line
+      # must read "scenarios failed: 0 / 11"; (2) every EVT ASSERT line
       # in every run log must be ok=1 — the grep is field-anchored
       # (^EVT ASSERT name=<token> ok=0) because a PASSING assert
       # (historyday's hst_c_degraded) legitimately carries
@@ -182,7 +182,7 @@ jobs:
       - name: Stress gate (0 failed scenarios, 0 red assert lines, total asserts over 150)
         run: |
           cd ci-out/stress20
-          sf=$(sed -n 's/^scenarios failed: \([0-9]*\) \/ 9$/\1/p' summary.txt)
+          sf=$(sed -n 's/^scenarios failed: \([0-9]*\) \/ 11$/\1/p' summary.txt)
           if [ -z "$sf" ]; then
             echo "FATAL: no 'scenarios failed' summary line in summary.txt"
             exit 1
