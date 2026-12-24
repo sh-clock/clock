@@ -187,6 +187,24 @@ void power_modes_set(clock_mode_t m)
     g_mode = m;
 }
 
+/* wake_word.c route deps (host: fixed answers, routing is NOT the
+ * visual harness's subject) */
+static bool s_night;
+bool power_modes_in_night_window(void) { return s_night; }
+void power_modes_voice_hold(bool on) { (void)on; }
+void harness_set_night(bool night) { s_night = night; }
+const char *clock_mode_name(clock_mode_t m)
+{
+    switch (m) {
+    case CLOCK_MODE_ACTIVE: return "ACTIVE";
+    case CLOCK_MODE_DAY_IDLE: return "DAY_IDLE";
+    case CLOCK_MODE_NIGHT_STANDBY: return "NIGHT_STANDBY";
+    case CLOCK_MODE_NIGHT_SLEEP: return "NIGHT_SLEEP";
+    case CLOCK_MODE_ALARM: return "ALARM";
+    default: return "?";
+    }
+}
+
 /* ---- pps time ---- */
 
 static time_t g_epoch;

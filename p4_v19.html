@@ -1,0 +1,1766 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP32-P4+C61 Bedside Clock — Wiring · Simulation · Feasibility</title>
+<!-- v19: INMP441 WAKE-WORD MIC on IO11/12/13 (I2S1 RX, 16 kHz, 32-bit left) — 'clock on'/'clock off' night control. v18: HARD ALARM TOGGLE — SPST to GND on IO1 (ALM_SW, pull-up, closed=ON): while ON, the
+     ALARM_OPT_HARDSW-linked alarm re-fires every hardsw_period_min (5..120 min, default 20,
+     settings slider) in addition to its schedule. v19: S3 TESTER RETIRED (deck destroyed — project is P4-only; archive branch s3-legacy-archived).
+     v17: TPS62827 TRUTH PASS — the LD6003 feed is a TI TPS62827 step-down BUCK module with
+     an EN pin (NOT an LDO, NOT AMS1117): 4 A max, Vin 2.4–5.5 V, Vout adj 0.6–4 V (module =
+     fixed 3.3 V), 2.2 MHz switching, EN (VIH ≥1.0 V, VIL ≤0.4 V, do-not-leave-floating,
+     EN low = shutdown ~0.5 µA) — TI BOM: 4.7 µF in + ≥22 µF out + 470 nH (C9 4.7 µF NEW +
+     C10 100 µF out exceeds it). PIN MAP FULLY REALIGNED TO THE FIRMWARE MAP (sensor_hal.h):
+     IO16 I2C0_SDA · IO17 I2C0_SCL · IO18/IO19 UART3 LD6003 · IO7 = LD6003_EN = TPS62827 EN ·
+     IO8 = VEML7700_INT (optional, LP wake-on-light) · IO21 = LD2450 MOSFET ONLY (NOT both
+     radars — the TPS62827 EN is the second switch) · IO26 = DSI backlight PWM (LEDC 5 kHz,
+     not I2C 0x45) · WS2812 = IO10 on P4 · I2C bus = SSD1306 0x3C · SCD30 0x61 · VEML7700
+     0x10 · GT911 0x5D (via DSI ribbon, polled). CAP MATH CORRECTED TO PARALLEL: caps on the
+     same rail ADD (C1 ∥ C8 ∥ ceramics = 2.1 mF ⇒ ΔV = 0.5·0.001/0.0021 ≈ 0.24 V) — the old
+     series example (0.0011) was WRONG. Divergence footnote REMOVED (map == firmware map).
+     C61 story marked RETIRED (standalone protocol client, UART RPC IO14/15) — geometry kept.
+     v16: CAP INVENTORY CORRECTED — the real stock is
+     1×1000µF/16V + 40×100µF + 8×100nF + ~3×4.7µF ceramic. Decoupling RE-VALUED on that stock
+     (C1 stays the 1000µF rail-head reservoir — the most valuable spot; C2/C3/C7/C8 = 100µF from
+     the 40-pack; C4/C5 = 100nF HF partners; 4.7µF ceramics held as audio DAC/mod-rail bulk
+     where a 10µF was once specced); the drawn cap positions/legs/taps and ALL wiring are
+     UNCHANGED — only values/notes re-valued. Also: feasibility D2 now reflects the landed
+     project state (glTF wallpaper renders since S29; X25519 setup channel implemented+tested
+     34/34; OTA Ed25519 implemented + host-proven). v15: THE LP DOMAIN ANSWERED (callout ⑩ +
+     feasibility F1) — the LP core CAN run the night comms: LP UART/I2C route to ANY VDD_LP
+     GPIO (GPIO0-15) via the LP GPIO Matrix; this board exposes only IO3-6 · 9 · 10 · 11 on
+     J3; payoff ≈ 2-3 mA of a ~60 mA night floor ⇒ OPTION, NOT wired. v14: the DSI panel is
+     the Waveshare 4.3-DSI-TOUCH-A (ST7701S · GT911 · 480×800 · MIPI 2-lane · 500 cd/m² ·
+     5V supply ≥200 mA / 4.75–5.25 V). J1 wiring unchanged from v13; power budget tightens:
+     envelope 1726 mA ⇒ 5V/2A brick viable again (86%), 3A optional (58%). -->
+<style>
+:root{
+  --bg:#0a0f1a; --bg2:#0e1524; --panel:#111a2e; --panel2:#0c1322;
+  --line:#1e2a44; --line2:#28365a;
+  --txt:#dbe4f5; --txt2:#8fa0c0; --txt3:#7e93bd;
+  --acc:#22d3ee; --acc2:#0ea5b7;
+  --ok:#34d399; --warn:#fbbf24; --bad:#f87171;
+  --paper:#f7f9fc; --ink:#1b2434;
+  --c5v:#d92b2b; --c33:#e8890c; --cgnd:#334155;
+  --cspi:#15803d; --ci2c:#0e7490; --ci2s:#6d28d9; --cuart:#92400e; --cmisc:#be185d; --cctl:#475569;
+  font-size:15px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--txt);font-family:"Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",Arial,sans-serif;overflow:hidden;display:flex;flex-direction:column}
+.mono{font-family:ui-monospace,"Cascadia Mono",Consolas,"Roboto Mono",Menlo,monospace}
+
+/* ============ HEADER ============ */
+header{padding:10px 18px 8px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:14px;flex-wrap:wrap;background:linear-gradient(180deg,#0d1424,#0a0f1a)}
+header h1{font-size:1.06rem;font-weight:700;letter-spacing:.2px;white-space:nowrap}
+header h1 em{color:var(--acc);font-style:normal}
+header .sub{color:var(--txt3);font-size:.78rem;margin-top:2px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}
+.chip{font-size:.68rem;padding:3px 9px;border-radius:99px;border:1px solid var(--line2);color:var(--txt2);background:var(--panel2);white-space:nowrap}
+.chip b{color:var(--txt);font-weight:600}
+
+/* ============ TABS ============ */
+nav.tabs{display:flex;gap:4px;padding:8px 14px 0;border-bottom:1px solid var(--line);background:var(--bg)}
+nav.tabs button{appearance:none;border:1px solid var(--line);border-bottom:none;background:var(--panel2);color:var(--txt2);font-size:.82rem;font-weight:600;padding:8px 18px;border-radius:9px 9px 0 0;cursor:pointer;letter-spacing:.4px;transition:.15s}
+nav.tabs button:hover{color:var(--txt);background:var(--panel)}
+nav.tabs button.on{background:var(--panel);color:var(--acc);border-color:var(--line2);box-shadow:inset 0 2px 0 var(--acc)}
+nav.tabs button .bdg{font-size:.62rem;color:var(--txt3);font-weight:400;margin-left:6px}
+
+/* ============ VIEWS ============ */
+main{flex:1;min-height:0;position:relative}
+section.view{position:absolute;inset:0;display:none;overflow:hidden}
+section.view.on{display:block}
+#view-wiring.on,#view-pinmap.on,#view-sim.on,#view-feas.on{display:flex;flex-direction:column}
+
+/* ---- wiring stage ---- */
+#stage{flex:1;position:relative;background:#0c1017;overflow:hidden;cursor:grab;touch-action:none}
+#stage.dragging{cursor:grabbing}
+#sch{width:100%;height:100%;display:block;background:var(--paper)}
+.toolbar{position:absolute;top:12px;left:12px;display:flex;gap:6px;align-items:center;background:rgba(13,19,32,.92);border:1px solid var(--line2);border-radius:10px;padding:6px 8px;z-index:5;box-shadow:0 4px 18px rgba(0,0,0,.4)}
+.toolbar button{appearance:none;border:1px solid var(--line2);background:var(--panel);color:var(--txt);width:34px;height:30px;border-radius:7px;cursor:pointer;font-size:1rem;line-height:1;font-weight:700}
+.toolbar button:hover{border-color:var(--acc);color:var(--acc)}
+.toolbar .zl{min-width:56px;text-align:center;font-size:.78rem;color:var(--acc);font-weight:700;padding:0 6px}
+.toolbar .hint{font-size:.68rem;color:var(--txt3);padding:0 8px;border-left:1px solid var(--line2);margin-left:4px;max-width:210px;line-height:1.35}
+/* ---- sensor view toggle (CURRENT vs PLANNED) ---- */
+#svbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 14px;background:var(--bg2);border-bottom:1px solid var(--line);flex:none}
+#svbar .svt{font-size:.66rem;font-weight:800;letter-spacing:.8px;color:var(--txt3)}
+#svbar button{appearance:none;border:1px solid var(--line2);background:var(--panel2);color:var(--txt2);font-size:.76rem;font-weight:700;padding:6px 14px;border-radius:99px;cursor:pointer;transition:.15s;letter-spacing:.3px}
+#svbar button:hover{color:var(--txt);border-color:var(--acc)}
+#svbar button.on{background:var(--acc);color:#04121d;border-color:var(--acc);box-shadow:0 2px 14px rgba(34,211,238,.3)}
+#svbar .svd{font-size:.7rem;color:var(--txt2);margin-left:auto;text-align:right}
+#pmbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 14px;background:var(--bg2);border-bottom:1px solid var(--line);flex:none}
+#pmbar .svt{font-size:.66rem;font-weight:800;letter-spacing:.8px;color:var(--txt3)}
+#pmbar button{appearance:none;border:1px solid var(--line2);background:var(--panel2);color:var(--txt2);font-size:.76rem;font-weight:700;padding:6px 14px;border-radius:99px;cursor:pointer;transition:.15s;letter-spacing:.3px}
+#pmbar button:hover{color:var(--txt);border-color:var(--acc)}
+#pmbar button.on{background:var(--acc);color:#04121d;border-color:var(--acc);box-shadow:0 2px 14px rgba(34,211,238,.3)}
+#pmbar .svd{font-size:.7rem;color:var(--txt2);margin-left:auto;text-align:right}
+#hud{position:absolute;bottom:10px;right:12px;background:rgba(13,19,32,.94);border:1px solid var(--line2);border-radius:9px;padding:7px 12px;font-size:.74rem;color:var(--txt2);z-index:5;max-width:340px;line-height:1.45;pointer-events:none;opacity:0;transition:.12s}
+#hud.on{opacity:1}
+#hud b{color:var(--acc)}
+#legend{position:absolute;top:64px;right:12px;background:rgba(13,19,32,.93);border:1px solid var(--line2);border-radius:10px;padding:8px 11px;z-index:5;font-size:.7rem;color:var(--txt2);max-width:330px}
+#legend.closed .row,#legend.closed .lt{display:none}
+#legend .lt{cursor:pointer;user-select:none}
+#legend.closed .lt::after{content:" ▸"} #legend:not(.closed) .lt::after{content:" ▾"}
+#legend .lt{color:var(--txt);font-weight:700;font-size:.72rem;margin-bottom:5px;letter-spacing:.5px}
+#legend .row{display:flex;align-items:center;gap:7px;margin:2.5px 0}
+#legend .sw{width:22px;height:0;border-top:3px solid;border-radius:2px;flex:none}
+#legend .lb{white-space:nowrap}
+
+/* ---- generic scroll views ---- */
+.scroll{flex:1;overflow:auto;padding:16px 18px 30px}
+.scroll::-webkit-scrollbar{width:10px;height:10px}
+.scroll::-webkit-scrollbar-thumb{background:var(--line2);border-radius:6px}
+.scroll::-webkit-scrollbar-track{background:transparent}
+
+/* ---- pin map ---- */
+.pm-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;max-width:1500px}
+@media(max-width:1000px){.pm-grid{grid-template-columns:1fr}}
+table.pmt{width:100%;border-collapse:collapse;font-size:.76rem;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+table.pmt caption{caption-side:top;text-align:left;padding:9px 12px 7px;font-weight:700;color:var(--acc);font-size:.82rem;letter-spacing:.4px;background:var(--panel2);border-bottom:1px solid var(--line)}
+table.pmt th{background:var(--panel2);color:var(--txt2);text-align:left;padding:6px 10px;font-size:.68rem;text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid var(--line)}
+table.pmt td{padding:5.5px 10px;border-bottom:1px solid #16223c;color:var(--txt);vertical-align:top}
+table.pmt tr:last-child td{border-bottom:none}
+table.pmt td.pin{font-weight:700;white-space:nowrap;color:#fff}
+table.pmt td .netchip{display:inline-block;font-size:.66rem;font-weight:700;padding:1px 8px;border-radius:99px;color:#fff;white-space:nowrap}
+table.pmt td .note{color:var(--txt3);font-size:.68rem;display:block;margin-top:1px}
+.tagchip{display:inline-block;font-size:.62rem;font-weight:700;padding:1px 7px;border-radius:4px;letter-spacing:.3px;white-space:nowrap}
+.netchip.p2{margin-left:5px;border:1px dashed #4a6494}
+span.tagchip+span.tagchip{margin-left:5px}
+.note.p2n{color:var(--acc);margin-top:2px}
+.tagp2{opacity:.55}
+.t-ok{background:#052e1a;color:var(--ok)} .t-spare{background:#1c2740;color:#c9d7f2;border:1px dashed #38507e}
+.t-strap{background:#332303;color:var(--warn)} .t-psram{background:#3a0d0d;color:var(--bad)}
+.t-usb{background:#0b2b33;color:#38bdf8} .t-uart0{background:#241a10;color:#d9a066}
+.t-rgb{background:#2a1440;color:#c084fc} .t-pwr{background:#0e2a33;color:var(--acc)}
+.t-sd{background:#123a3f;color:#5eead4} .t-c61{background:#1e1b4b;color:#a5b4fc}
+
+/* ---- sim ---- */
+.sim-wrap{display:grid;grid-template-columns:minmax(300px,380px) minmax(280px,1fr) minmax(300px,380px);gap:12px;max-width:1750px;margin:0 auto}
+@media(max-width:1250px){.sim-wrap{grid-template-columns:1fr 1fr}}
+@media(max-width:800px){.sim-wrap{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.card h3{font-size:.7rem;color:var(--txt3);text-transform:uppercase;letter-spacing:.7px;margin-bottom:9px;font-weight:700}
+.card h3 .dot{display:inline-block;width:7px;height:7px;border-radius:99px;background:var(--acc);margin-right:6px}
+.clockface{font-size:2rem;font-weight:800;letter-spacing:1px;color:#fff;font-family:ui-monospace,Consolas,monospace}
+.clockface.sync{color:var(--ok)} .clockface.nosync{color:var(--warn)}
+.dateface{font-size:.78rem;color:var(--txt2);margin-top:1px}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:3.5px 0;font-size:.78rem;border-bottom:1px dashed #16223c}
+.kv:last-child{border-bottom:none}
+.kv .k{color:var(--txt2)} .kv .v{color:var(--txt);font-weight:600;text-align:right}
+.kv .v.acc{color:var(--acc)} .kv .v.ok{color:var(--ok)} .kv .v.warn{color:var(--warn)}
+.btnrow{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+button.act{appearance:none;border:1px solid var(--line2);background:var(--panel2);color:var(--txt);font-size:.74rem;font-weight:600;padding:6px 11px;border-radius:8px;cursor:pointer;transition:.13s}
+button.act:hover{border-color:var(--acc);color:var(--acc)}
+button.act.primary{background:#08303a;border-color:#0e5566;color:var(--acc)}
+button.act.danger{background:#3a1010;border-color:#6e2020;color:#fda4a4}
+button.act.on{background:#0e3a2a;border-color:#1a7a54;color:var(--ok)}
+.statebox{border-radius:11px;padding:11px 13px;border:1px solid;position:relative;overflow:hidden}
+.statebox .sn{font-size:1.28rem;font-weight:800;letter-spacing:.5px}
+.statebox .sd{font-size:.72rem;opacity:.85;margin-top:3px;line-height:1.4}
+.statebox .since{font-size:.64rem;opacity:.6;margin-top:6px}
+.pwr{margin-top:10px}
+.pwrbar{height:26px;border-radius:8px;background:#0a1120;border:1px solid var(--line2);overflow:hidden;position:relative}
+.pwrfill{height:100%;width:0%;background:linear-gradient(90deg,#0d9488,#22d3ee);transition:width .25s;border-radius:7px 0 0 7px}
+.pwrpeak{position:absolute;top:0;bottom:0;width:2px;background:var(--warn);left:0;opacity:.9}
+.pwrmark{position:absolute;top:0;bottom:0;width:0;border-left:2px dashed #ffffff44;left:100%}
+.pwr .num{display:flex;justify-content:space-between;font-size:.72rem;margin-top:5px;color:var(--txt2)}
+.pwr .num b{color:var(--acc);font-size:.95rem}
+.lamps{display:grid;grid-template-columns:1fr 1fr;gap:5px}
+.lamp{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);font-size:.72rem}
+.lamp .led{width:9px;height:9px;border-radius:99px;background:#253048;flex:none;transition:.15s;box-shadow:0 0 0 0 transparent}
+.lamp.on .led{background:var(--ok);box-shadow:0 0 8px 1px rgba(52,211,153,.55)}
+.lamp.on{border-color:#155040}
+.lamp .nm{color:var(--txt);font-weight:600}
+.lamp .ma{margin-left:auto;color:var(--txt3);font-size:.66rem}
+.logbox{height:238px;overflow:auto;background:#0a0f1c;border:1px solid var(--line);border-radius:9px;padding:8px 10px;font-size:.7rem;font-family:ui-monospace,Consolas,monospace;line-height:1.55}
+.logbox .le{display:flex;gap:8px}
+.logbox .lt{color:var(--txt3);flex:none;width:56px}
+.logbox .le.evt{color:#9db4dd} .logbox .le.tr{color:var(--acc)} .logbox .le.al{color:var(--bad)} .logbox .le.ok{color:var(--ok)} .logbox .le.warn{color:var(--warn)}
+.diagbox{background:#0a0f1c;border:1px solid var(--line);border-radius:9px;padding:6px}
+.nvstable{font-size:.66rem;font-family:ui-monospace,monospace;color:var(--txt2)}
+.nvstable .nvrow{display:flex;gap:8px;padding:2px 4px;border-bottom:1px dashed #141d33}
+.nvstable .nvrow:last-child{border:none}
+.nvstable .nvrow.hl{color:var(--warn)}
+.timeline{margin-top:8px}
+.tlbar{display:flex;height:14px;border-radius:7px;overflow:hidden;border:1px solid var(--line2)}
+.tlseg{height:100%}
+.tlaxis{display:flex;justify-content:space-between;font-size:.62rem;color:var(--txt3);margin-top:3px}
+input[type=range]{width:100%;accent-color:var(--acc)}
+.field{display:flex;align-items:center;gap:8px;margin:6px 0;font-size:.74rem;color:var(--txt2)}
+.field input[type=time]{background:var(--panel2);border:1px solid var(--line2);color:var(--txt);border-radius:7px;padding:4px 8px;font-family:inherit}
+.field .fv{margin-left:auto;color:var(--txt);font-weight:700}
+select.sel{background:var(--panel2);border:1px solid var(--line2);color:var(--txt);border-radius:7px;padding:4px 8px;font-size:.74rem}
+
+/* ---- feasibility ---- */
+.verdict{display:flex;align-items:center;gap:14px;background:linear-gradient(90deg,#052e1a,#0b3a2a);border:1px solid #1a7a54;border-radius:13px;padding:14px 18px;margin-bottom:14px;max-width:1100px}
+.verdict .vi{font-size:2rem}
+.verdict h2{font-size:1.02rem;color:#a7f3d0}
+.verdict p{font-size:.76rem;color:#6ee7b7;opacity:.8;margin-top:2px}
+.fgroup{max-width:1100px;margin-bottom:18px}
+.fgroup>h3{font-size:.8rem;color:var(--acc);letter-spacing:.6px;text-transform:uppercase;margin:14px 0 8px;border-bottom:1px solid var(--line);padding-bottom:5px}
+.fcard{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:11px 14px;margin-bottom:9px;position:relative}
+.fcard.pass{border-left:4px solid var(--ok)}
+.fcard.warn{border-left:4px solid var(--warn)}
+.fcard.fail{border-left:4px solid var(--bad)}
+.fcard h4{font-size:.84rem;color:var(--txt);display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.st{font-size:.6rem;font-weight:800;padding:2px 9px;border-radius:99px;letter-spacing:.6px}
+.st.pass{background:#052e1a;color:var(--ok)} .st.warn{background:#332303;color:var(--warn)} .st.fail{background:#3a0d0d;color:var(--bad)}
+.fcard .fm{font-size:.74rem;color:var(--txt2);margin-top:6px;line-height:1.55}
+.fcard .fm .m{color:var(--txt);font-family:ui-monospace,monospace;font-size:.72rem}
+.fcard .fix{font-size:.72rem;color:#7dd3fc;margin-top:6px;padding-top:6px;border-top:1px dashed #1c2c4a;line-height:1.5}
+.fcard .fix::before{content:"→ ";color:var(--acc)}
+table.ft{width:100%;border-collapse:collapse;font-size:.72rem;margin-top:8px}
+table.ft td,table.ft th{padding:4px 8px;border-bottom:1px solid #16223c;text-align:left}
+table.ft th{color:var(--txt3);font-size:.64rem;text-transform:uppercase;letter-spacing:.4px}
+table.ft td.m{font-family:ui-monospace,monospace}
+table.ft tr:last-child td{border-bottom:none}
+.leadnote{font-size:.7rem;color:var(--txt3);margin-top:4px;line-height:1.5}
+
+footer{border-top:1px solid var(--line);padding:6px 18px;font-size:.72rem;color:var(--txt2);display:flex;gap:16px;flex-wrap:wrap;background:var(--bg2)}
+footer span b{color:var(--txt2)}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>ESP32-P4+C61 <em>Bedside Alarm Clock</em> — Wiring · Simulation · Feasibility</h1>
+   <div class="sub">WT9932P4C61-TINY (ESP32-P4 400 MHz + ESP32-C61 WiFi6/BLE5) · powered at J4-1 5V — the CUT USB-A cable IS the 5V/GND rails · onboard DCDC (2 A) owns 3V3 · 4.3" MIPI DSI screen @ J1 (Waveshare 4.3-DSI-TOUCH-A: ST7701S · GT911 touch · 480×800 · backlight PWM IO26 LEDC 5 kHz) · SSD1306 + SCD30 + VEML7700 + GT911 (I2C IO16/17) · internal microSD (SDMMC) · MAX98357 · WS2812B (IO10 direct data — no shifter) · LD2450 radar (MOSFET IO21) + LD6003 radar (UART3 IO18/19 · TI TPS62827 buck 3V3 with EN = IO7 LD6003_EN) · GPS AN3126 + 1PPS/MCPWM · joystick/C61 story RETIRED — the C61 is a standalone protocol client over UART RPC IO14/15</div>
+  </div>
+  <div class="chips">
+    <span class="chip">Power: <b>5V/2A brick (viable again — 4.3" panel; 5V/3A = optional margin) → CUT USB-A cable → +5V rail → J4-1 5V IN → onboard DCDC (2 A) → 3V3</b></span>
+    <span class="chip">v19 — <b>INMP441 wake-word mic added on IO11/12/13 (I2S1 RX · 16 kHz · 32-bit left; IO12/13 replace the old C61-handshake story — the C61 link is UART RPC IO14/15 only) · S3 TESTER RETIRED: deck destroyed, project is P4-ONLY</b> (archive: s3-legacy-archived branch) · v18 <b>hard alarm toggle: SPST to GND on IO1 (ALM_SW, pull-up, closed=ON)</b> — while ON, the HARDSW-linked alarm re-fires every hardsw_period_min (5..120 min, default 20) · v17 <b>TPS62827 truth pass + full pin-map realignment (map == firmware map sensor_hal.h)</b>: LD6003 feed = TI TPS62827 buck w/ EN (NOT an LDO) · IO16/17 I2C · IO18/19 UART3 · IO7 = TPS62827_EN · IO8 = VEML7700_INT · IO21 = LD2450-only MOSFET · IO26 = BL PWM · cap math corrected to PARALLEL · v16 <b>cap inventory corrected</b> (1×1000µF + 40×100µF + 8×100nF + ~3×4.7µF — the 1000µF bulk-buy never happened; decoupling re-valued, wiring UNCHANGED) · v15 <b>LP domain answered (⑩ · F1): the LP core CAN run the night comms — wiring UNCHANGED</b> · v14 <b>panel identified: Waveshare 4.3-DSI-TOUCH-A</b> (ST7701S · GT911 0x5D · 480×800 · MIPI 2-lane · 500 cd/m² · 5V supply ≥200 mA, spec 4.75–5.25 V) · backlight PWM on IO26 (LEDC 5 kHz — was I2C 0x45) · J1 wiring unchanged from v13 · WAKE button on IO3 · pin-outs audited 1:1 vs <b>User Guide V1.0</b> (54/54 + ESP32-P4 datasheet cross-check) · LD6003 = BASE module · DHT22 never fitted</span>
+    <span class="chip">2 switches = <b>LD2450 MOSFET (IO21) + LD6003 EN (IO7 = TPS62827 EN)</b> · internal microSD supersedes the socket</span>
+  </div>
+</header>
+<nav class="tabs" id="tabs">
+  <button data-v="wiring" class="on">WIRING DIAGRAM</button>
+  <button data-v="pinmap">PIN MAP</button>
+  <button data-v="sim">SIMULATION</button>
+  <button data-v="feas">FEASIBILITY CHECK</button>
+</nav>
+<main>
+  <section class="view on" id="view-wiring">
+    <div id="stage">
+      <svg id="sch" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet"></svg>
+      <div class="toolbar">
+        <button id="zin" title="Zoom in (+)">+</button>
+        <button id="zout" title="Zoom out (−)">−</button>
+        <button id="zfit" title="Fit whole diagram (0)" style="width:auto;padding:0 10px">FIT</button>
+        <span class="zl mono" id="zlvl">—</span>
+        <span class="hint">wheel = zoom · drag = pan · pinch = zoom · dbl-click = zoom in</span>
+      </div>
+      <div id="legend"></div>
+      <div id="hud"></div>
+    </div>
+  </section>
+  <section class="view" id="view-pinmap">
+    <div class="scroll" id="pinmapBody"></div>
+</section>
+  <section class="view" id="view-sim"><div class="scroll" id="simBody"></div></section>
+  <section class="view" id="view-feas"><div class="scroll" id="feasBody"></div></section>
+</main>
+<footer>
+  <span>Pin order follows the <b>WT9932P4C61-TINY User Guide V1.0 (2026-5-24) §2.5</b> J3/J4 tables — audited 1:1 against the wiki (board_features, 2026-09-22) · <b>verify against your board's silkscreen</b> before wiring.</span>
+  <span>IO39–48 = the SDMMC1 pad bank on the <b>software-switchable LDO_VO4 rail</b> — locked to 3.3 V here (never SD-HS 1.8 V: IO45/46 carry the GPS UART2) · IO34–38 = strapping (latched at reset, freed after) · <b>IO7 = LD6003_EN = TPS62827 EN (VIH ≥1.0 V, VIL ≤0.4 V — never leave floating; EN low = shutdown ~0.5 µA) · IO8 = VEML7700_INT (optional light-sensor interrupt, tie low if unused)</b> — the v16 "IO7/IO8 = J1 DSI FPC I2C (GT911 + backlight MCU)" story was legacy: GT911 rides the DSI ribbon at 0x5D on IO16/17, polled, no INT; backlight = PWM on IO26 (LEDC 5 kHz) · DSI lanes = dedicated pads, zero GPIOs.</span>
+  <span>LP domain (callout ⑩ · F1): GPIO0-15 = VDD_LP — header pins IO3-6 · 9 · 10 · 11 only; LP UART/I2C route via the LP GPIO Matrix; the offload is an option, not wired. IO8 (VEML7700_INT) is the documented wake-on-light LP input in the firmware map.</span>
+  <span>Onboard RGB LED: <b>IO51</b> (not on headers) · WS2812 strip data runs DIRECT from <b>IO10</b> (the P4 WS_DIN pin in sensor_hal.h — IO48 in that header is the S3 tester path) at 3.3 V — the shifter is gone (decision; see C1).</span>
+</footer>
+<script>
+'use strict';
+/* ==================================================================
+   ESP32-P4+C61 BEDSIDE CLOCK (WT9932P4C61-TINY) — data model for the wiring diagram — v18
+   (v19: INMP441 WAKE-WORD MIC on IO11/12/13 (I2S1 RX) — 'clock on'/'clock off' night control; IO12/13 no longer the C61 handshake (C61 = UART RPC IO14/15 only); S3 tester RETIRED. v18: HARD ALARM TOGGLE — SPST to GND on IO1, ALM_SW, pull-up, closed=ON; while ON the ALARM_OPT_HARDSW alarm re-fires every hardsw_period_min. v17: TPS62827 TRUTH PASS — the LD6003's 3V3 feed is a TI TPS62827 step-down BUCK module
+     with an EN pin, NOT an LDO/AMS1117: 4 A max, Vin 2.4–5.5 V, Vout adj 0.6–4 V (module =
+     fixed 3.3 V), 2.2 MHz switching, EN VIH ≥1.0 V / VIL ≤0.4 V, do-not-leave-floating,
+     EN low = shutdown ~0.5 µA. TI BOM honored: C9 4.7µF at IN (NEW) + C10 100µF at OUT
+     (≥22 µF min, exceeded) + 470 nH (on-module). PIN MAP REALIGNED to the firmware map
+     (sensor_hal.h): I2C → IO16/17 · UART3 → IO18/19 · IO7 = LD6003_EN = TPS62827_EN ·
+     IO8 = VEML7700_INT (optional) · IO21 = LD2450 MOSFET ONLY (not both radars) ·
+     IO26 = DSI backlight PWM (LEDC 5 kHz) · WS_DIN = IO10 (P4). Caps on the same rail are
+     PARALLEL: C1 1000µF ∥ C8 100µF ∥ ceramics = 2.1 mF ⇒ ΔV = I·t/C ≈ 0.24 V (the v16
+     series-math example 0.0011 was wrong). The v16 divergence footnote is GONE — this map
+     IS the firmware map. The C61 joystick / ESP-Hosted drawing geometry is RETIRED-PLAN
+     (the C61 is a standalone protocol client over UART RPC IO14/15) — kept for reading,
+     marked retired, no longer the build plan.
+   v16: cap inventory corrected — 1×1000µF + 40×100µF + 8×100nF + ~3×4.7µF; the 40×1000µF
+     bulk-buy never happened. Values/notes re-valued in place. v15: LP-domain analysis — callout ⑩
+     + F1; ZERO wiring changes. v14: panel = Waveshare
+     4.3-DSI-TOUCH-A — ST7701S · GT911 (0x5D) · 480×800 · MIPI 2-lane
+   · 500 cd/m² · 5V supply ≥200 mA (spec 4.75–5.25 V). Carried:
+   UG V1.0 §2.5 1:1 audit, LD6003 BASE module + its own TPS62827 feed, shifterless strip, GPS + radar landings.)
+   World coordinate space: 3700 x 2450
+   Rails: +5V y=240 | +3V3 y=1150 | GND y=2250
+================================================================== */
+const W = 3700, H = 2600;
+const R5 = {y:240, x0:526, x1:3540}, R33 = {y:1150, x0:1660, x1:3050}, RG = {y:2250, x0:560, x1:3540};   // v10: 3V3 rail = the board's onboard DCDC OUTPUT (J3 3.3V pins → east, behind the board); +5V rail starts at the cut face
+const BRD = {x:1800, w:580, y:330, h:1740};   // board box  x1800-2380  y330-2070
+
+const BUSC = {p5:'var(--c5v)', p33:'var(--c33)', gnd:'var(--cgnd)', spi:'#15803d', i2c:'#0e7490',
+              i2s:'#6d28d9', uart:'#92400e', misc:'#be185d', ctl:'#475569', spare:'#8598b8'};
+const BUSHEX = {p5:'#d92b2b', p33:'#e8890c', gnd:'#334155', spi:'#15803d', i2c:'#0e7490',
+              i2s:'#7c3aed', uart:'#a05e17', misc:'#be185d', ctl:'#475569', spare:'#8598b8'};
+/* text-safe variants — light bus colors (orange, spare-gray) darkened so labels stay readable */
+const BUSTXT = Object.assign({}, BUSHEX, {p5:'#b91c1c', p33:'#a34a00', spare:'#46577a', i2s:'#5b21b6', uart:'#7c440f', spi:'#166534', i2c:'#155e75', misc:'#9d174c'});
+
+/* ---------- WT9932P4C61-TINY J3/J4 pin tables ---------- */
+// v11: J3 (left, 27 rows) + J4 (right, 27 rows) — header order per the OFFICIAL User Guide V1.0 §2.5 (audited 1:1 vs wiki board_features).
+// y = 620 + i*54 both sides.
+const LPINS = [
+ {p:'GND',  net:'GND', bus:'gnd', tag:'gnd', d:'power ground — the board GND return ties the left-zone GND collector here (rows 2-3 parallel it internally — no extra wires needed)'},
+ {p:'GND',  net:'GND', bus:'gnd', tag:'gnd', d:'same net inside the module — row 1 already ties the collector'},
+ {p:'GND',  net:'GND', bus:'gnd', tag:'gnd', d:'same net inside the module'},
+ {p:'C61_IO9', net:'C61 BOOT', bus:'ctl', tag:'strap', d:'C61 strapping pin (boot mode bit with IO8 — datasheet Table 3-3) — parallels no onboard button; left free for C61 download-mode entry'},
+ {p:'C61_EN', net:'C61 EN', bus:'ctl', tag:'c61', d:'C61 reset (EN) — needed during C61 flashing sessions; otherwise unused'},
+ {p:'C61_U0TXD', net:'C61 console', bus:'uart', tag:'uart0', d:'C61 UART0 TX — the C61 console (flashing via HUSB + USB2UART bridge)'},
+ {p:'C61_U0RXD', net:'C61 console', bus:'uart', tag:'uart0', d:'C61 UART0 RX — C61 console'},
+ {p:'3.3V', net:'+3V3', bus:'p33', tag:'pwr', d:'OUTPUT — the onboard DCDC (2 A) makes the 3V3 rail: feeds OLED · SCD30 · GPS (both 3.3V header pins bridge to the rail head)'},
+ {p:'3.3V', net:'+3V3', bus:'p33', tag:'pwr', d:'OUTPUT — 2nd 3V3 pin, bridged to the same rail head (junction dot at the rail)'},
+ {p:'C61_IO0', net:'JOY_UP', bus:'ctl', tag:'c61', d:'[RETIRED PLAN v17] joystick UP — C61 GPIO input + internal pull-up, active LOW. The C61 is a STANDALONE protocol client over UART RPC (IO14/IO15) — NOT an ESP-Hosted joystick host; the drawn joystick wires are retired-plan geometry, do not build'},
+ {p:'C61_IO1', net:'JOY_DWN', bus:'ctl', tag:'c61', d:'joystick DOWN — C61 GPIO input + internal pull-up, active LOW'},
+ {p:'C61_IO4', net:'JOY_LFT', bus:'ctl', tag:'strap', d:'joystick LEFT — C61 GPIO · strapping pin (MTDI, datasheet Table 3-1): input idle-HIGH = safe latch state; do not HOLD through a C61 reset'},
+ {p:'C61_IO5', net:'JOY_RHT', bus:'ctl', tag:'c61', d:'joystick RIGHT — C61 GPIO input + internal pull-up, active LOW'},
+ {p:'C61_IO6', net:'JOY_MID', bus:'ctl', tag:'c61', d:'joystick MID — C61 GPIO input + internal pull-up, active LOW'},
+ {p:'C61_IO7', net:'JOY_SET', bus:'ctl', tag:'strap', d:'joystick SET — C61 GPIO · strapping pin (Table 3-1): idle-HIGH = safe; do not HOLD through a C61 reset'},
+ {p:'C61_IO8', net:'JOY_RST', bus:'ctl', tag:'strap', d:'joystick RST — C61 GPIO · strapping pin (boot bit with IO9 — Table 3-3): idle-HIGH = safe; IO9=1 (its pull-up) keeps SPI boot regardless'},
+ {p:'IO3',  net:'BTN_WAKE', bus:'ctl', tag:'ok', d:'WAKE button — momentary to GND, internal pull-up, active LOW. LP-GPIO-domain pin (VDD_LP, GPIO1-14 class — datasheet Table 2-1): the light-sleep WAKE source, replacing the retired SPI-screen T_IRQ (the DSI touch has NO INT line on the 15-pin FFC — polled only). Doubles as the physical alarm DISMISS'},
+ {p:'IO1',  net:'ALM_SW', bus:'ctl', tag:'ok', d:'HARD ALARM TOGGLE (v18) — SPST latched switch, one leg IO1, other leg GND. LP-GPIO-domain pin (camera-FPC spare IO0/IO1, unused before; firmware map: SENSOR_HAL_ALARM_SW 1). Internal pull-up: CLOSED = LOW = ON · OPEN = HIGH = OFF. While ON, the ALARM_OPT_HARDSW-linked alarm re-fires every hardsw_period_min (5..120 min, default 20, settings slider) on top of its hh:mm schedule; 60-s double-fire guard; OFF edge stops + resets'},
+ {p:'IO4',  net:'I2S_BCLK', bus:'i2s', tag:'ok', d:'MAX98357 BCLK (I2S via GPIO matrix — P4 has 3 I2S controllers)'},
+ {p:'IO5',  net:'I2S_LRC', bus:'i2s', tag:'ok', d:'MAX98357 LRC/WS'},
+ {p:'IO6',  net:'I2S_DIN', bus:'i2s', tag:'ok', d:'MAX98357 DIN — NOTE (v17): the P4\'s IO7/IO8 are NOT on J3 — they exist on the J1 FPC header pads; per the firmware map they are LD6003_EN (TPS62827 EN, VIH ≥1.0 V / VIL ≤0.4 V, never floating) and VEML7700_INT (optional, tie low if unused) — the old "IO7/IO8 = DSI touch I2C" story was legacy: GT911 sits at 0x5D on IO16/17 via the ribbon, polled'},
+ {p:'IO9',  net:'AMP_SD', bus:'i2s', tag:'ok', d:'MAX98357A SD_MODE (v19 doc fix): LOW = shutdown · HIGH (3.3V) = ACTIVE, LEFT channel — matches the datasheet Table 5 and the Adafruit breakout (1MΩ R to Vin). Firmware drives LOW at boot, HIGH during the alarm ramp'},
+ {p:'IO10', net:'WS_DIN', bus:'misc', tag:'ok', d:'WS2812B data (RMT 800 kHz) → strip DIN DIRECT — no shifter (your decision; 3.3 V data into the 5 V strip, see C1) — keep wire < 20 cm'},
+ {p:'IO11', net:'INMP_SCK', bus:'i2s', tag:'ok', d:'INMP441 SCK (bit clock) — I2S1 RX (v19): the wake-word mic on the P4\'s second I2S controller; I2S0 is the MAX98357A TX'},
+ {p:'IO12', net:'INMP_WS', bus:'i2s', tag:'ok', d:'INMP441 WS (word select / L-R clock; v19 — was drawn as the C61 handshake text line, that story is gone: the C61 link is UART RPC IO14/15 only)'},
+ {p:'IO13', net:'INMP_SD', bus:'i2s', tag:'ok', d:'INMP441 SD (data out of mic → P4). L/R pin tied to GND = LEFT slot, 32-bit, 16 kHz; 100 nF AVDD decoupling at the mic. Firmware map: SENSOR_HAL_INMP_SCK/WS/SD = IO11/12/13'},
+ {p:'IO20', net:'PPS_CAP', bus:'uart', tag:'ok', d:'← GPS 1PPS — MCPWM CAPTURE input: the P4 has 2 MCPWM groups, each with a dedicated capture submodule (datasheet §4.2.2.16) — the edge is latched in hardware, ISR reads a ready timestamp'},
+ {p:'IO21', net:'RADAR_EN', bus:'ctl', tag:'ok', d:'LD2450 MOSFET module CTL+ (opto 1–5 mA) — LD2450 MOSFET ONLY (v17: the LD6003 is gated SEPARATELY by IO7 = TPS62827 EN; the old "driving BOTH radars" story was legacy)'},
+ {p:'IO22', net:'— spare', bus:'spare', tag:'spare', d:'clean spare GPIO'},
+ {p:'IO23', net:'— spare', bus:'spare', tag:'spare', d:'clean spare GPIO'},
+];
+const RPINS = [
+ {p:'5V',   net:'+5V', bus:'p5', tag:'pwr', d:'INPUT — officially documented: UG V1.0 §2.5 J4-1 = "5 V power" (range 5 V) · the +5V rail (cut-cable RED) feeds the board here → onboard DCDC (2 A — UG §1.2) → 3V3 pins · GND return = J3 (J4 has NO GND pin) · USB plugged too? the board prioritizes J9 (UG) · FUSB/HUSB stay free for the PC'},
+ {p:'IO50', net:'— spare', bus:'spare', tag:'spare', d:'clean spare — FREED by the DSI screen (was XPT2046 T_CS)'},
+ {p:'IO49', net:'— spare', bus:'spare', tag:'spare', d:'clean spare — FREED by the DSI screen (was TFT backlight PWM; v17: the backlight runs on IO26 PWM — LEDC 5 kHz)'},
+ {p:'IO48', net:'— spare', bus:'spare', tag:'spare', d:'cautious spare — LDO_VO4 domain (IO39-48 share the software rail, UG: keep 3.3 V) — FREED by the DSI screen (was TFT RST)'},
+ {p:'IO47', net:'— spare', bus:'spare', tag:'spare', d:'cautious spare — LDO_VO4 domain (keep 3.3 V) — FREED by the DSI screen (was TFT DC)'},
+ {p:'IO46', net:'UART2_TX', bus:'uart', tag:'ok', d:'→ GPS RX (UART2 TX — config commands; NMEA 9600 default)'},
+ {p:'IO45', net:'UART2_RX', bus:'uart', tag:'ok', d:'← GPS TX (UART2 RX — NMEA RMC time+date @ 9600 default, 1 Hz)'},
+ {p:'IO44', net:'SD1_CCMD', bus:'spi', tag:'sd', d:'onboard J11 microSD (SDMMC Card 1 native pad — datasheet pin table) — 4-bit SDIO with IO39-44; NO external socket'},
+ {p:'IO43', net:'SD1_CCLK', bus:'spi', tag:'sd', d:'onboard J11 microSD — SDMMC1 clock (native pad)'},
+ {p:'IO39', net:'SD1_CD0', bus:'spi', tag:'sd', d:'onboard J11 microSD — SDMMC1 data0 (native pad)'},
+ {p:'LDO_VO4', net:'SD rail', bus:'p33', tag:'pwr', d:'UG: "controls the power for IO39 to IO48" — the SDMMC1 pad-bank rail (feeds the J11 card too), software-switchable 3.3/1.8 V: leave UNCONNECTED externally — do not back-feed; keep it at 3.3 V — NEVER SD-HS 1.8 V (IO45/46 = the GPS UART2 lines share the domain)'},
+ {p:'IO36', net:'— spare', bus:'spare', tag:'strap', d:'cautious spare — strapping pin (boot-mode bit, datasheet Table 3-1; latched at reset, freed after: usable as a normal GPIO post-boot)'},
+ {p:'IO34', net:'— spare', bus:'spare', tag:'strap', d:'cautious spare — strapping pin (JTAG source, Table 3-1; latched at reset, freed after)'},
+ {p:'IO31', net:'— spare', bus:'spare', tag:'spare', d:'clean spare — FREED by the DSI screen (was SPI2_Q, native ALT-IOMUX pad). IO28-31 still form a native SPI2 pad set if a fast SPI peripheral ever appears'},
+ {p:'IO29', net:'— spare', bus:'spare', tag:'spare', d:'clean spare — FREED by the DSI screen (was SPI2_D, native ALT-IOMUX pad)'},
+ {p:'IO28', net:'— spare', bus:'spare', tag:'spare', d:'clean spare — FREED by the DSI screen (was SPI2_CS, native ALT-IOMUX pad)'},
+ {p:'IO17', net:'I2C0_SCL', bus:'i2c', tag:'ok', d:'I2C0 clock (firmware map: SENSOR_HAL_I2C_SCL 17) — bus: SSD1306 0x3C · SCD30 0x61 · VEML7700 0x10 · GT911 0x5D (GT911 via the DSI ribbon, polled, no INT line) · pull-ups onboard modules; SCD30 caps the bus at 100 kHz · v17 realignment: was IO27'},
+ {p:'IO16', net:'I2C0_SDA', bus:'i2c', tag:'ok', d:'I2C0 data (firmware map: SENSOR_HAL_I2C_SDA 16) — open-drain; clock stretching by the SCD30 handled by the driver · v17 realignment: was IO26'},
+ {p:'IO26', net:'BL_PWM', bus:'ctl', tag:'ok', d:'DSI backlight PWM (firmware map: SENSOR_HAL_BACKLIGHT_PIN 26, LEDC 5 kHz) — v17: the old I2C-only backlight story (0x45/0x96 over the FPC) was legacy; this pin PWMs the panel backlight. (Row redrawn: was listed as IO30 spare — IO30 joins the clean spares.)'},
+ {p:'IO32', net:'UART1_RX', bus:'uart', tag:'ok', d:'← LD2450 TX (UART1, 256000 8N1 · 3.3V logic)'},
+ {p:'IO33', net:'UART1_TX', bus:'uart', tag:'ok', d:'→ LD2450 RX (UART1)'},
+ {p:'IO35', net:'— spare', bus:'spare', tag:'strap', d:'cautious spare — BOOT strapping pin (weak pull-up default = SPI boot) · parallels the onboard BOOT button: usable post-boot, never hold at power-on'},
+ {p:'IO18', net:'UART3_RX', bus:'uart', tag:'ok', d:'← LD6003 TX (UART3 RX, 115200 8N1 · 3.3 V logic) — v17 realignment to the firmware map (SENSOR_HAL_UART3_RX 18): was IO37 (strapping/UART0_TXD native pad) — no strap caveats, no ROM-boot stray bytes on this row'},
+ {p:'IO19', net:'UART3_TX', bus:'uart', tag:'ok', d:'→ LD6003 RX (UART3 TX, 115200 8N1) — v17 realignment to the firmware map (SENSOR_HAL_UART3_TX 19): was IO38 (strapping)'},
+ {p:'IO40', net:'SD1_CD1', bus:'spi', tag:'sd', d:'onboard J11 microSD — SDMMC1 data1 (native pad)'},
+ {p:'IO41', net:'SD1_CD2', bus:'spi', tag:'sd', d:'onboard J11 microSD — SDMMC1 data2 (native pad)'},
+ {p:'IO42', net:'SD1_CD3', bus:'spi', tag:'sd', d:'onboard J11 microSD — SDMMC1 data3 (native pad)'},
+];
+const lpY = i => 620 + i*54, rpY = i => 620 + i*54;   // v10: J3 + J4 headers — 27 rows each (UG V1.0 §2.5 order)
+
+/* ---------- generic modules ---------- */
+const MODULES = [
+ {id:'mains', x:40, y:150, w:130, h:200, title:'MAINS', sub:'240 V AC outlet',
+  notes:['wall outlet','→ USB-A charger']},
+ {id:'brick', x:200, y:150, w:230, h:210, title:'USB-A WALL CHARGER', sub:'5 V ⎓ 2 A (10 W)',
+  notes:['output: USB-A female port','→ USB-A cable, CUT at the mark','RED = +5V rail · BLACK = GND']},
+ // JOYSTICK — RETIRED PLAN (v17): the C61 is a STANDALONE protocol client speaking a UART
+ // RPC on IO14/15 — NOT the ESP-Hosted joystick host of the earlier plan. Geometry kept for
+ // reading the drawing; do NOT build the 7 wires. C61 console/straps rows stay as drawn.
+ {id:'joy', x:560, y:1070, w:440, h:390, title:'JOYSTICK — RETIRED PLAN', sub:'7 buttons + COM — v17: NOT built (C61 = protocol client)', cls:'fut',
+  notes:['digital 8-pin board (COM + 7 switches)','buttons to GND · internal pull-ups (~45 kΩ)','RETIRE v17: C61 runs standalone RPC firmware','its client link = UART RPC over IO14/15','(dashed = retired plan — geometry kept)'],
+  pins:[{name:'UP',  side:'r', at:1106, net:'JOY_UP',  dest:'→ C61_IO0 (J3-10) — retired'},
+        {name:'DWN', side:'r', at:1160, net:'JOY_DWN', dest:'→ C61_IO1 (J3-11) — retired'},
+        {name:'LFT', side:'r', at:1214, net:'JOY_LFT', dest:'→ C61_IO4 (J3-12) — retired'},
+        {name:'RHT', side:'r', at:1268, net:'JOY_RHT', dest:'→ C61_IO5 (J3-13) — retired'},
+        {name:'MID', side:'r', at:1322, net:'JOY_MID', dest:'→ C61_IO6 (J3-14) — retired'},
+        {name:'SET', side:'r', at:1376, net:'JOY_SET', dest:'→ C61_IO7 (J3-15) — retired'},
+        {name:'RST', side:'r', at:1430, net:'JOY_RST', dest:'→ C61_IO8 (J3-16) — retired'},
+        {name:'COM', side:'t', at:790, net:'GND', dest:'→ GND collector'}]},
+ // AMP + SPEAKER — I2S on J3 rows 18-21 (straight wires), 5V via the west drop.
+ {id:'amp', x:560, y:1530, w:320, h:340, title:'MAX98357A AMP', sub:'I2S · 3 W class-D · 5V rail',
+  notes:['logic 1.8–5V tolerant ✓','SD LOW = mute (silent idle)','GAIN/SENSE: leave floating','C2 100µF + C4 100nF local pair (40-pack + 8-pack)','4.7µF ceramic at the DAC/mod rail if hum appears'],
+  pins:[{name:'BCLK', side:'r', at:1538, net:'I2S_BCLK', dest:'← IO4'},
+        {name:'LRC',  side:'r', at:1592, net:'I2S_LRC',  dest:'← IO5 (J3-19)'},
+        {name:'VIN',  side:'r', at:1620, net:'+5V', dest:'← 5V (C2/C4)'},
+        {name:'DIN',  side:'r', at:1646, net:'I2S_DIN',  dest:'← IO6 (J3-20)'},
+        {name:'SD',   side:'r', at:1700, net:'AMP_SD',   dest:'← IO9 (J3-21)'},
+        {name:'OUT+', side:'l', at:1760, net:'SPK+'},
+        {name:'OUT−', side:'l', at:1810, net:'SPK−'},
+        {name:'GND',  side:'b', at:760, net:'GND', dest:'→ GND rail'}]},
+ {id:'spk', x:560, y:1920, w:160, h:320, title:'SPEAKER', sub:'8 Ω · ≥3 W',
+  notes:[],
+  pins:[{name:'+', side:'l', at:2000, net:'SPK+', dest:'← amp OUT+'},{name:'−', side:'l', at:2050, net:'SPK−', dest:'← amp OUT−'}]},
+ // STRIP — WS2812B data path: RMT on IO10 → strip DIN, DIRECT (v11: shifter removed — see C1).
+ {id:'strip', x:1400, y:2140, w:540, h:100, title:'WS2812B STRIP', sub:'N LEDs · 5V power · 800 kHz data',
+  notes:[],
+  pins:[{name:'DIN', side:'l', at:2180, net:'WS_DIN', dest:'← IO10 direct (3.3 V data · no shifter)'},{name:'5V', side:'t', at:1480, net:'+5V'},
+        {name:'GND', side:'l', at:2220, net:'GND', dest:'→ GND rail'}]},
+ // MOSFET — under the board's east half; switches the LD2450 leg ONLY (v17: the LD6003
+ // island is gated separately by the TPS62827 EN = IO7 — the two-source gating is exactly
+ // why the TPS62827 EN exists).
+ {id:'mosfet', x:1980, y:2110, w:420, h:130, title:'P-MOS LOAD SWITCH', sub:'F5305S opto-isolated — LD2450 leg ONLY',
+  notes:['CTL 3.3–12 V @ 1–5 mA','load ≤5 A — leg ≈ 0.07 A avg (LD2450 only)','the LD2450 switch (LD6003 = IO7/TPS62827 EN)'],
+  pins:[{name:'SW_IN+', side:'t', at:2200, net:'+5V', dest:'← 5V drop tap'},
+        {name:'CTL+',  side:'t', at:2050, net:'RADAR_EN', dest:'← IO21 (J3-25)'},
+        {name:'CTL−',  side:'b', at:2100, net:'GND', dest:'→ GND rail'},
+        {name:'SW_OUT+', side:'r', at:2170, net:'+5V', dest:'→ LD2450 5V pin + TPS62827 IN'}]},
+ // SCREEN (v13) — the SPI TFT is RETIRED ("a complete piece of shit"); a MIPI DSI panel now
+ // rides the board's own J1 FPC (Pi pin order). Zero GPIO for video; touch + backlight on I2C.
+ {id:'dsi', x:2440, y:560, w:540, h:880, title:'4.3" DSI TOUCH SCREEN', sub:'480×800 · Waveshare 4.3-DSI-TOUCH-A · ST7701S', noteX:2660, noteY:640,
+  notes:['480×800 portrait IPS · 60 Hz · 500 cd/m²','   (landscape via software config)','driver IC ST7701S — Waveshare BSP component','   (waveshare/esp32_p4_platform) + espressif','   esp_lcd_st7701 / esp_lcd_touch_gt911','DSI 2-lane DPHY ≈0.22 Gbps/lane — J1 does it','touch GT911 @ 0x5D via the DSI ribbon — POLLED','   (no INT line; GT911 on IO16/17 bus, polled)','backlight: PWM on IO26 (LEDC 5 kHz — firmware','   map; the I2C 0x45 story was legacy v16)','5V ⎓ supply ≥200 mA — own rail tap + C8','3V3 logic via FPC pins 14/15 (J1 output)'],
+  pins:[{name:'PWR', side:'t', at:2600, net:'+5V'},
+        {name:'GND', side:'b', at:2700, net:'GND', dest:'→ GND rail'}]},
+ // WAKE BUTTON (v13) — replaces the retired T_IRQ as the LP-GPIO light-sleep wake source
+ // (the DSI touch is I2C-polled and has no INT wire) + physical alarm dismiss.
+ {id:'wakebtn', x:40, y:1880, w:300, h:140, title:'WAKE BUTTON', sub:'momentary → GND · IO3 (LP GPIO)',
+  notes:['replaces the retired touch T_IRQ','active LOW · internal pull-up','LP-GPIO light-sleep WAKE source','press = night wake · alarm DISMISS'],
+  pins:[{name:'BTN', side:'r', at:1950, net:'BTN_WAKE', dest:'→ IO3 (J3-17)'}]},
+ {id:'almsw', x:40, y:2050, w:300, h:130, title:'ALARM TOGGLE', sub:'SPST → GND · IO1 (LP GPIO)',
+  notes:['latched toggle — CLOSED = ON','internal pull-up · active LOW','re-fires the HARDSW-linked alarm'],
+  pins:[{name:'SW', side:'r', at:2115, net:'ALM_SW', dest:'→ IO1 (camera FPC spare)'}]},
+ // GPS — top-right; 1PPS over the top lane to IO20 (J3-24).
+ {id:'gps', x:3060, y:330, w:440, h:260, title:'GPS GNSS MODULE', sub:'QUESCAN AN3126 · M10 · NMEA time', noteX:3280, noteY:386,
+  notes:['GPS TIME — the master clock','5-constellation GNSS · NMEA 9600','~25 mA @ 3V3 · always on','1PPS → IO20 · MCPWM capture','RMC names the second · edge pins when'],
+  pins:[{name:'1PPS', side:'l', at:390, net:'PPS_CAP', dest:'→ IO20 · MCPWM'},
+        {name:'RX', side:'l', at:415, net:'UART2_TX', dest:'← IO46 (J4-6) · config'},
+        {name:'TX', side:'l', at:440, net:'UART2_RX', dest:'→ IO45 (J4-7) · NMEA'},
+        {name:'VCC', side:'l', at:465, net:'+3V3', dest:'← 3V3 rail trunk'},
+        {name:'GND', side:'r', at:490, net:'GND', dest:'→ GND rail (east drop)'}]},
+ // OLED + SCD30 — share the I2C bus trunks (IO26/IO27) and the 3V3/GND trunks.
+ {id:'oled', x:3060, y:620, w:260, h:360, title:'SSD1306 OLED 0.96"', sub:'night clock · I2C 0x3C', noteY:880,
+  notes:['self-refreshing RAM','very low brightness achievable','stays on in night idle','SDA/SCL pull-ups ONBOARD'],
+  pins:[{name:'VCC', side:'l', at:660, net:'+3V3', dest:'← 3V3 trunk'},
+        {name:'GND', side:'l', at:700, net:'GND', dest:'→ GND trunk ↓ rail'},
+        {name:'SDA', side:'l', at:760, net:'I2C_SDA', dest:'→ IO16 (I2C0 SDA)'},
+        {name:'SCL', side:'l', at:820, net:'I2C_SCL', dest:'→ IO17 (I2C0 SCL)'}]},
+ {id:'scd30', x:3060, y:1000, w:260, h:340, title:'SCD30 CO₂ SENSOR', sub:'I2C 0x61 · CO₂+RH+temp', noteY:1240,
+  notes:['Sensirion SCD30 — replaces the DHT22','~19 mA measuring · 3.3–5.5 V (run at 3V3)','100 kHz MAX bus (≤50 kHz suggested)','clock stretching — driver handles','address 0x61 (OLED 0x3C — no clash)'],
+  pins:[{name:'SDA', side:'l', at:1040, net:'I2C_SDA', dest:'taps the OLED SDA trunk'},
+        {name:'SCL', side:'l', at:1090, net:'I2C_SCL', dest:'taps the OLED SCL trunk'},
+        {name:'VDD', side:'l', at:1140, net:'+3V3', dest:'taps the 3V3 trunk'},
+        {name:'GND', side:'l', at:1190, net:'GND', dest:'taps the GND trunk'}]},
+ // RADARS — both presence sensors, both on the single MOSFET leg.
+ {id:'ld2450', x:3060, y:1540, w:420, h:200, title:'LD2450 24 GHz RADAR', sub:'presence + tracking', noteX:3260, noteY:1604,
+  notes:['70 mA modelled · 3.3 V UART','256000 8N1 · variant check C3','night OFF · day ON + wake'],
+  pins:[{name:'TX', side:'l', at:1646, net:'UART1_RX', dest:'→ IO32'},
+        {name:'RX', side:'l', at:1700, net:'UART1_TX', dest:'← IO33'},
+        {name:'5V', side:'r', at:1660, net:'+5V', dest:'← SW 5V'},
+        {name:'GND', side:'r', at:1710, net:'GND', dest:'→ GND rail'}]},
+ {id:'ld6003', x:3060, y:1760, w:420, h:190, title:'LD6003 60 GHz RADAR', sub:'2nd presence sensor — BASE: breathing + heart rate', noteX:3260, noteY:1814,
+  notes:['135 mA avg · ≤600 mA pk · 3.3 V','115200 8N1 · breath + HR frames','OWN TPS62827 buck feed — NEVER 5 V','EN-gated by IO7 (not the IO21 MOSFET)','night OFF · day ON + wake'],
+  pins:[{name:'TX', side:'l', at:1808, net:'UART3_RX', dest:'→ IO18'},
+        {name:'RX', side:'l', at:1862, net:'UART3_TX', dest:'← IO19'},
+        {name:'VCC', side:'l', at:1912, net:'+3V3L', dest:'← TPS62827 OUT (C10)'},
+        {name:'GND', side:'r', at:1900, net:'GND', dest:'→ GND rail'}]},
+ // v17: the LD6003 feed is a TI TPS62827 step-down BUCK module (NOT an LDO): 4 A max,
+ // Vin 2.4–5.5 V, Vout adjustable 0.6–4 V (this module = fixed 3.3 V), 2.2 MHz switching,
+ // EN pin (VIH ≥1.0 V, VIL ≤0.4 V, "do not leave floating"; EN low = shutdown ~0.5 µA).
+ // It rides the SAME switched 5 V leg; its EN is driven by IO7 (LD6003_EN, firmware map),
+ // so the LD6003 island is gated SEPARATELY from the IO21 MOSFET (LD2450).
+ {id:'tps62827', x:3060, y:2020, w:420, h:120, title:'TPS62827 BUCK — LD6003 FEED', sub:'TI step-down · EN-gated (IO7) · 4 A · 2.2 MHz', noteX:3260, noteY:2076,
+  notes:['in 5 V (SW leg) → out 3.3 V fixed','Vin 2.4–5.5 V · Vout 0.6–4 V class','EN: VIH ≥1.0 V · VIL ≤0.4 V — no float','EN low = shutdown ~0.5 µA','C9 4.7µF IN · C10 100µF OUT (TI BOM)'],
+  pins:[{name:'OUT', side:'l', at:2080, net:'+3V3L', dest:'→ LD6003 VCC (C10 here)'},
+        {name:'IN', side:'b', at:3180, net:'+5V', dest:'← SW 5V (same leg)'},
+        {name:'EN', side:'t', at:3260, net:'LD6003_EN', dest:'← IO7 (LD6003_EN) — VIH ≥1.0 V'},
+        {name:'GND', side:'b', at:3380, net:'GND', dest:'→ GND rail'}]},
+];
+
+/* ---------- wires:  {net, bus, pts, rank, label?, labAt?, taps?[]} ----------
+   rank: 0 rail (never hops) · 1 power feed · 2 signal · 3 passive stub (always hops) */
+const WIRES = [
+ // POWER ENTRY (kept from v7 topology): the brick's USB-A cable is CUT — RED = the +5V rail,
+ // BLACK = the GND return joining the left-zone GND collector's west corner.
+ {net:'GND',  bus:'gnd',rank:1, pts:[[526,252],[560,252],[560,1000]], taps:[[560,1000]]},        // BLACK wire — brick GND return
+ {net:'GND',  bus:'gnd',rank:0, rail:RG, pts:[[560,2250],[3540,2250]]},                           // GND RAIL
+ {net:'+5V',  bus:'p5', rank:0, rail:R5, pts:[[640,240],[3540,240]]},                             // +5V RAIL
+ {net:'+3V3', bus:'p33',rank:0, rail:R33,pts:[[1660,1150],[3050,1150]]},                          // +3V3 RAIL (board DCDC OUT)
+ // J4-1 5V feed: rail tap (2390,240) → down the board/screen corridor → west into the 5V pin. INPUT.
+ {net:'+5V',  bus:'p5', rank:1, pts:[[2390,240],[2390,620],[2380,620]], taps:[[2390,240]],
+  label:'5V RAIL → J4-1 — INPUT', labAt:[2415,530]},
+ // GND collector — left-zone returns (joystick COM, C1/C5 legs, J3-1 board GND) + west drop to the GND rail.
+ {net:'GND',  bus:'gnd',rank:1, pts:[[1760,1000],[560,1000],[560,2250]], taps:[[560,2250]]},
+ // board GND return: J3-1 (row 1) → collector east end.
+ {net:'GND',  bus:'gnd',rank:1, pts:[[1800,620],[1760,620],[1760,1000]], taps:[[1760,1000]]},
+ // 3V3 SOURCE: J3-8 + J3-9 (both 3.3V output pins) → rail head junctions.
+ {net:'+3V3', bus:'p33',rank:1, pts:[[1800,998],[1780,998],[1780,1150]], taps:[[1780,1150]],
+  label:'3V3 OUT — DCDC (2 A)', labAt:[1300,976]},
+ {net:'+3V3', bus:'p33',rank:1, pts:[[1800,1052],[1780,1052]]},
+ // west 5V drop (x1480) — ONE drop serves the amp branch, MOSFET SW_IN, and the strip (v11: shifter gone).
+ {net:'+5V',  bus:'p5', rank:1, pts:[[1480,240],[1480,2114]], taps:[[1480,240],[1480,1620],[1480,2078]],
+  label:'5V DROP', labAt:[1495,520]},
+ {net:'+5V',  bus:'p5', rank:1, pts:[[1480,1620],[880,1620]], taps:[[1480,1620]], label:'AMP VIN — 5V', labAt:[1050,1606]},
+ {net:'+5V',  bus:'p5', rank:1, pts:[[1480,2068],[2200,2068],[2200,2084]], taps:[[1480,2068]]},
+ // v13 DSI FFC ribbon — board J1 (top edge) over the top of the board, down into the
+ // screen's FFC pin. Rank 0 = cable class (never hops): every thin wire it meets takes a
+ // hop arc over the fat bundle — J4-1 feed (2390,290) · DSI feed (2600,290) · 1PPS (2183
+ // and 2650,300). Not a header net — J1 is board-fixed.
+ {net:'MIPI_FFC', bus:'ctl', rank:0, pts:[[2183,330],[2183,290],[2650,290],[2650,560]],
+  label:'MIPI FFC — DSI 2-lane+CLK · GT911 via ribbon (IO16/17 bus) · 3V3', labAt:[2200,278]},
+ // DSI screen PWR — taps the rail directly above the screen (same discipline as before:
+ // parallel rail tap, NOT the J4-1 pin corridor).
+ {net:'+5V',  bus:'p5', rank:1, pts:[[2600,240],[2600,534]], taps:[[2600,240]], label:'DSI PWR — 5V', labAt:[2440,398]},
+ // SW (switched) 5V — MOSFET out, east under the GND rail, up the far-east trunk: LD2450 + the TPS62827's IN.
+ {net:'+5V',  bus:'p5', rank:1, pts:[[2400,2170],[2450,2170],[2450,2300],[3520,2300],[3520,1660],[3480,1660]],
+  label:'SW 5V (switched) — LD2450 + TPS62827 IN', labAt:[2660,2290]},
+ {net:'+5V',  bus:'p5', rank:1, pts:[[3180,2166],[3180,2300]], taps:[[3180,2300]]},
+ // far-right 3V3 trunk (GPS VCC → OLED VCC → SCD30 VDD → rail tap) + I2C trunks + GND trunk.
+ {net:'+3V3',bus:'p33',rank:1, pts:[[3060,465],[3015,465],[3015,1150]], taps:[[3015,660],[3015,1140]]},
+ {net:'+3V3',bus:'p33',rank:1, pts:[[3060,660],[3015,660]]},
+ {net:'+3V3',bus:'p33',rank:1, pts:[[3060,1140],[3015,1140]]},
+ {net:'I2C_SCL',bus:'i2c',rank:2, pts:[[3060,820],[3030,820],[3030,1514],[2460,1514],[2460,1484],[2380,1484]],
+  label:'I2C0_SCL → IO17', labAt:[2450,1562]},
+ {net:'I2C_SCL',bus:'i2c',rank:2, pts:[[3060,1090],[3030,1090]], taps:[[3030,1090]]},
+ {net:'I2C_SDA',bus:'i2c',rank:2, pts:[[3060,760],[3045,760],[3045,1526],[2470,1526],[2470,1538],[2380,1538]],
+  label:'I2C0_SDA → IO16', labAt:[2450,1590]},
+ {net:'I2C_SDA',bus:'i2c',rank:2, pts:[[3060,1040],[3045,1040]], taps:[[3045,1040]]},
+ {net:'GND', bus:'gnd',rank:1, pts:[[3060,700],[3025,700],[3025,2250]], taps:[[3025,1190]]},
+ {net:'GND', bus:'gnd',rank:1, pts:[[3060,1190],[3025,1190]]},
+ {net:'GND', bus:'gnd',rank:1, pts:[[3500,490],[3540,490],[3540,2250]]},                            // GPS GND east drop
+ {net:'GND', bus:'gnd',rank:1, pts:[[3480,1710],[3500,1710],[3500,2250]]},                          // radars GND trunk
+ {net:'GND', bus:'gnd',rank:1, pts:[[3480,1900],[3500,1900]]},                                      // LD6003 GND
+ {net:'GND', bus:'gnd',rank:1, pts:[[3380,2166],[3380,2250]]},                                      // TPS62827 GND
+ {net:'GND', bus:'gnd',rank:1, pts:[[2700,1440],[2700,2250]]},                                      // DSI screen GND descent
+ {net:'GND', bus:'gnd',rank:1, pts:[[760,1870],[760,2250]]},                                        // amp GND
+ {net:'GND', bus:'gnd',rank:1, pts:[[1400,2220],[1360,2220],[1360,2250]]},                                      // strip GND
+ {net:'GND', bus:'gnd',rank:1, pts:[[2100,2240],[2100,2250]]},                                     // MOSFET CTL−
+ {net:'GND', bus:'gnd',rank:1, pts:[[790,1000],[790,1044]]},                                        // joystick COM → collector
+ // GPS: RX/TX under the screen + 1PPS over the top lane to IO20 (J3-24).
+ {net:'UART2_TX',bus:'uart',rank:2, pts:[[3060,415],[3000,415],[3000,1490],[2410,1490],[2410,890],[2380,890]]},
+ {net:'UART2_RX',bus:'uart',rank:2, pts:[[3060,440],[2985,440],[2985,1502],[2425,1502],[2425,944],[2380,944]]},
+ {net:'PPS_CAP', bus:'uart',rank:2, pts:[[3060,390],[3040,390],[3040,300],[1560,300],[1560,1862],[1800,1862]],
+  label:'1PPS → IO20 · MCPWM', labAt:[1600,286]},
+ // RADARS — straight wires at their J4 rows.
+ {net:'UART1_RX',bus:'uart',rank:2, pts:[[3060,1646],[2380,1646]], label:'R1 → IO32', labAt:[2400,1632]},
+ {net:'UART1_TX',bus:'uart',rank:2, pts:[[3060,1700],[2380,1700]], label:'R1 ← IO33', labAt:[2400,1686]},
+ {net:'UART3_RX',bus:'uart',rank:2, pts:[[3060,1808],[2380,1808]], label:'R2 → IO18', labAt:[2400,1794]},
+ {net:'UART3_TX',bus:'uart',rank:2, pts:[[3060,1862],[2380,1862]], label:'R2 ← IO19', labAt:[2400,1848]},
+ // v13: the 9 SPI-screen wires are GONE (DSI = dedicated pads; touch+backlight ride the
+ // FFC I2C inside the ribbon). One new wire: the WAKE button to IO3 (J3-17) — routed
+ // through the clear lane x480 (east of callout 7, west of the amp) then along y1484
+ // (between the joystick box bottom 1460 and the amp box top 1530) to the J3-17 pin.
+ {net:'BTN_WAKE', bus:'ctl',rank:2, pts:[[340,1950],[480,1950],[480,1484],[1800,1484]],
+  label:'WAKE_BTN → IO3 · LP wake', labAt:[620,1500]},
+ {net:'ALM_SW', bus:'ctl',rank:2, pts:[[340,2115],[520,2115],[520,1530],[1800,1530]],
+  label:'ALM_SW → IO1 · hard alarm toggle', labAt:[640,1546]},
+ // I2S — four straight wires at J3 rows 18-21.
+ {net:'I2S_BCLK',bus:'i2s',rank:2, pts:[[880,1538],[1800,1538]]},
+ {net:'I2S_LRC', bus:'i2s',rank:2, pts:[[880,1592],[1800,1592]]},
+ {net:'I2S_DIN', bus:'i2s',rank:2, pts:[[880,1646],[1800,1646]]},
+ {net:'AMP_SD',  bus:'i2s',rank:2, pts:[[880,1700],[1800,1700]]},
+ // WS2812B data: IO10 → strip DIN, DIRECT (v11 — shifter removed; 3.3 V data into the 5 V strip).
+ {net:'WS_DIN', bus:'misc',rank:2, pts:[[1800,1754],[1200,1754],[1200,2180],[1400,2180]], label:'WS_DIN ← IO10 · direct', labAt:[1240,1734]},
+ // v17: the LD6003's 3V3 feed — TPS62827 OUT (dog-leg west of the radar) → VCC; C10 hangs on this node.
+ {net:'+3V3L', bus:'p33',rank:1, pts:[[3060,2080],[2740,2080],[2740,1912],[3060,1912]], label:'3V3 → LD6003 VCC', labAt:[2760,1896]},
+ // JOYSTICK — 7 straight wires at J3 rows 10-16.
+ {net:'JOY_UP',  bus:'ctl',rank:2, pts:[[1000,1106],[1800,1106]], label:'JOY_UP → C61 — RETIRED' , labAt:[1140,1092]},
+ {net:'JOY_DWN', bus:'ctl',rank:2, pts:[[1000,1160],[1800,1160]], label:'JOY_DWN → C61 — RETIRED' , labAt:[1140,1146]},
+ {net:'JOY_LFT', bus:'ctl',rank:2, pts:[[1000,1214],[1800,1214]], label:'JOY_LFT → C61 — RETIRED' , labAt:[1140,1200]},
+ {net:'JOY_RHT', bus:'ctl',rank:2, pts:[[1000,1268],[1800,1268]], label:'JOY_RHT → C61 — RETIRED' , labAt:[1140,1254]},
+ {net:'JOY_MID', bus:'ctl',rank:2, pts:[[1000,1322],[1800,1322]], label:'JOY_MID → C61 — RETIRED' , labAt:[1140,1308]},
+ {net:'JOY_SET', bus:'ctl',rank:2, pts:[[1000,1376],[1800,1376]], label:'JOY_SET → C61 — RETIRED' , labAt:[1140,1362]},
+ {net:'JOY_RST', bus:'ctl',rank:2, pts:[[1000,1430],[1800,1430]], label:'JOY_RST → C61 — RETIRED' , labAt:[1140,1416]},
+ // RADAR_EN — J3-25 → west dog-leg → under the board → MOSFET CTL+.
+ {net:'RADAR_EN',bus:'ctl',rank:2, pts:[[1800,1916],[1780,1916],[1780,2084],[2050,2084]],
+  label:'RADAR_EN ← IO21 (LD2450 MOSFET)', labAt:[1240,1902]},
+ // v17: LD6003_EN — the TPS62827's EN pin (VIH ≥1.0 V / VIL ≤0.4 V — never floating).
+ // Board IO7 (P4 pad, J1-FPC class — firmware map drives it as LD6003_EN) → east → EN pin.
+ // Geometry note: routed along the board's south edge to the buck's top EN pin.
+ {net:'LD6003_EN',bus:'ctl',rank:2, pts:[[2380,1980],[2550,1980],[2550,2020],[3260,2020]],
+  label:'LD6003_EN ← IO7 — TPS62827 EN (VIH ≥1.0 V)', labAt:[2450,1966]},
+ // speaker link.
+ {net:'SPK+', bus:'ctl',rank:2, pts:[[560,1760],[540,1760],[540,2000],[560,2000]]},
+ {net:'SPK−', bus:'ctl',rank:2, pts:[[560,1810],[530,1810],[530,2050],[560,2050]]},
+];
+
+/* ---------- capacitors — v17 BOM: YOUR REAL INVENTORY + the TPS62827's TI BOM ----------
+   Stock = 1×1000µF/16V + 40×100µF + 8×100nF + ~3×4.7µF ceramic.
+   C1 1000µF (the one 1000µF) = rail-head reservoir · C2 100µF + C4 100nF = amp pair ·
+   C3 100µF + C5 100nF = 3V3 rail-head pair · C8 100µF = DSI screen 5V feed bulk ·
+   C7 100µF = module bulk (west of the radar zone) ·
+   C9 4.7µF = TPS62827 INPUT cap (TI BOM: 4.7µF in — one of the ~3×4.7µF spent here) ·
+   C10 100µF = TPS62827 OUTPUT cap (TI BOM: ≥22µF min — a 100µF from the 40-pack EXCEEDS it).
+   PARALLEL-CAP RULE (v17 correction): caps on the same rail ADD — C1 ∥ C8 ∥ ceramics
+   = 2.1 mF at the 5V feed ⇒ ΔV = I·t/C = 0.5·0.001/0.0021 ≈ 0.24 V (the v16
+   "0.0011" series example was WRONG). Ledger: 1/1 1000µF · 6/40 100µF · 2/8 100nF ·
+   1/3 4.7µF drawn (C9); spares = 34×100µF · 6×100nF · 2×4.7µF + the audioDAC 4.7µF
+   option. Drawn plate coordinates/legs/taps of C1-C8 UNCHANGED — C9/C10 plate geometry
+   NEW, placed at the TPS62827 IN/OUT nodes. */
+const CAPS = [
+ {ref:'C8', val:'100µF', polar:true, plus:'a', lab:'l', plate:{x:2540,y:470},
+  // +leg dog-legs east to tap the DSI PWR feed mid-wire (2600,440); −leg dog-legs west
+  // then descends the free board-to-screen corridor (x2420 — the old SPI wire zone) to the GND rail.
+  legs:[[[2540,456],[2540,440],[2600,440]],[[2540,484],[2540,505],[2420,505],[2420,2250]]], taps:[[2600,440],[2420,2250]],
+  note:'DSI screen supply bulk — spec: 5 V ≥200 mA capable (4.75–5.25 V): 100µF from the 40-pack; a ~200 mA backlight burst 1 ms sags it ≈2 V — C1 1000µF at the rail head backstops it (estimate)'},
+ {ref:'C1', val:'1000µF/16V', polar:true, plus:'a', lab:'l', plate:{x:640,y:430},
+  legs:[[[640,240],[640,416]],[[640,444],[640,1000]]], taps:[[640,240],[640,1000]],
+  note:'THE reservoir — 5V rail head (the one 1000µF you own — its most valuable spot): strip + audio + backlight transients'},
+ {ref:'C2', val:'100µF', polar:true, plus:'a', lab:'r', plate:{x:1000,y:1790},
+  legs:[[[1000,1620],[1000,1776]],[[1000,1804],[1000,2250]]], taps:[[1000,1620],[1000,2250]],
+  note:'amp local bulk (40-pack) — class-D supply transients'},
+ {ref:'C4', val:'100nF', polar:false, lab:'l', plate:{x:940,y:1790},
+  legs:[[[940,1620],[940,1776]],[[940,1804],[940,2250]]], taps:[[940,1620],[940,2250]],
+  note:'amp HF decoupling (8-pack) — kHz/PWM ripple partner of C2'},
+ {ref:'C3', val:'100µF', polar:true, plus:'a', lab:'l', plate:{x:1680,y:1075},
+  legs:[[[1680,1061],[1710,1061],[1710,1150]],[[1680,1089],[1680,1000]]], taps:[[1710,1150],[1680,1000]],
+  note:'3V3 rail-head bulk (40-pack) — covers the wire run out to OLED · SCD30 · GPS'},
+ {ref:'C5', val:'100nF', polar:false, lab:'r', plate:{x:1730,y:1075}, labdx:-45,
+  legs:[[[1730,1000],[1730,1061]],[[1730,1089],[1730,1150]]], taps:[[1730,1000],[1730,1150]],
+  note:'3V3 rail-head HF partner (8-pack)'},
+ {ref:'C7', val:'100µF', polar:true, plus:'a', lab:'r', plate:{x:2900,y:1995},
+  legs:[[[2900,1912],[2900,1981]],[[2900,2009],[2900,2250]]], taps:[[2900,1912],[2900,2250]],
+  note:'module bulk (40-pack) — local reservoir between the radar zone and the GND rail; v17: the LD6003 rail-side bulk now lives in C10 at the TPS62827 OUT (TI BOM ≥22 µF — exceeded by the 100µF)'},
+ {ref:'C9', val:'4.7µF', polar:false, lab:'l', plate:{x:3120,y:2118},
+  legs:[[[3120,2104],[3120,2130]]], taps:[],
+  note:'TPS62827 INPUT cap — TI BOM: 4.7 µF at VIN (one of the ~3×4.7µF ceramics spent here, v17 NEW). Sits at the module IN node on the SW-5V leg; return joins the radar GND trunk nearby'},
+ {ref:'C10', val:'100µF', polar:true, plus:'a', lab:'r', plate:{x:2870,y:2140},
+  legs:[[[2870,2080],[2870,2136]],[[2870,2164],[2870,2250]]], taps:[[2870,2080],[2870,2250]],
+  note:'TPS62827 OUTPUT cap (40-pack) — TI BOM: ≥22 µF minimum at VOUT; 100 µF EXCEEDS it and carries the LD6003 600 mA-class ms bursts (v17 NEW, replaces the v16 C7-at-LDO-out role)'},
+];
+
+const CALLOUTS = [
+ {x:40, y:400, w:420, h:208, tone:'warn', title:'① POWER INPUT — THE USB-A CABLE, CUT',
+  lines:['The brick feeds a USB-A cable CUT at the mark — topology','unchanged since the S3 build. RED = the +5V rail: J4-1 5V pin','(INPUT — UG V1.0 §2.5) · DSI screen PWR · amp · strip · MOSFET','leg. BLACK = the GND return → J3 (no GND pin on J4). v14: the','4.3" screen adds a ~0.25 A-class 5V load (spec floor ≥200 mA)','— the 5V/2A brick is VIABLE again (86% worst-case); 3A = margin.','Inside the board: J4-1 5V → DCDC (2 A) → J3 3.3V pins = 3V3.']},
+ {x:600, y:40, w:480, h:192, tone:'info', title:'② THE BOARD — ESP32-P4 + ESP32-C61 (WT01P461-S1)',
+  lines:['P4 = the application CPU: 400 MHz dual-core RISC-V,','16MB flash, 16/32MB PSRAM. C61 = WiFi 6 + BLE 5 link.','v17: the C61 is a STANDALONE protocol client (UART','RPC over IO14/15) — NOT the ESP-Hosted joystick host','of the earlier plan (retired, callout ④). ALL wired','peripherals ride the P4. v13: the DSI PHY sits on','DEDICATED pads — video = ZERO GPIOs.']},
+ {x:1150, y:40, w:480, h:192, tone:'info', title:'③ ONBOARD microSD (J11) — SUPERSEDES the external socket',
+  lines:['4-bit SDMMC on IO39-44 (native SDMMC1 pads — the slot-0','bank spans IO39-48, datasheet) on the LDO_VO4 rail —','which the UG says powers IO39 to IO48: keep it at 3.3 V —','NEVER SD-HS 1.8 V (IO45/46 = the GPS UART2 lines share','that rail). No external SD module, no SD wires. ~4×','bandwidth (≈10-20 MB/s) — GLTF cache + logs on J11.']},
+ {x:40, y:620, w:420, h:330, tone:'info', title:'④ JOYSTICK ON THE C61 — RETIRED PLAN (v17)',
+  lines:['The 7-buttons-on-C61_GPIOs story (C61_IO0/1/4/5/6/7/8','on J3 rows 10-16, forwarded over ESP-Hosted) is','RETIRED. v17 truth: the C61 is a STANDALONE','protocol client — it speaks a UART RPC to the P4','over IO14/IO15 and carries NO joystick scan fork.','The drawn joystick wires stay as dashed reading','geometry only — do NOT build them. IO9 = C61 BOOT','stays free; the console/EN rows still apply for','flashing the C61 client firmware (callout ⑧).','UI inputs: GT911 touch (polled) + WAKE on IO3.']},
+ {x:40, y:990, w:420, h:300, tone:'info', title:'⑤ TWO RADARS — LD2450 + LD6003, TWO GATES (v17)',
+  lines:['LD2450: 24 GHz, tracks (multi-target). LD6003:','60 GHz FMCW — BASE module (user-confirmed):','breathing + heart-rate data — the "someone is in','bed" sensor (0.3–3 m, best <2 m).','LD6003 is 3.3 V-ONLY: it rides its OWN TI','TPS62827 buck fed from the switched 5 V leg —','EN = IO7 (LD6003_EN): gate #2. The IO21 MOSFET','gates the LD2450 leg only. Night: BOTH off','(two gates, one leg each). UART1 256000','(IO32/33) · UART3 115200 (IO18/19) — 3.3 V logic.']},
+ {x:40, y:1320, w:420, h:262, tone:'info', title:'⑥ 1PPS + MCPWM — UNCHANGED DISCIPLINE, NEW PIN',
+  lines:['GPS 1PPS → IO20 (J3-24): MCPWM capture input — the','edge is latched in HARDWARE. The P4 has 2 MCPWM groups,','each with a dedicated capture submodule (datasheet','§4.2.2.16). The ISR reads a ready timestamp: zero','interrupt-dispatch jitter (µs-class on plain GPIO ISRs).','RMC on UART2 (IO45) names the second; the captured edge','pins WHEN it began — sub-ms clock. Night: capture pauses','in light sleep BY DESIGN; RTC holds; first edge after','wake re-aligns.']},
+ {x:40, y:1600, w:420, h:246, tone:'warn', title:'⑦ CAPS — NINE DRAWN = YOUR REAL INVENTORY',
+  lines:['Stock: 1×1000µF + 40×100µF + 8×100nF + ~3×4.7µF','(the 40×1000µF bulk-buy never happened). C1 1000µF','(the only one): rail-head reservoir. C2 100µF + C4','100nF: amp pair. C3 100µF + C5 100nF: 3V3 rail-head','pair. C8 100µF: DSI screen 5V feed. C7 100µF: module','bulk. C9 4.7µF: TPS62827 IN (TI BOM). C10 100µF:','TPS62827 OUT (TI wants ≥22µF — exceeded). PARALLEL','math: C1 ∥ C8 = 1.1 mF (caps on one rail ADD).','2×4.7µF + 6×100nF remain spares. Self-decoupled mods.']},
+ {x:1700, y:40, w:620, h:190, tone:'info', title:'⑨ THE DSI SCREEN — J1 PLUG-AND-PLAY (v13 SWAP)',
+  lines:['The SPI screen is RETIRED — the 4.3" panel plugs into J1 (15-pin','1.0 mm FFC, Pi pin order): 2 DSI lanes + CLK on dedicated pads,','GT911 touch @ 0x5D rides the DSI ribbon onto the IO16/17 I2C0 bus','(POLLED — no INT line; v17 realignment: the IO7/IO8 FPC-I2C story','was legacy). Backlight = PWM on IO26 (LEDC 5 kHz — firmware map;','the 0x45/0x96 I2C story was legacy). Power = own 5V feed + C8.','Panel: Waveshare 4.3-DSI-TOUCH-A — ST7701S · GT911 · 480×800 · 500 cd/m².']},
+ {x:2400, y:30, w:460, h:195, tone:'warn', title:'⑧ FLASHING — FUSB for the P4 · HUSB for the C61',
+  lines:['P4 app + console: FUSB (J9) — the PC port (IO24/25 pads).','C61: flash the USB2UART bridge fw first, then HUSB','(J10) — UG §5.3 + wiki sequence. Unplug the RED feed','during flash sessions (J9 priority is UG-documented;','J4-1 backfeed isolation is NOT). The DSI screen STAYS','connected — J1 uses no header pins. Production: no USB.']},
+ {x:40, y:2050, w:500, h:490, tone:'info', title:'⑩ THE LP DOMAIN — NIGHT SHIFT ON THE LP CORE (v15)',
+  lines:[
+'CHIP: YES — ONE LP core (RISC-V ≤40 MHz) + LP RAM stay',
+'powered in deep sleep; it reaches LP GPIO · UART · I2C ·',
+'SPI · I2S + RTC timers (§4.1.1.4). LP UART/I2C pins are',
+'NOT fixed — any of GPIO0-15 (VDD_LP) via the LP GPIO',
+'Matrix (§4.2.2); GPIO14/15 = just the DEFAULT UART pads.',
+'IDF: ulp_lp_core + lp_i2c/lp_uart + an official',
+'deep-sleep I2C example (F1). BOARD: J3 exposes',
+'IO3·4·5·6·9·10·11 — the ONLY header LP pins; IO7/8 =',
+'LD6003_EN + VEML7700_INT (firmware map — the touch-I2C',
+'story was legacy) · IO0/1 = camera FPC (IO1 = ALM_SW, v18) · GPIO12-15 = RPC.',
+'YOUR TABLE, CORRECTED: WAKE IO3 ✓ · LP UART IO4/IO5 ✓',
+'(move I2S BCLK/LRC) · LP I2C SDA IO6 ✓, SCL IO7→IO9 ·',
+'1PPS IO8→IO11 · RADAR_EN →IO10. PRICE: I2S trio +',
+'AMP_SD + WS_DIN → HP spares (5 wires) + pull-downs (deep',
+'sleep Hi-Zs HP pins: gate · WS · SD) + a ④-class',
+'dual-firmware handover. TRUTH: chip-side 0.8 → 0.012 mA',
+'≈ 2-3 mA of a ~60 mA night floor — loads are PHYSICAL.',
+'Buys night service with HP fully DOWN (LP 1PPS stamps ·',
+'duty-cycled presence · HR logging), not watts. v15:',
+'analysis only — wiring stands as drawn (F1).']},
+];
+/* ==================================================================
+   SCHEMATIC RENDERER
+================================================================== */
+const svg = document.getElementById('sch');
+const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const hex = b => BUSHEX[b]||'#64748b';
+const txt = b => BUSTXT[b]||'#33415c';
+const SW = {h:1, v:1}; // arc sweep flags (tuned visually)
+
+// ---- conductors for crossing/junction analysis ----
+// SENSOR VIEW scope: parts tagged v:'cur' render in CURRENT, v:'plan' in PLANNED, untagged in both.
+// analyzeNets() rebuilds the crossing/junction model for the active view before each render.
+// v9: ONE unified build view — the CURRENT/PLANNED toggle machinery is retired with the S3 board.
+const activeWires = () => WIRES;
+const activeCaps  = () => CAPS;
+const activeMods  = () => MODULES;
+let COND = [], CONDBY = new Map(), ALLSEG = [], HOPS = new Map(), DOTS = [];
+
+function segsOf(c){ const s=[]; for(let i=0;i<c.pts.length-1;i++){const a=c.pts[i],b=c.pts[i+1];
+  s.push({x1:a[0],y1:a[1],x2:b[0],y2:b[1],c,si:i});} return s; }
+const EPS = 2.5;
+const inSeg = (x,y,s)=> (s.x1===s.x2 ? (Math.abs(x-s.x1)<EPS && y>Math.min(s.y1,s.y2)+EPS && y<Math.max(s.y1,s.y2)-EPS)
+                                   : (Math.abs(y-s.y1)<EPS && x>Math.min(s.x1,s.x2)+EPS && x<Math.max(s.x1,s.x2)-EPS));
+
+// crossings → hops ; endpoint-on-segment → junction dots
+function hopKey(ci,si){return ci+':'+si}
+function analyzeNets(){
+  COND=[]; CONDBY=new Map(); ALLSEG=[]; HOPS=new Map(); DOTS=[];
+  activeWires().forEach((w,i)=>COND.push({pts:w.pts, rank:w.rank, net:w.net, bus:w.bus, idx:i, kind:'wire', ref:w}));
+  activeCaps().forEach((c,i)=>c.legs.forEach((leg,j)=>COND.push({pts:leg, rank:3, net:c.ref, bus:'ctl', idx:900+i*10+j, kind:'cap', ref:c})));
+  COND.forEach(c=>CONDBY.set(c.idx,c));
+  COND.forEach(c=>ALLSEG.push(...segsOf(c)));
+  for(let a=0;a<ALLSEG.length;a++) for(let b=a+1;b<ALLSEG.length;b++){
+  const A=ALLSEG[a], B=ALLSEG[b];
+  if(A.c===B.c) continue;
+  const aH = A.y1===A.y2, bH = B.y1===B.y2;
+  if(aH===bH) continue;                       // need one horiz + one vert
+  const H = aH?A:B, V = aH?B:A;
+  const cy=H.y1, cx=V.x1;
+  if(Math.abs(cx-Math.min(H.x1,H.x2))<EPS||Math.abs(cx-Math.max(H.x1,H.x2))<EPS) continue; // endpoint-touch
+  if(cx<Math.min(H.x1,H.x2)+EPS||cx>Math.max(H.x1,H.x2)-EPS) continue;
+  if(cy<Math.min(V.y1,V.y2)+EPS||cy>Math.max(V.y1,V.y2)-EPS) continue;
+  // choose hop owner: higher rank hops; tie → later conductor
+  let own = H.c.rank!==V.c.rank ? (H.c.rank>V.c.rank?H:V) : (H.c.idx>V.c.idx?H:V);
+  const k=hopKey(own.c.idx,own.si);
+  if(!HOPS.has(k)) HOPS.set(k,[]);
+  HOPS.get(k).push({x:cx,y:cy,horiz:own===H});
+  }
+  COND.forEach(c=>{ [[c.pts[0][0],c.pts[0][1]],[c.pts[c.pts.length-1][0],c.pts[c.pts.length-1][1]]].forEach(pt=>{
+    ALLSEG.forEach(s=>{ if(s.c===c) return; if(inSeg(pt[0],pt[1],s)) DOTS.push([pt[0],pt[1]]); });
+  });});
+  activeWires().forEach(w=>(w.taps||[]).forEach(t=>DOTS.push(t)));
+  activeCaps().forEach(c=>(c.taps||[]).forEach(t=>DOTS.push(t)));
+}
+analyzeNets();   // initial model = CURRENT view
+
+// ---- path builder with hop arcs ----
+function wirePath(c){
+  let d='';
+  for(let i=0;i<c.pts.length-1;i++){
+    const a=c.pts[i], b=c.pts[i+1];
+    const sdx=Math.sign(b[0]-a[0]), sdy=Math.sign(b[1]-a[1]);
+    const hops=(HOPS.get(hopKey(c.idx,i))||[]).slice().sort((p,q)=> a[0]===b[0] ? (sdy>=0?p.y-q.y:q.y-p.y) : (sdx>=0?p.x-q.x:q.x-p.x));
+    let x=a[0],y=a[1];
+    d += (i===0?`M ${x} ${y}`:'');
+    const horiz = a[1]===b[1];
+    for(const h of hops){
+      if(horiz){
+        const r=9, xh=h.x, dir=Math.sign(b[0]-a[0])||1;
+        const pre = xh - dir*r, post = xh + dir*r;
+        d+=` L ${pre} ${y} A ${r} ${r} 0 0 ${SW.h} ${post} ${y}`; 
+      } else {
+        const r=9, yh=h.y, dir=Math.sign(b[1]-a[1])||1;
+        const pre = yh - dir*r, post = yh + dir*r;
+        d+=` L ${x} ${pre} A ${r} ${r} 0 0 ${SW.v} ${x} ${post}`;
+      }
+    }
+    d+=` L ${b[0]} ${b[1]}`;
+  }
+  return d;
+}
+
+/* ---------- symbol helpers — ONLY resistors & capacitors use schematic symbols.
+   Everything else on this diagram is a labeled module box. ---------- */
+function capSymbol(c){
+  const p=c.plate;
+  const pw = c.polar?40:30;              // plate width
+  const g  = c.polar?14:10;              // half-gap between plates
+  const lab = c.lab||'r';                // label side
+  const lx = lab==='l' ? p.x-pw/2-12+(c.labdx||0) : p.x+pw/2+12+(c.labdx||0);
+  const anch = lab==='l'?'end':'start';
+  let s=`<g class="capg" data-tip="${esc(c.ref)} ${esc(c.val)}${c.note?' — '+esc(c.note):''}">`;
+  s+=`<rect x="${p.x-pw/2-5}" y="${p.y-g-5}" width="${pw+10}" height="${2*g+10}" fill="#f7f9fc"/>`;
+  s+=`<line x1="${p.x-pw/2}" y1="${p.y-g}" x2="${p.x+pw/2}" y2="${p.y-g}" class="sym"/>`;
+  if(c.polar){ // straight plate = +, curved plate = −
+    s+=`<path d="M ${p.x-pw/2} ${p.y+g} Q ${p.x} ${p.y+g+13} ${p.x+pw/2} ${p.y+g}" class="sym" fill="none"/>`;
+    const pp = c.plus || (lab==='l'?'r':'l');
+    if(pp==='a')      s+=`<text x="${p.x+6}" y="${p.y-g-10}" class="syt plus">+</text>`;
+    else if(pp==='r') s+=`<text x="${p.x+pw/2+8}" y="${p.y-g+7}" class="syt plus">+</text>`;
+    else              s+=`<text x="${p.x-pw/2-8}" y="${p.y-g+7}" class="syt plus" text-anchor="end">+</text>`;
+  } else s+=`<line x1="${p.x-pw/2}" y1="${p.y+g}" x2="${p.x+pw/2}" y2="${p.y+g}" class="sym"/>`;
+  s+=`<text x="${lx}" y="${p.y-4}" class="syt ref" text-anchor="${anch}">${c.ref}</text>`;
+  s+=`<text x="${lx}" y="${p.y+16}" class="syt val" text-anchor="${anch}">${c.val}</text>`;
+  s+=`</g>`;
+  return s;
+}
+function resSymbol(x,y,ref,val,vert,side,below){
+  // clean 3-cycle zigzag, body 72 long, amplitude 15, leads out to ±48
+  const A=15;
+  let pts,mx,my,mw,mh,lab='';
+  if(!vert){
+    pts=`${x-48},${y} ${x-36},${y} ${x-24},${y-A} ${x-12},${y+A} ${x},${y-A} ${x+12},${y+A} ${x+24},${y-A} ${x+36},${y} ${x+48},${y}`;
+    mx=x-42; my=y-21; mw=84; mh=42;
+    if(below) lab=`<text x="${x}" y="${y+42}" class="syt ref" text-anchor="middle">${ref}</text>
+    <text x="${x}" y="${y+62}" class="syt val" text-anchor="middle">${val}</text>`;
+    else lab=`<text x="${x}" y="${y-24}" class="syt ref" text-anchor="middle">${ref}</text>
+    <text x="${x}" y="${y+42}" class="syt val" text-anchor="middle">${val}</text>`;
+  } else {
+    pts=`${x},${y-48} ${x},${y-36} ${x-A},${y-24} ${x+A},${y-12} ${x-A},${y} ${x+A},${y+12} ${x-A},${y+24} ${x},${y+36} ${x},${y+48}`;
+    mx=x-21; my=y-42; mw=42; mh=84;
+    const sR = side==='r';
+    lab=`<text x="${sR?x+26:x-26}" y="${y-4}" class="syt ref" text-anchor="${sR?'start':'end'}">${ref}</text>
+    <text x="${sR?x+26:x-26}" y="${y+16}" class="syt val" text-anchor="${sR?'start':'end'}">${val}</text>`;
+  }
+  return `<g class="resg" data-tip="${esc(ref)} ${esc(val)}">
+    <rect x="${mx}" y="${my}" width="${mw}" height="${mh}" fill="#f7f9fc"/>
+    <polyline points="${pts}" class="sym"/>${lab}</g>`;
+}
+
+/* ---------- draw everything ---------- */
+function renderSchematic(){
+  let s='';
+  // defs + background grid
+  s+=`<defs><pattern id="grid" width="46" height="46" patternUnits="userSpaceOnUse">
+      <circle cx="1.4" cy="1.4" r="1.4" fill="#d6dfe9"/></pattern></defs>`;
+  s+=`<rect x="-400" y="-400" width="${W+800}" height="${H+800}" fill="url(#grid)"/>`;
+  s+=`<style>
+    .rail{stroke-width:5.5;stroke-linecap:round}
+    .wire{fill:none;stroke-width:2.6;stroke-linejoin:round;stroke-linecap:round}
+    .wire.thin{stroke-width:2}
+    .sym{stroke:#1b2434;stroke-width:3.2;fill:none;stroke-linecap:round}
+    .syt{font-size:13.5px;fill:#17233c;font-family:Arial,Helvetica,sans-serif;paint-order:stroke;stroke:#f7f9fc;stroke-width:4px;stroke-linejoin:round}
+    .syt.ref{font-weight:800;font-size:15px;fill:#111a28}.syt.val{fill:#1d3a68}
+    .syt.note{font-size:11.5px;font-weight:600;fill:#43536f}.syt.plus{font-size:18px;font-weight:800;fill:#b91c1c}
+    .modbox{fill:#ffffff;stroke:#243252;stroke-width:2;rx:10}
+    .mtitle{font-size:17px;font-weight:800}
+    .msub{font-size:12px;font-weight:600}
+    .mnote{font-size:11.5px;font-weight:600;fill:#3a4a66}
+    .pin{font-size:13.5px;font-weight:700;fill:#fff;font-family:Arial}
+    .pnet{font-size:11.5px;font-weight:600;paint-order:stroke;stroke:#f7f9fc;stroke-width:3.5px;stroke-linejoin:round}
+    .pnet.dest{font-size:10.5px;font-weight:600}
+    .bcap{font-size:10px;font-weight:800;fill:#43536f;letter-spacing:.6px;paint-order:stroke;stroke:#f7f9fc;stroke-width:3px;stroke-linejoin:round}
+    .wlab{font-size:13px;font-weight:700;font-family:Arial;paint-order:stroke;stroke:#f7f9fc;stroke-width:4px;stroke-linejoin:round}
+    .rlab{font-size:24px;font-weight:900;font-family:Arial}
+    .callt{font-size:13.5px;font-weight:800}
+    .calll{font-size:12px;fill:#20304e}
+  </style>`;
+  // callouts (② and ⑥ carry a PLANNED-view variant: lines2/t2)
+  CALLOUTS.forEach(c=>{
+    const warn = c.tone==='warn';
+    const lines = c.lines;
+    const ctitle = c.title;
+    s+=`<g><rect x="${c.x}" y="${c.y}" width="${c.w}" height="${c.h}" rx="12" fill="${warn?'#fff7ed':'#eff6ff'}" stroke="${warn?'#f0a45c':'#7fa6d9'}" stroke-width="2" stroke-dasharray="7 5"/>`;
+    s+=`<text x="${c.x+16}" y="${c.y+30}" class="callt" fill="${warn?'#b45309':'#1d4ed8'}" data-cw="${c.w}">${esc(ctitle)}</text>`;
+    lines.forEach((l,i)=>s+=`<text x="${c.x+16}" y="${c.y+56+i*22}" class="calll">${esc(l)}</text>`);
+    (c.extra||[]).forEach((l,i)=>s+=`<text x="${c.x+16}" y="${c.y+56+(lines.length+i)*22}" class="calll" fill="#7a1f1f">${esc(l)}</text>`);
+    s+=`</g>`;
+  });
+  // POWER ENTRY (v7): USB-A port + the CUT cable jacket, centred on the +5V rail (y240). The cable is
+  // severed at the slash marks — the +5V rail (RED) starts at the cut face x526; the BLACK return wire is in WIRES.
+  s+=`<g>
+   <rect x="424" y="226" width="22" height="28" rx="3" fill="#dfe7f2" stroke="#243252" stroke-width="2"/>
+   <rect x="429" y="232" width="11" height="6" fill="#8fa2bd"/>
+   <rect x="429" y="242" width="11" height="6" fill="#8fa2bd"/>
+   <rect x="446" y="228" width="78" height="24" rx="8" fill="#1e293b" stroke="#0f172a" stroke-width="2"/>
+   <line x1="458" y1="232" x2="466" y2="248" stroke="#475569" stroke-width="2"/>
+   <line x1="474" y1="232" x2="482" y2="248" stroke="#475569" stroke-width="2"/>
+   <line x1="490" y1="232" x2="498" y2="248" stroke="#475569" stroke-width="2"/>
+   <line x1="506" y1="230" x2="516" y2="250" stroke="#f7f9fc" stroke-width="3"/>
+   <line x1="513" y1="230" x2="523" y2="250" stroke="#f7f9fc" stroke-width="3"/>
+   <text x="496" y="214" font-size="13" font-weight="800" fill="#b91c1c">✂ CUT</text>
+   <text x="440" y="272" font-size="12" font-weight="700" fill="#b91c1c">RED = +5V rail</text>
+   <text x="440" y="290" font-size="12" font-weight="700" fill="#334155">BLACK = GND</text>
+  </g>`;
+  // rails
+  const railInfo=[ [R5,'+5V RAIL','5 V — cut-cable RED wire','#d92b2b','#c81e1e',648,840],
+                   [R33,'+3V3 RAIL','3.3 V — DCDC OUT','#e8890c','#a34a00',1310],
+                   [RG,'GND RAIL','common return — all modules · brick via BLACK wire','#334155','#334155',580] ];
+  railInfo.forEach(([r,name,sub,col,lcol,lx,sx])=>{
+    s+=`<line x1="${r.x0}" y1="${r.y}" x2="${r.x1}" y2="${r.y}" class="rail" stroke="${col}"/>`;
+    s+=`<text x="${lx}" y="${r.y-12}" class="rlab" fill="${lcol}">${name}</text>`;
+    s+=`<text x="${sx??lx}" y="${r.y+30}" class="msub" fill="#2e3e63">${esc(sub)}</text>`;
+  });
+  s+=`<text x="3540" y="${R5.y-12}" text-anchor="end" class="rlab" fill="#c81e1e">+5V</text>`;
+  s+=`<text x="3310" y="${RG.y-12}" text-anchor="end" class="rlab" fill="#334155">GND</text>`;
+  // modules (view-scoped: v:'cur' only in CURRENT, v:'plan' only in PLANNED)
+  activeMods().forEach(m=>{
+    const fut = m.cls==='fut';
+    s+=`<g class="mod" data-tip="${esc(m.title)} — ${esc(m.sub)}">`;
+    s+=`<rect x="${m.x}" y="${m.y}" width="${m.w}" height="${m.h}" rx="10" fill="${fut?'#f8fafc':'#fff'}" stroke="${fut?'#94a3b8':'#243252'}" stroke-width="2.2" ${fut?'stroke-dasharray="8 6"':''}/>`;
+    s+=`<rect x="${m.x}" y="${m.y}" width="${m.w}" height="46" rx="10" fill="${fut?'#eef2f7':'#182a4d'}"/>`;
+    s+=`<rect x="${m.x}" y="${m.y+36}" width="${m.w}" height="10" fill="${fut?'#eef2f7':'#182a4d'}"/>`;
+    s+=`<text x="${m.x+m.w/2}" y="${m.y+20}" text-anchor="middle" class="mtitle" fill="${fut?'#1e293b':'#fff'}">${esc(m.title)}</text>`;
+    s+=`<text x="${m.x+m.w/2}" y="${m.y+38}" text-anchor="middle" class="msub" fill="${fut?'#47536e':'#d3e2fb'}">${esc(m.sub)}</text>`;
+    let ny=(m.noteY!=null? m.noteY : m.y+70), nx=(m.noteX!=null? m.noteX : m.x+14);
+    (m.notes||[]).forEach(n=>{ if(n) s+=`<text x="${nx}" y="${ny}" class="mnote">${esc(n)}</text>`; ny+=19; });
+    // pin-group tint bands (deciphering aid — drawn behind pin labels)
+    (m.bands||[]).forEach(b=>{
+      s+=`<rect x="${b.x0}" y="${b.y0}" width="${b.x1-b.x0}" height="${b.y1-b.y0}" rx="7" fill="${b.c}" opacity="0.12"/>`;
+      s+=`<text x="${b.x0+8}" y="${(b.y0+b.y1)/2+4}" class="bcap">${esc(b.cap)}</text>`;
+    });
+    if(m.id==='strip'){ // simple LED bubbles (module pictorial — NOT a schematic symbol)
+      for(let i=0;i<10;i++){ const lx=m.x+60+i*58;
+        s+=`<circle cx="${lx}" cy="${m.y+62}" r="12" fill="#fff" stroke="#c2410c" stroke-width="2.4"/>`;}
+      s+=`<text x="${m.x+m.w-16}" y="${m.y+67}" text-anchor="end" class="mnote">N × WS2812B</text>`;
+    }
+    // pins
+    const NETBUS={'+5V':'p5','+3V3':'p33',GND:'gnd',UART1_RX:'uart',UART1_TX:'uart',UART2_RX:'uart',UART2_TX:'uart',UART3_RX:'uart',UART3_TX:'uart',RADAR_EN:'ctl',LD6003_EN:'ctl',
+     MIPI_FFC:'ctl',BTN_WAKE:'ctl',ALM_SW:'ctl',
+     I2C_SDA:'i2c',I2C_SCL:'i2c',AMP_SD:'i2s',I2S_DIN:'i2s',I2S_LRC:'i2s',I2S_BCLK:'i2s',
+     JOY_UP:'ctl',JOY_DWN:'ctl',JOY_LFT:'ctl',JOY_RHT:'ctl',JOY_MID:'ctl',JOY_SET:'ctl',JOY_RST:'ctl',
+     WS_DIN:'misc',SPK:'ctl','SPK+':'ctl','SPK−':'ctl',PPS_CAP:'uart','+3V3L':'p33','SD1_CCMD':'spi','SD1_CCLK':'spi','SD1_CD0':'spi','SD1_CD1':'spi','SD1_CD2':'spi','SD1_CD3':'spi'};
+    (m.pins||[]).forEach(p=>{
+      const col = hex(NETBUS[p.net]||'ctl'), tcol = txt(NETBUS[p.net]||'ctl');
+      let px,py,tx,ty,anchor;
+      if(p.side==='l'){px=m.x;py=p.at;tx=m.x+12;ty=p.at+4;anchor='start';}
+      if(p.side==='r'){px=m.x+m.w;py=p.at;tx=m.x+m.w-12;ty=p.at+4;anchor='end';}
+      if(p.side==='t'){px=p.at;py=m.y;tx=p.at;ty=m.y-9;anchor='middle';}
+      if(p.side==='b'){px=p.at;py=m.y+m.h;tx=p.at;ty=m.y+m.h+22;anchor='middle';}
+      const stubL = p.stubL || (p.side==='t'||p.side==='b'?26:26);
+      const dx = p.side==='l'?-stubL:p.side==='r'?stubL:0;
+      const dy = p.side==='t'?-stubL:p.side==='b'?stubL:0;
+      s+=`<line x1="${px}" y1="${py}" x2="${px+dx}" y2="${py+dy}" stroke="${col}" stroke-width="2.6" ${fut?'stroke-dasharray="5 4"':''}/>`;
+      s+=`<rect x="${px+(p.side==='l'?-33:p.side==='r'?9:-5.5)}" y="${py+(p.side==='t'?-33:p.side==='b'?9:-5.5)}" width="11" height="11" fill="${col}" ${fut?'opacity="0.55"':''}/>`;
+      // labels fully inside the dark header band -> light fill + dark halo (CSS class stroke would win over fill attr, so halo swap must be inline style)
+      const onBand = (p.side==='l'||p.side==='r') && (ty-9 > m.y) && (ty+3 < m.y+46);
+      s+=`<text x="${tx}" y="${ty}" text-anchor="${anchor}" class="pnet" fill="${onBand?'#eaf1ff':tcol}"${onBand?' style="stroke:#0d1930"':''}>${esc(p.name)}</text>`;
+      // destination line — where this pin goes (trace-free reading)
+      if(p.dest){
+        const dty = ty + (p.side==='b'?14:13);
+        const dBand = (p.side==='l'||p.side==='r') && (dty-9 > m.y) && (dty+3 < m.y+46);
+        const dtx = p.side==='b' ? px+16 : tx;          // bottom pins: offset right of the rising wire
+        const danc = p.side==='b' ? 'start' : anchor;
+        s+=`<text x="${dtx}" y="${dty}" text-anchor="${danc}" class="pnet dest" fill="${dBand?'#eaf1ff':tcol}"${dBand?' style="stroke:#0d1930"':''}>${esc(p.dest)}</text>`;
+      }
+    });
+    if(fut){ s+=`<text x="${m.x+m.w/2}" y="${m.y+m.h-14}" text-anchor="middle" class="mnote">dashed = PLANNED · see SENSOR VIEW</text>`; }
+    s+=`</g>`;
+  });
+  // WT9932P4C61-TINY BOARD (v10): Wireless-Tag dual-chip dev board — ESP32-P4 (HP) + ESP32-C61 (wireless)
+  s+=`<g class="mod" data-tip="WT9932P4C61-TINY — ESP32-P4 400MHz + ESP32-C61 (WiFi6/BLE5 link; v17: the C61 runs STANDALONE protocol-client firmware over a UART RPC on IO14/15 — the ESP-Hosted/joystick story is retired) — J4-1 5V pin powered: the cut-cable rail feeds 5V IN; the onboard DCDC (2A) makes 3V3; J1 MIPI DSI FPC (15-pin, Pi order) → the screen: 2 DSI lanes (dedicated pads) + GT911 @0x5D via the ribbon onto the IO16/17 I2C0 bus + 3V3 out; backlight PWM on IO26">`;
+  s+=`<rect x="${BRD.x}" y="${BRD.y}" width="${BRD.w}" height="${BRD.h}" rx="18" fill="#0f3d36" stroke="#07271f" stroke-width="3"/>`;
+  s+=`<rect x="${BRD.x}" y="${BRD.y}" width="${BRD.w}" height="${BRD.h}" rx="18" fill="none" stroke="#2a6d5c" stroke-width="1.4"/>`;
+  // IPEX antenna + WT01P461-S1 module shield (both chips inside ONE module)
+  s+=`<rect x="1966" y="344" width="40" height="34" rx="6" fill="#0b2b26" stroke="#2a6d5c" stroke-width="1.6"/><text x="1986" y="366" text-anchor="middle" font-size="10.5" font-weight="700" fill="#bfe3d9">ANT</text>`;
+  s+=`<rect x="1990" y="384" width="290" height="152" rx="8" fill="#c3ccc9" stroke="#8b9693" stroke-width="2"/>`;
+  s+=`<text x="2135" y="424" text-anchor="middle" font-size="16" font-weight="800" fill="#2a3340">WT01P461-S1</text>`;
+  s+=`<text x="2135" y="448" text-anchor="middle" font-size="12.5" font-weight="700" fill="#38445a">ESP32-P4 400 MHz</text>`;
+  s+=`<text x="2135" y="468" text-anchor="middle" font-size="11" font-weight="700" fill="#38445a">+ ESP32-C61 · protocol client (UART RPC)</text>`;
+  s+=`<text x="2135" y="488" text-anchor="middle" font-size="10.5" fill="#3d4d5c">16MB flash · 16/32MB PSRAM · C61 4MB</text>`;
+  s+=`<text x="2135" y="507" text-anchor="middle" font-size="10" fill="#4a5a6a">C61 link = UART RPC on IO14/15 only (v19: IO12/13 now the INMP441 mic)</text>`;
+  // FUSB / HUSB ports
+  s+=`<rect x="1812" y="344" width="96" height="40" rx="12" fill="#1b2434" stroke="#0d1420" stroke-width="2"/>`;
+  s+=`<rect x="1836" y="356" width="48" height="16" rx="8" fill="#42506e"/>`;
+  s+=`<text x="1860" y="404" text-anchor="middle" font-size="11.5" font-weight="700" fill="#bfe3d9">FUSB J9 — flash · console</text>`;
+  s+=`<text x="1860" y="420" text-anchor="middle" font-size="10" font-weight="700" fill="#ffd591">P4 app + logs</text>`;
+  s+=`<rect x="2272" y="344" width="96" height="40" rx="12" fill="#1b2434" stroke="#0d1420" stroke-width="2"/>`;
+  s+=`<rect x="2296" y="356" width="48" height="16" rx="8" fill="#42506e"/>`;
+  // v13: J1 MIPI DSI FPC connector glyph — the screen's 15-pin cable leaves the board's top edge
+  s+=`<rect x="2140" y="344" width="86" height="38" rx="6" fill="#0b2b26" stroke="#2a6d5c" stroke-width="1.6"/>`;
+  s+=`<rect x="2150" y="374" width="66" height="5" fill="#134e4a"/>`;
+  s+=`<text x="2183" y="360" text-anchor="middle" font-size="10" font-weight="800" fill="#ffd591">J1 DSI FPC</text>`;
+  s+=`<text x="2183" y="371" text-anchor="middle" font-size="8.5" fill="#bfe3d9">15P 1.0mm · Pi order</text>`;
+  s+=`<text x="2320" y="404" text-anchor="middle" font-size="11.5" font-weight="700" fill="#bfe3d9">HUSB J10 — HS OTG</text>`;
+  s+=`<text x="2320" y="420" text-anchor="middle" font-size="10" font-weight="700" fill="#ffd591">C61 flash via bridge fw</text>`;
+  // J11 microSD slot (internal) + EN/BOOT buttons + RGB
+  s+=`<rect x="2010" y="548" width="250" height="44" rx="6" fill="#0b2b26" stroke="#2a6d5c" stroke-width="1.6"/>`;
+  s+=`<text x="2135" y="566" text-anchor="middle" font-size="11" font-weight="800" fill="#ffd591">J11 microSD — INTERNAL</text>`;
+  s+=`<text x="2135" y="582" text-anchor="middle" font-size="10" fill="#bfe3d9">4-bit SDMMC · IO39-44 · LDO_VO4 rail</text>`;
+  s+=`<rect x="1812" y="556" width="44" height="26" rx="6" fill="#0b2b26" stroke="#2a6d5c"/><text x="1834" y="574" text-anchor="middle" font-size="10.5" fill="#bfe3d9">EN</text>`;
+  s+=`<rect x="2324" y="556" width="52" height="26" rx="6" fill="#0b2b26" stroke="#2a6d5c"/><text x="2350" y="574" text-anchor="middle" font-size="10.5" fill="#bfe3d9">BOOT</text>`;
+  s+=`<circle cx="2288" cy="530" r="7" fill="#7c3aed"/><text x="2266" y="534" text-anchor="end" font-size="10.5" fill="#bfe3d9">RGB (IO51)</text>`;
+  s+=`<text x="1812" y="530" font-size="10" font-weight="700" fill="#7fc9b8">J2 CSI FPC — idle</text>`;
+  // headers
+  s+=`<text x="1815" y="600" font-size="12" font-weight="800" fill="#bfe3d9">J3 · LEFT (27)</text>`;
+  s+=`<text x="2365" y="600" text-anchor="end" font-size="12" font-weight="800" fill="#bfe3d9">J4 · RIGHT (27)</text>`;
+  // left pins (J3)
+  const TAGCOL={ok:'#0e3a2a',spare:'#1c2740',strap:'#3a2f0a',psram:'#3a0d0d',usb:'#0b2b33',uart0:'#241a10',rgb:'#2a1440',pwr:'#0e2a33',gnd:'#241f14',c61:'#1e1b4b',sd:'#123a3f'};
+  const TAGTXT={ok:'#6ee7b7',spare:'#c9d7f2',strap:'#fbbf24',psram:'#fca5a5',usb:'#7dd3fc',uart0:'#fdba74',rgb:'#c084fc',pwr:'#67e8f9',gnd:'#d6cfa8',c61:'#a5b4fc',sd:'#99f6e4'};
+  LPINS.forEach((p,i)=>{
+    const y=lpY(i);
+    const tag = p.tag;
+    const net = p.net;
+    const pd  = p.d;
+    const warn = tag==='strap'||tag==='psram';
+    s+=`<rect x="${BRD.x-11}" y="${y-11}" width="22" height="22" rx="3" fill="#caa64b" stroke="#8a6d1a"/>`;
+    s+=`<rect x="${BRD.x+9}" y="${y-13}" width="88" height="26" rx="4" fill="${warn?'#3a1414':'#0b2b26'}"/>`;
+    s+=`<text x="${BRD.x+53}" y="${y+5}" text-anchor="middle" class="pin">${esc(p.p)}</text>`;
+    s+=`<rect x="${BRD.x+102}" y="${y-13}" width="${Math.max(120,net.length*7.6+16)}" height="26" rx="13" fill="${TAGCOL[tag]||'#0b2b26'}"/>`;
+    s+=`<text x="${BRD.x+110}" y="${y+5}" class="pnet" fill="${TAGTXT[tag]||'#bfe3d9'}">${esc(net)}</text>`;
+    s+=`<title>${esc(p.p)} — ${esc(pd)}</title>`;
+  });
+  RPINS.forEach((p,i)=>{
+    const y=rpY(i);
+    const tag = p.tag;
+    const net = p.net;
+    const pd  = p.d;
+    const warn = tag==='strap'||tag==='psram'||tag==='sd';
+    s+=`<rect x="${BRD.x+BRD.w-11}" y="${y-11}" width="22" height="22" rx="3" fill="#caa64b" stroke="#8a6d1a"/>`;
+    s+=`<rect x="${BRD.x+BRD.w-97}" y="${y-13}" width="88" height="26" rx="4" fill="${warn?'#3a1414':'#0b2b26'}"/>`;
+    s+=`<text x="${BRD.x+BRD.w-53}" y="${y+5}" text-anchor="middle" class="pin">${esc(p.p)}</text>`;
+    s+=`<rect x="${BRD.x+BRD.w-102-Math.max(120,net.length*7.6+16)}" y="${y-13}" width="${Math.max(120,net.length*7.6+16)}" height="26" rx="13" fill="${TAGCOL[tag]||'#0b2b26'}"/>`;
+    s+=`<text x="${BRD.x+BRD.w-110}" y="${y+5}" text-anchor="end" class="pnet" fill="${TAGTXT[tag]||'#bfe3d9'}">${esc(net)}</text>`;
+    s+=`<title>${esc(p.p)} — ${esc(pd)}</title>`;
+  });
+  s+=`</g>`;
+  // wires
+  activeWires().forEach((w,i)=>{
+    const col=hex(w.bus), thin=w.rank===3;
+    if(w.net==='MIPI_FFC'){   // v13: the FFC ribbon renders as a fat cable bundle (crossings: the thin wires hop over it)
+      s+=`<path d="${wirePath(COND[i])}" fill="none" stroke="#8fa3bd" stroke-width="13" stroke-linejoin="round" data-tip="MIPI FFC 15-pin 1.0 mm — DSI DATAP/N 0+1 · DSI CLKP/N · I2C SCL (IO8) · SDA (IO7) · GND · 3V3 out — J1 to the screen (Pi pin order, UG §2.5)"/>`;
+      s+=`<path d="${wirePath(COND[i])}" fill="none" stroke="#cbd5e1" stroke-width="3" stroke-dasharray="10 14" stroke-linecap="round"/>`;
+    } else {
+      s+=`<path d="${wirePath(COND[i])}" class="wire${thin?' thin':''}" stroke="${col}" data-tip="${esc(w.net)}"/>`;
+    }
+  });
+  // caps: legs + symbols
+  const ACAPS = activeCaps();
+  ACAPS.forEach(c=>{
+    c.legs.forEach((leg,j)=>{ const cd=CONDBY.get(900+ACAPS.indexOf(c)*10+j); if(cd) s+=`<path d="${wirePath(cd)}" class="wire thin" stroke="#475569"/>`; });
+    s+=capSymbol(c);
+  });
+  // inline resistors — orientation now follows each wire (vert flag); labels stay clear of the body
+  activeWires().forEach(w=>(w.inl||[]).forEach(r=>{ s+=resSymbol(r.at[0],r.at[1],r.ref,r.val,!!r.vert,r.side,r.below); }));
+  // junction dots
+  DOTS.forEach(d=>{ s+=`<circle cx="${d[0]}" cy="${d[1]}" r="5.2" fill="#1b2434"/>`; });
+  // wire net labels
+  activeWires().forEach(w=>{ if(w.label&&w.labAt) s+=`<text x="${w.labAt[0]}" y="${w.labAt[1]}" class="wlab" fill="${txt(w.bus)}">${esc(w.label)}</text>`; });
+  svg.innerHTML = s;
+  // v12: auto-fit callout titles — any title wider than its box gets uniformly squeezed (spacingAndGlyphs, imperceptible ≤10%)
+  svg.querySelectorAll('text.callt').forEach(t=>{
+    const cw = (+t.dataset.cw || 420) - 32;
+    if(t.getComputedTextLength() > cw){ t.setAttribute('textLength', cw); t.setAttribute('lengthAdjust','spacingAndGlyphs'); }
+  });
+}
+
+/* ==================================================================
+   PAN & ZOOM  (fit-on-load · wheel · drag · pinch · buttons)
+================================================================== */
+let vb = {x:-30, y:-30, w:W+60, h:H+60};
+function applyVB(){
+  svg.setAttribute('viewBox', `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
+  const r = svg.getBoundingClientRect();
+  const sc = Math.min(r.width/vb.w, r.height/vb.h)*100;
+  document.getElementById('zlvl').textContent = sc.toFixed(0)+'%';
+}
+function fitView(){
+  const r = svg.getBoundingClientRect();
+  if(r.width<10||r.height<10){ requestAnimationFrame(fitView); return; }
+  const pad=28;
+  vb = {x:-pad, y:-pad, w:W+2*pad, h:H+2*pad};
+  applyVB();
+}
+function clientToWorld(cx,cy){
+  const p = svg.createSVGPoint(); p.x=cx; p.y=cy;
+  return p.matrixTransform(svg.getScreenCTM().inverse());
+}
+function zoomAt(cx,cy,f){
+  const w0=clientToWorld(cx,cy);
+  const r = svg.getBoundingClientRect();
+  const fitW = W+56;
+  const minW = fitW*2.2, maxW = 200;      // allow zooming far OUT (user complaint!) and deep in
+  let nw = vb.w*f;
+  if(nw>minW) nw=minW; if(nw<maxW) nw=maxW;
+  const k = nw/vb.w;
+  vb = {x: w0.x-(w0.x-vb.x)*k, y: w0.y-(w0.y-vb.y)*k, w: vb.w*k, h: vb.h*k};
+  applyVB();
+}
+const stage = document.getElementById('stage');
+stage.addEventListener('wheel', e=>{ e.preventDefault();
+  const f = Math.pow(1.0016, -e.deltaY*(e.deltaMode===1?18:1));
+  zoomAt(e.clientX,e.clientY,f);
+},{passive:false});
+// pointer: pan + pinch
+const ptrs = new Map();
+let panStart=null, pinch0=null;
+stage.addEventListener('pointerdown', e=>{
+  ptrs.set(e.pointerId,[e.clientX,e.clientY]);
+  stage.setPointerCapture(e.pointerId);
+  if(ptrs.size===1){ stage.classList.add('dragging');
+    const m = svg.getScreenCTM(); panStart={x:e.clientX,y:e.clientY,vb:{...vb},a:m.a}; }
+  if(ptrs.size===2){ const a=[...ptrs.values()];
+    pinch0={d:Math.hypot(a[0][0]-a[1][0],a[0][1]-a[1][1]), vb:{...vb}}; panStart=null; }
+});
+stage.addEventListener('pointermove', e=>{
+  if(!ptrs.has(e.pointerId)) return;
+  ptrs.set(e.pointerId,[e.clientX,e.clientY]);
+  if(ptrs.size===1 && panStart){
+    const dx=(e.clientX-panStart.x)/panStart.a, dy=(e.clientY-panStart.y)/panStart.a;
+    vb={x:panStart.vb.x-dx, y:panStart.vb.y-dy, w:vb.w, h:vb.h}; applyVB();
+  } else if(ptrs.size===2 && pinch0){
+    const a=[...ptrs.values()];
+    const d=Math.hypot(a[0][0]-a[1][0],a[0][1]-a[1][1]);
+    const mx=(a[0][0]+a[1][0])/2, my=(a[0][1]+a[1][1])/2;
+    if(d>10) zoomAt(mx,my, pinch0.d/d);
+    pinch0.d=d;
+  }
+});
+function ptrUp(e){ ptrs.delete(e.pointerId); if(ptrs.size===0){stage.classList.remove('dragging'); panStart=null;} pinch0=null; }
+stage.addEventListener('pointerup', ptrUp); stage.addEventListener('pointercancel', ptrUp);
+stage.addEventListener('dblclick', e=>zoomAt(e.clientX,e.clientY,0.6));
+document.getElementById('zin').onclick = ()=>{const r=svg.getBoundingClientRect(); zoomAt(r.left+r.width/2, r.top+r.height/2, 0.75);};
+document.getElementById('zout').onclick = ()=>{const r=svg.getBoundingClientRect(); zoomAt(r.left+r.width/2, r.top+r.height/2, 1.35);};
+document.getElementById('zfit').onclick = fitView;
+window.addEventListener('resize', applyVB);
+window.addEventListener('keydown', e=>{
+  if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT') return;
+  if(e.key==='+'||e.key==='='){const r=svg.getBoundingClientRect(); zoomAt(r.left+r.width/2,r.top+r.height/2,0.75);}
+  if(e.key==='-'){const r=svg.getBoundingClientRect(); zoomAt(r.left+r.width/2,r.top+r.height/2,1.35);}
+  if(e.key==='0') fitView();
+});
+// v9: single build view — SENSOR VIEW toggle removed with the S3 platform swap
+// HUD tooltips
+svg.addEventListener('pointerover', e=>{
+  const t = e.target.closest('[data-tip]'); const hud=document.getElementById('hud');
+  if(t){ hud.innerHTML=`<b>${esc(t.getAttribute('data-tip'))}</b>`; hud.classList.add('on'); }
+});
+svg.addEventListener('pointerout', ()=>document.getElementById('hud').classList.remove('on'));
+/* ==================================================================
+   SIMULATION — power state machine, current draw, logic, recovery
+================================================================== */
+const SIMCFG = { nleds:8, vol:0.55 };   // shared with feasibility tab
+/* luminance guard — never render near-black state text on the dark panel */
+const legible = c => { let n=parseInt(c.slice(1),16), r=(n>>16)&255, g=(n>>8)&255, b=n&255;
+  let i=0; while(i<10 && (0.2126*r+0.7152*g+0.0722*b)<120){ r=Math.min(255,r+36); g=Math.min(255,g+36); b=Math.min(255,b+36); i++; }
+  return `rgb(${r},${g},${b})`; };
+const STATES = {
+ BOOT:      {c:'#94a3b8', d:'Boot + bounded NTP window (15–20 s). "--:--:--" until first sync. Checks NVS alarm log for un-acked TRIGGERED.'},
+ ACTIVE:    {c:'#34d399', d:'Full operation: DSI screen + GLTF viewport, BOTH radars ON (LD2450 via MOSFET + LD6003 via TPS62827 EN), SCD30 periodic reads, amp standby (SD low). Radar presence holds state.'},
+ DAY_IDLE:  {c:'#fbbf24', d:'Display off (backlight PWM 0% on IO26, LEDC 5 kHz; DSI host idle — ramps back in ~0.5 s). BOTH radars ON as wake source, P4 WFI (datasheet WAITI 23–56 mA — no light sleep: UART frames would be lost). OLED on.'},
+ NIGHT_IDLE:{c:'#818cf8', d:'Light sleep. Radars OFF (MOSFET for the LD2450 + TPS62827 EN for the LD6003), OLED self-refreshes, GPS holds time. Wake deadline = min(minute tick, T−10, T0, timer, 2 h NTP). The WAKE button (IO3, LP GPIO) wakes — the DSI touch has NO INT line (polled only while awake). LP offload (callout ⑩/F1): the LP core COULD service I2C/UART/1PPS in deep sleep — optional, NOT wired).'},
+ PRE_ALARM: {c:'#a78bfa', d:'T−10 (only when firing from a sleep state — positional rule). Bounded ~3 min NTP window, prep assets.'},
+ FULL_POWER:{c:'#fb923c', d:'T−1: ramp display, load GLTF from SD to PSRAM, amp un-mute prep.'},
+ ALARM:     {c:'#f87171', d:'T0 alarmFire(): sunrise light ramps 0→2 min on center LEDs; sound starts at +2 min, steps every 30 s. Brick 0.2→0.7 A.'},
+ DISMISSAL: {c:'#2dd4bf', d:'Press acknowledged → jumps straight to ACTIVE (a press is presence proof). NVS: ACKED.'},
+ AUTO_QUIET:{c:'#94a3b8', d:'No ack for 5 min → auto-quiet. Exits to DAY IDLE — never ACTIVE. NVS: NOT-ACKED.'},
+ GRACE:     {c:'#60a5fa', d:'30–60 min grace window after auto-quiet (re-arm monitoring), then DAY IDLE.'},
+ POWER_LOST:{c:'#3b82f6', d:'Brownout / brick unplugged. On reboot: TRIGGERED without ACK ⇒ 30 s warning, then REFIRE.'},
+};
+const S = {
+ state:'BOOT', t:22*3600+14*60, day:1, speed:60, timeValid:false, wifiUntil:-1,
+ alarmH:7, alarmM:0, alarmAt:null, lastPresence:-3600, presence:false, autoPresence:true, modePin:false,
+ stateSince:0, alarmStart:null, ntpLast:-99999, bootAt:0, recoveryWarnAt:null,
+ nvlog:[], log:[], peak:0, peakT:0, graceUntil:null, autoQuietAt:null,
+};
+const DAY_NAMES=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+const fmtT = t => { t=((t%86400)+86400)%86400; const h=Math.floor(t/3600),m=Math.floor(t%3600/60),s=Math.floor(t%60);
+  return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+String(s).padStart(2,'0'); };
+const isNight = t => { const h=(((t%86400)+86400)%86400)/3600; return h>=21||h<6.5; };
+function nextAlarmT(){ const now=((S.t%86400)+86400)%86400; let a=S.alarmH*3600+S.alarmM*60;
+  if(a<=now) a+=86400; return S.t + (a-now); }
+function slog(cls,msg){ S.log.push({t:fmtT(S.t),cls,msg}); if(S.log.length>140) S.log.shift(); }
+
+/* ---------- component power model (mA) — shared with feasibility ---------- */
+function computePower(st, o={}){
+  const nleds = o.nleds??SIMCFG.nleds, vol = o.vol??SIMCFG.vol;
+  const wifi = S.wifiUntil>S.t;
+  const alarmT = S.alarmStart!=null ? S.t-S.alarmStart : null;
+  const radar = (st==='ACTIVE'||st==='DAY_IDLE') ? 205 : 0;   // LD2450 ~70 mA (MOSFET leg) + LD6003 ~135 mA avg (TPS62827 buck) — 600 mA-class ms peaks ride C1∥C8/C10
+  const cpu = {BOOT:110,ACTIVE:110,DAY_IDLE:28,NIGHT_IDLE:2.5,PRE_ALARM:45,FULL_POWER:110,ALARM:110,
+               DISMISSAL:110,AUTO_QUIET:28,GRACE:2.5,POWER_LOST:0}[st]??20;   // P4 @400MHz class (Table 5-7: WAITI 23-56, dual-active 69-150 mA — ESTIMATES)
+  const scr5 = (st==='ACTIVE'||st==='FULL_POWER'||st==='ALARM'||st==='DISMISSAL') ? (st==='ALARM'||st==='FULL_POWER'?250:190) : 0;   // DSI screen 5V: 4.3-DSI-TOUCH-A — spec: supply ≥200 mA (typ TBD); model 250 mA @0xFF · 190 mA @0.75 — ESTIMATES
+  const scr33 = scr5>0 ? 45 : 0;     // screen 3V3 logic via the J1 FPC (DSI RX + panel logic, 4.3" class) — ESTIMATE
+  const oled = 8.5;
+  const sd = st==='ACTIVE' ? 40 : 0.15;      // SDMMC 4-bit reads (internal J11)
+  const scd30 = 19;                           // measuring continuously
+  const gps = 25;                             // tracking, always on (the timekeeper)
+  let amp=0.01, strip=0.65*nleds;
+  if(st==='FULL_POWER') amp=2.4;
+  if(st==='ALARM' && alarmT!=null){
+    amp=2.4;
+    if(alarmT>=120){ const step=Math.floor((alarmT-120)/30); amp += vol*660*Math.min(1,0.12+step*0.085); }
+    strip = Math.max(strip, alarmT<120 ? 180*(alarmT/120) : 180);
+  }
+  const board = cpu + (wifi?350:0);          // P4 + C61 (WiFi6 bursts ~350 mA class @3V3 — C6-family datasheet class)
+  const i33 = board+oled+sd+scd30+gps+scr33; // 3V3 domain = onboard DCDC (incl. the screen's 3V3 logic via J1 pins 14/15)
+  const i5 = radar+amp+strip+scr5;            // direct 5V-rail loads (bypass the J4-1 pin)
+  const dcdcIn = i33*3.3/5/0.92;              // DCDC 5→3.3 V conversion (η≈92% modelled)
+  const brick = i5 + dcdcIn;                  // the cut-cable RED wire / rail-head envelope
+  return {brick, i5, i33, dcdcIn, board, cpu, wifi, scr5, scr33, oled, sd, scd30, gps, radar, amp, strip, nleds,
+          flags:{screenOn:scr5>1, oledOn:true, radarOn:radar>0, ampOn:amp>1, stripMoving:strip>0.65*nleds+1,
+                 cpuMode: st==='NIGHT_IDLE'||st==='GRACE' ? 'light sleep' : st==='DAY_IDLE'||st==='AUTO_QUIET' ? 'P4 WFI' : cpu>90?'400 MHz':'boot',
+                 wifiOn:wifi, sdOn:sd>1, gpsOn:true, scd30On:true}};
+}
+
+/* ---------- state transitions ---------- */
+function setState(st, why){ if(S.state===st) return;
+  S.stateSince=S.t; S.state=st; slog('tr',`→ ${st} — ${why}`); }
+function fireAlarm(why){ S.alarmStart=S.t; S.nvlog.push({t:S.t,type:'TRIGGERED'});
+  slog('al',`ALARM FIRED (${why}) · NVS: TRIGGERED,<epoch>`); setState('ALARM',why); }
+function dismiss(){ S.nvlog.push({t:S.t,type:'ACKED'}); S.alarmStart=null; S.alarmAt=nextAlarmT();
+  slog('ok','Dismissed — press counts as presence · NVS: ACKED,<epoch>');
+  S.lastPresence=S.t; setState('DISMISSAL','ack press'); setTimeout(()=>{ if(S.state==='DISMISSAL') setState('ACTIVE','dismissal complete'); },900); }
+
+function simTick(dt){
+  const prev=S.t; S.t+=dt;
+  // NTP windows
+  if(S.timeValid && S.t-S.ntpLast>=7200){ S.ntpLast=S.t; S.wifiUntil=S.t+15;
+    slog('evt','NTP window: wifi on 15 s (bounded) → sync · esp_wifi_stop() before light sleep'); }
+  if(S.wifiUntil>0 && S.wifiUntil<=prev && S.timeValid===false){}
+  if(!S.timeValid && S.state==='BOOT' && S.t-S.bootAt>=18){ S.timeValid=true; S.ntpLast=S.t;
+    slog('ok','NTP sync acquired — clock valid'); setState('ACTIVE','time valid, user present'); }
+  // auto presence generator
+  if(S.autoPresence && S.state!=='ALARM' && Math.random()<dt/90){ S.lastPresence=S.t;
+    if(S.state==='DAY_IDLE'){ slog('evt','radar: PRESENCE → wake'); } }
+  const na=S.alarmAt, tta=na-S.t;
+  // boot-recovery refire (global — survives BOOT→ACTIVE transition)
+  if(S.recoveryWarnAt!=null && S.t>=S.recoveryWarnAt){
+    S.recoveryWarnAt=null;
+    slog('warn','BOOT RECOVERY: TRIGGERED without ACK — 30 s warning elapsed → REFIRE');
+    fireAlarm('boot-recovery refire'); return;
+  }
+  // absolute-time alarm crossing (immune to frame-skip at high speeds)
+  if(tta<=0 && !['ALARM','DISMISSAL','AUTO_QUIET','GRACE','BOOT','POWER_LOST'].includes(S.state)){
+    fireAlarm(['NIGHT_IDLE','PRE_ALARM','FULL_POWER'].includes(S.state)
+      ? 'T0 — alarmFire() (sleep path: T−10 → T−1 → T0)'
+      : 'T0 from '+S.state+' (positional rule: awake → straight to T0)');
+    return;
+  }
+  switch(S.state){
+    case 'BOOT':
+      break;
+    case 'ACTIVE':
+      if(!S.modePin && S.t-S.lastPresence>600)
+        setState(isNight(S.t)?'NIGHT_IDLE':'DAY_IDLE','no presence 10 min');
+      break;
+    case 'DAY_IDLE':
+      if(S.lastPresence>prev && S.lastPresence<=S.t) setState('ACTIVE','presence');
+      if(isNight(S.t)) setState('NIGHT_IDLE','21:00 — night window');
+      break;
+    case 'NIGHT_IDLE':
+      if(tta<=600 && tta>-1){ setState('PRE_ALARM','T−10 from sleep state'); S.wifiUntil=S.t+180;
+        slog('evt','pre-alarm NTP window: wifi on ≤ ~3 min (bounded) → sync · esp_wifi_stop() before sleep resumes'); }
+      else if(S.lastPresence>prev && S.lastPresence<=S.t){ setState('ACTIVE','WAKE button (IO3) — LP-GPIO wake'); }
+      break;
+    case 'PRE_ALARM':
+      if(tta<=60 && tta>-1) setState('FULL_POWER','T−1');
+      break;
+    case 'FULL_POWER':
+      if(tta<=0) fireAlarm('T0 — alarmFire()');
+      break;
+    case 'ALARM':
+      if(S.t-S.alarmStart>=300){ S.nvlog.push({t:S.t,type:'NOT-ACKED'}); S.autoQuietAt=S.t;
+        slog('warn','no ack 5 min → AUTO-QUIET · NVS: NOT-ACKED,<epoch>');
+        S.alarmAt=nextAlarmT();
+        setState('AUTO_QUIET','timeout'); }
+      break;
+    case 'AUTO_QUIET':
+      if(S.t-S.autoQuietAt>=20){ S.graceUntil=S.t+2700; setState('GRACE','45 min grace (30–60 min)'); }
+      break;
+    case 'GRACE':
+      if(S.t>=S.graceUntil) setState('DAY_IDLE','grace elapsed');
+      break;
+  }
+}
+
+/* ---------- brownout scenario ---------- */
+function brownout(){
+  if(S.state!=='ALARM'){ slog('warn','brownout demo only fires during ALARM'); return; }
+  slog('al','POWER LOST during ALARM (brownout) — caps discharge, NVS write is atomic');
+  S.t+=25; S.state='BOOT'; S.stateSince=S.t; S.bootAt=S.t; S.timeValid=false; S.alarmStart=null;
+  S.wifiUntil=S.t+16; S.alarmAt=nextAlarmT(); S.recoveryWarnAt=S.t+30;
+  slog('evt','reboot → alarm log scan: last entry TRIGGERED without ACK');
+  slog('evt','reboot NTP window: wifi on ≤ 20 s (bounded)');
+  slog('warn','30 s warning before refire…');
+}
+
+/* ---------- UI ---------- */
+function buildSim(){
+  document.getElementById('simBody').innerHTML = `
+  <div class="sim-wrap">
+   <div style="display:flex;flex-direction:column;gap:12px">
+    <div class="card"><h3><span class="dot"></span>CLOCK (simulated)</h3>
+      <div class="clockface mono" id="simClock">--:--:--</div>
+      <div class="dateface" id="simDate">—</div>
+      <div class="kv" style="margin-top:8px"><span class="k">NTP master · 2 h ticks · bounded windows</span><span class="v" id="simSync">syncing…</span></div>
+      <div class="kv"><span class="k">time speed</span><span class="v">
+        <span class="btnrow" style="margin:0">
+        <button class="act" data-sp="0">❚❚</button><button class="act" data-sp="1">1×</button>
+        <button class="act on" data-sp="60">60×</button><button class="act" data-sp="600">600×</button>
+        <button class="act" data-sp="3600">3600×</button></span></span></div>
+      <div class="field">alarm <input type="time" id="alarmTime" value="07:00">
+        <span class="fv" id="tta">—</span></div>
+      <div class="field">WS2812B LEDs <input type="range" id="nleds" min="4" max="60" value="8" step="1"><span class="fv" id="nledsV">8</span></div>
+      <div class="field">alarm volume <input type="range" id="vol" min="10" max="100" value="55" step="5"><span class="fv" id="volV">55%</span></div>
+    </div>
+    <div class="card"><h3><span class="dot"></span>INPUTS &amp; SCENARIOS</h3>
+      <div class="btnrow">
+        <button class="act" id="btnPresence">👤 presence pulse</button>
+        <button class="act on" id="btnAuto">AUTO presence</button>
+        <button class="act" id="btnModePin">📌 MODE PIN (stay ACTIVE)</button>
+      </div>
+      <div class="btnrow">
+        <button class="act primary" id="btnTouch">✋ TOUCH · WAKE BTN (IO3 — night wake / dismiss)</button>
+      </div>
+      <div class="btnrow">
+        <button class="act" id="btnSkip">⏩ jump to T−12 min</button>
+        <button class="act danger" id="btnBrownout">⚡ brownout during ALARM</button>
+      </div>
+      <div class="leadnote"> positional pre-alarm rule: T−10 sequence only fires from a sleep state; from ACTIVE/DAY IDLE the alarm goes straight to T0.</div>
+    </div>
+    <div class="card"><h3><span class="dot"></span>NVS ALARM LOG (atomic, survives brownout)</h3>
+      <div class="nvstable" id="nvlog"><div class="nvrow"><span>— no entries —</span></div></div>
+      <div class="leadnote">boot rule: TRIGGERED without ACK ⇒ refire after 30 s warning.</div>
+    </div>
+   </div>
+   <div style="display:flex;flex-direction:column;gap:12px">
+    <div class="card"><h3><span class="dot"></span>STATE</h3>
+      <div class="statebox" id="statebox"><div class="sn">—</div><div class="sd"></div><div class="since mono"></div></div>
+      <div class="btnrow"><button class="act primary" id="btnDismiss">✔ DISMISS ALARM</button></div>
+      <div class="kv" id="wakeRow" style="display:none"><span class="k">next light-sleep wake</span><span class="v acc" id="wakeV">—</span></div>
+    </div>
+    <div class="card"><h3><span class="dot"></span>POWER (brick → cut USB-A cable · 5V/2A · v16 P4+C61)</h3>
+      <div class="pwr">
+        <div class="pwrbar"><div class="pwrfill" id="pwrFill"></div><div class="pwrpeak" id="pwrPeak"></div><div class="pwrmark"></div></div>
+        <div class="num"><span>brick draw <b class="mono" id="pwrNum">—</b></span><span>peak <span class="mono" id="pwrPeakV" style="color:var(--warn)">—</span></span><span>limit 2000 mA</span></div>
+        <div class="kv" style="margin-top:6px"><span class="k">5V-rail loads (radar legs + amp + strip + DSI screen)</span><span class="v mono" id="pwr5">—</span></div>
+        <div class="kv"><span class="k">3V3 domain (board + OLED + SD + SCD30 + GPS + screen logic)</span><span class="v mono" id="pwr33">—</span></div>
+        <div class="kv"><span class="k">headroom to 2 A brick</span><span class="v acc" id="pwrHead">—</span></div>
+        <div class="kv"><span class="k">path</span><span class="v">RED wire → 5V rail (parallel taps) · J4-1 pin = DCDC domain only · RED feed ≤ ~2 A · 22 AWG, short</span></div>
+        <div class="kv"><span class="k">model basis</span><span class="v">P4 currents: datasheet Table 5-7 class · C61 WiFi bursts: C6-family class · all ESTIMATES</span></div>
+      </div>
+    </div>
+    <div class="card"><h3><span class="dot"></span>MODULES — on/off + current</h3>
+      <div class="lamps" id="lamps"></div>
+    </div>
+    <div class="card"><h3><span class="dot"></span>ALARM SEQUENCE TIMELINE</h3>
+      <div id="tlwrap"><div class="tlbar" id="tlbar"></div><div class="tlaxis" id="tlaxis"><span>T0</span><span>+2 min</span><span>+5 min</span></div></div>
+      <div class="kv" style="margin-top:6px"><span class="k">light ramp</span><span class="v mono" id="tlL">—</span></div>
+      <div class="kv"><span class="k">audio ramp</span><span class="v mono" id="tlA">—</span></div>
+    </div>
+   </div>
+   <div style="display:flex;flex-direction:column;gap:12px">
+    <div class="card"><h3><span class="dot"></span>STATE MACHINE</h3>
+      <div class="diagbox"><svg id="stDiag" viewBox="0 0 440 350" style="width:100%;display:block"></svg></div>
+     <div class="leadnote"> grey edges = exits to DAY IDLE never ACTIVE (auto-quiet rule). Night wake = the WAKE button on IO3 (LP GPIO) — the DSI touch (GT911, I2C-polled) has no INT line on the 15-pin FFC.</div>
+    </div>
+    <div class="card"><h3><span class="dot"></span>EVENT LOG</h3>
+      <div class="logbox" id="logbox"></div>
+    </div>
+   </div>
+  </div>`;
+  // events
+  document.querySelectorAll('#simBody [data-sp]').forEach(b=>b.onclick=()=>{
+    S.speed=+b.dataset.sp; document.querySelectorAll('#simBody [data-sp]').forEach(x=>x.classList.toggle('on',x===b)); });
+  document.getElementById('alarmTime').onchange=e=>{ const [h,m]=e.target.value.split(':').map(Number);
+    S.alarmH=h; S.alarmM=m; S.alarmAt=nextAlarmT(); slog('evt',`alarm set to ${e.target.value}`); };
+  document.getElementById('nleds').oninput=e=>{ SIMCFG.nleds=+e.target.value; document.getElementById('nledsV').textContent=e.target.value; };
+  document.getElementById('vol').oninput=e=>{ SIMCFG.vol=+e.target.value/100; document.getElementById('volV').textContent=e.target.value+'%'; };
+  document.getElementById('btnPresence').onclick=()=>{ S.lastPresence=S.t; slog('evt','manual presence pulse'); };
+  document.getElementById('btnAuto').onclick=e=>{ S.autoPresence=!S.autoPresence; e.target.classList.toggle('on',S.autoPresence); };
+  document.getElementById('btnModePin').onclick=e=>{ S.modePin=!S.modePin; e.target.classList.toggle('on',S.modePin);
+    slog('evt',S.modePin?'MODE PIN set — timer running, stays ACTIVE':'MODE PIN cleared'); };
+  document.getElementById('btnTouch').onclick=()=>{ S.lastPresence=S.t;
+    if(S.state==='ALARM'){ dismiss(); } else if(S.state==='NIGHT_IDLE'){ slog('evt','WAKE button → IO3 LP-GPIO wake (DSI touch cannot wake: no INT line)'); setState('ACTIVE','wake button'); }
+    else slog('evt','touch press (GT911 polled while display on)'); };
+  document.getElementById('btnSkip').onclick=()=>{ S.alarmAt=nextAlarmT(); S.t=S.alarmAt-720; S.lastPresence=S.t;
+    slog('evt',`time jumped to ${fmtT(S.t)} (T−12 min)`); if(S.state==='ACTIVE'||S.state==='DAY_IDLE'){ if(isNight(S.t)) setState('NIGHT_IDLE','jumped into night window'); } };
+  document.getElementById('btnBrownout').onclick=brownout;
+  document.getElementById('btnDismiss').onclick=()=>{ if(S.state==='ALARM') dismiss(); else slog('warn','nothing to dismiss'); };
+}
+const DIAGNODES={ NIGHT_IDLE:[20,30],PRE_ALARM:[20,105],FULL_POWER:[20,180],ALARM:[20,255],
+  ACTIVE:[170,67],DAY_IDLE:[170,180],AUTO_QUIET:[170,255],BOOT:[300,30],DISMISSAL:[300,105],GRACE:[300,255]};
+const DIAGEDGES=[['BOOT','ACTIVE'],['ACTIVE','DAY_IDLE'],['ACTIVE','NIGHT_IDLE'],['DAY_IDLE','ACTIVE'],['NIGHT_IDLE','ACTIVE'],
+ ['NIGHT_IDLE','PRE_ALARM'],['PRE_ALARM','FULL_POWER'],['FULL_POWER','ALARM'],['ACTIVE','ALARM'],['ALARM','DISMISSAL'],
+ ['DISMISSAL','ACTIVE'],['ALARM','AUTO_QUIET'],['AUTO_QUIET','GRACE'],['GRACE','DAY_IDLE'],['BOOT','ALARM']];
+function drawDiag(){
+  let s='';
+  DIAGEDGES.forEach(([a,b])=>{ const A=DIAGNODES[a],B=DIAGNODES[b];
+    s+=`<line x1="${A[0]+50}" y1="${A[1]+18}" x2="${B[0]+50}" y2="${B[1]+18}" stroke="#2a3a5e" stroke-width="1.6"/>`; });
+  Object.entries(DIAGNODES).forEach(([n,[x,y]])=>{
+    const cur = n===S.state; const col=STATES[n]?STATES[n].c:'#64748b';
+    s+=`<rect x="${x}" y="${y}" width="100" height="36" rx="8" fill="${cur?col:'#131d33'}" stroke="${cur?col:'#2a3a5e'}" stroke-width="${cur?2.5:1.4}"/>`;
+    s+=`<text x="${x+50}" y="${y+23}" text-anchor="middle" font-size="11.5" font-weight="700" fill="${cur?'#0a0f1a':'#9db4dd'}">${n.replace('_',' ')}</text>`; });
+  document.getElementById('stDiag').innerHTML=s;
+}
+const LAMPS=[['screenOn','DSI screen','scr5'],['oledOn','OLED night','oled'],['radarOn','Radars ×2 (MOSFET + TPS62827 EN)','radar'],
+ ['ampOn','MAX98357','amp'],['stripMoving','WS2812B','strip'],['wifiOn','C61 WiFi (NTP)',null],['sdOn','microSD (int.)','sd'],['gpsOn','GPS (always on)',null],['scd30On','SCD30',null]];
+function updLamps(p){
+  document.getElementById('lamps').innerHTML = LAMPS.map(([k,nm,key])=>{
+    const on=p.flags[k]; const ma = key ? (p[key]!=null?(p[key]<10?p[key].toFixed(1):Math.round(p[key])):'') : (k==='wifiOn'?(p.wifi?350:0):'');
+    return `<div class="lamp ${on?'on':''}"><span class="led"></span><span class="nm">${nm}</span><span class="ma mono">${on?ma+' mA':'off'}</span></div>`;
+  }).join('') + `<div class="lamp"><span class="led" style="background:${p.flags.cpuMode.includes('sleep')?'#818cf8':'#34d399'}"></span><span class="nm">CPU</span><span class="ma mono">${p.flags.cpuMode}</span></div>`;
+}
+function updSimUI(){
+  const p=computePower(S.state);
+  const cf=document.getElementById('simClock');
+  cf.textContent = S.timeValid?fmtT(S.t):'--:--:--';
+  cf.className='clockface mono '+(S.timeValid?'sync':'nosync');
+  document.getElementById('simDate').textContent = `${DAY_NAMES[(S.day-1)%7]} · day ${S.day} · ${isNight(S.t)?'night window (21:00–06:30)':'day window'}`;
+  document.getElementById('simSync').textContent = S.wifiUntil>S.t?'NTP window open':(S.timeValid?'synced (2 h ticks)':'awaiting first sync');
+  const na=S.alarmAt, tta=na-S.t;
+  document.getElementById('tta').textContent = `T−${fmtT(Math.max(0,tta))}`;
+  // state box
+  const st=STATES[S.state]||{c:'#666',d:''}; const sb=document.getElementById('statebox');
+  sb.style.borderColor=st.c; sb.style.background=st.c+'22';
+  sb.querySelector('.sn').textContent=S.state.replace('_',' ');
+  sb.querySelector('.sn').style.color=legible(st.c);
+  sb.querySelector('.sd').textContent=st.d;
+  sb.querySelector('.since').textContent=`in state ${Math.round(S.t-S.stateSince)} s (sim) · entered ${fmtT(S.stateSince)}`;
+  document.getElementById('btnDismiss').style.display = S.state==='ALARM'?'inline-block':'none';
+  // wake deadline
+  const wr=document.getElementById('wakeRow');
+  if(S.state==='NIGHT_IDLE'||S.state==='GRACE'){
+    wr.style.display='flex';
+    const evs=[['minute rollover', Math.ceil(S.t/60)*60],['T−10', na-600],['T0', na],['NTP 2 h tick', S.ntpLast+7200]];
+    const nx=evs.filter(e=>e[1]>S.t).sort((a,b)=>a[1]-b[1])[0];
+    document.getElementById('wakeV').textContent = nx?`${nx[0]} @ ${fmtT(nx[1])}`:'—';
+  } else wr.style.display='none';
+  // power
+  document.getElementById('pwrFill').style.width = Math.min(100,p.brick/2000*100)+'%';
+  if(p.brick>S.peak||S.t-S.peakT>300){ if(p.brick>S.peak){S.peak=p.brick;} S.peakT=S.t; }
+  if(S.t-S.peakT>300) S.peak=Math.max(p.brick,S.peak*0.98);
+  document.getElementById('pwrPeak').style.left = Math.min(100,S.peak/2000*100)+'%';
+  document.getElementById('pwrNum').textContent = Math.round(p.brick)+' mA';
+  document.getElementById('pwrPeakV').textContent = Math.round(S.peak)+' mA';
+  document.getElementById('pwr5').textContent = Math.round(p.i5)+' mA';
+  document.getElementById('pwr33').textContent = Math.round(p.i33)+' mA';
+  document.getElementById('pwrHead').textContent = Math.round(2000-p.brick)+' mA ('+(100-p.brick/2000*100).toFixed(0)+'%)';
+  updLamps(p);
+  // alarm timeline
+  const at = S.alarmStart!=null? S.t-S.alarmStart : (S.state==='PRE_ALARM'||S.state==='FULL_POWER'? (na-S.t):null);
+  const tlbar=document.getElementById('tlbar');
+  if(S.state==='ALARM'&&at!=null){
+    const seg=(a,b,col)=>`<div class="tlseg" style="width:${(b-a)/300*100}%;background:${col}"></div>`;
+    tlbar.innerHTML = seg(0,120,'#f59e0b')+seg(120,300,'#ef4444');
+    document.getElementById('tlaxis').innerHTML='<span>T0</span><span>+2 min (sound begins)</span><span>+5 min → auto-quiet</span>';
+    const light = at<120? Math.round(at/120*180) : 180;
+    const step = at>=120? Math.floor((at-120)/30)+1 : 0;
+    document.getElementById('tlL').textContent = light+' mA ('+Math.round(light/180*100)+'%)';
+    document.getElementById('tlA').textContent = at<120?'silent (light-only phase)':`step ${step} · ${Math.round(p.amp)} mA`;
+  } else if(at!=null && S.state!=='ALARM'){
+    tlbar.innerHTML=`<div class="tlseg" style="width:100%;background:#7c3aed"></div>`;
+    document.getElementById('tlaxis').innerHTML=`<span>now</span><span>T−1</span><span>T0</span>`;
+    document.getElementById('tlL').textContent='pre-alarm phase';
+    document.getElementById('tlA').textContent='amp still muted';
+  } else {
+    tlbar.innerHTML=`<div class="tlseg" style="width:100%;background:#1e2a44"></div>`;
+    document.getElementById('tlaxis').innerHTML='<span>—</span><span>alarm inactive</span><span>—</span>';
+    document.getElementById('tlL').textContent='—'; document.getElementById('tlA').textContent='—';
+  }
+  // nvlog
+  const nv=document.getElementById('nvlog');
+  nv.innerHTML = S.nvlog.length? S.nvlog.slice(-6).map(e=>{
+    const last=S.nvlog[S.nvlog.length-1];
+    return `<div class="nvrow ${e.type!=='ACKED'&&e===last?'hl':''}"><span>${e.type}</span><span>&lt;epoch ${Math.floor(e.t)}&gt;</span></div>`;
+  }).join('') : '<div class="nvrow"><span>— no entries —</span></div>';
+  // log
+  const lb=document.getElementById('logbox');
+  lb.innerHTML=S.log.slice(-70).map(l=>`<div class="le ${l.cls}"><span class="lt">${l.t}</span><span>${esc(l.msg)}</span></div>`).join('');
+  lb.scrollTop=lb.scrollHeight;
+  drawDiag();
+}
+let lastWall=performance.now();
+function simLoop(){
+  const now=performance.now(), dtw=Math.min(0.25,(now-lastWall)/1000); lastWall=now;
+  const prevDay=Math.floor(S.t/86400);
+  if(S.speed>0) simTick(dtw*S.speed);
+  if(Math.floor(S.t/86400)>prevDay){ S.day+= Math.floor(S.t/86400)-prevDay; }
+  updSimUI();
+  requestAnimationFrame(simLoop);
+}
+/* ==================================================================
+   PIN MAP TAB
+================================================================== */
+function buildPinmap(){
+  const tagchip = {ok:'<span class="tagchip t-ok">USED</span>', spare:'<span class="tagchip t-spare">SPARE</span>',
+    strap:'<span class="tagchip t-strap">STRAP-CAUTION</span>', psram:'<span class="tagchip t-psram">FORBIDDEN</span>',
+    usb:'<span class="tagchip t-usb">USB</span>', uart0:'<span class="tagchip t-uart0">CONSOLE</span>', rgb:'<span class="tagchip t-rgb">RGB</span>',
+    pwr:'<span class="tagchip t-ok">POWER</span>', gnd:'<span class="tagchip t-gnd">GND</span>',
+    c61:'<span class="tagchip t-c61">C61</span>', sd:'<span class="tagchip t-sd">INT-SD</span>'};
+  const row = (p,i,y) => {
+    const nets = `<span class="netchip" style="background:${txt(p.bus)}">${esc(p.net)}</span>`;
+    return `<tr><td class="pin mono">${esc(p.p)}</td><td>${nets}</td><td>${tagchip[p.tag]||''}<span class="note">${esc(p.d)}</span></td><td class="mono" style="color:var(--txt3)">${y}</td></tr>`;
+  };
+  const jgrid = () => {
+    return `<div class="pm-grid">
+   <table class="pmt"><caption>J3 — LEFT HEADER (top → bottom · 27 pins)</caption><tr><th>PIN</th><th>NET</th><th>STATUS / NOTES</th><th>y*</th></tr>${LPINS.map((p,i)=>row(p,i,lpY(i))).join('')}</table>
+   <table class="pmt"><caption>J4 — RIGHT HEADER (top → bottom · 27 pins)</caption><tr><th>PIN</th><th>NET</th><th>STATUS / NOTES</th><th>y*</th></tr>${RPINS.map((p,i)=>row(p,i,rpY(i))).join('')}</table></div>`;
+  };
+  let h=`<div><p class="leadnote"><b>THE BUILD (v18 — WT9932P4C61-TINY · PIN MAP = FIRMWARE MAP, sensor_hal.h · MIPI DSI SCREEN):</b> ESP32-P4 owns every peripheral — the 4.3" DSI panel (<b>Waveshare 4.3-DSI-TOUCH-A: ST7701S · GT911 · 480×800 · 500 cd/m²</b>) rides the board's own <b>J1 FPC</b> (15-pin, Pi order: 2 DSI lanes + CLK on dedicated pads; GT911 touch @0x5D via the ribbon onto the <b>IO16/17 I2C0 bus</b>, POLLED — no INT line; backlight = <b>PWM on IO26, LEDC 5 kHz</b>; 3V3 out on pins 14/15) with power from its own 5V rail tap (≥0.2 A class + C8). GPS on UART2 (IO45/46) with 1PPS hardware-captured on IO20 (MCPWM), LD2450 on UART1 (IO32/33), LD6003 (base heart-rate module — confirmed) on <b>UART3 (IO18/19)</b> behind its own <b>TI TPS62827 buck</b> (4 A · Vin 2.4–5.5 V · fixed 3.3 V out · 2.2 MHz · EN = <b>IO7 LD6003_EN</b>, VIH ≥1.0 V / VIL ≤0.4 V — never floating) on the switched leg, OLED + SCD30 + VEML7700(0x10) on <b>I2C0 (IO16/17)</b>, I2S amp (IO4-6 + IO9), WS2812B data direct (IO10 — no shifter), RADAR_EN (IO21 — LD2450 MOSFET only), WAKE button (IO3, LP GPIO) · ALARM TOGGLE (IO1 — SPST to GND, LP GPIO). The C61 is a STANDALONE protocol client (UART RPC over IO14/15) — the joystick-on-C61 plan is RETIRED (v17). microSD = the INTERNAL J11 slot (IO39-44, 4-bit SDMMC). DHT22: never fitted. SPI MSP3520 screen: retired (v13).</p>${jgrid()}</div>
+  <p class="leadnote">P4 GPIO budget (v18, firmware map): <b>18 used — IO1 ALM_SW · IO3 WAKE · IO4/5/6 I2S · IO7 LD6003_EN (TPS62827 EN) · IO8 VEML7700_INT (optional) · IO9 AMP_SD · IO10 WS_DIN · IO16/17 I2C0 · IO18/19 UART3 · IO20 PPS_CAP · IO21 RADAR_EN · IO26 BL_PWM · IO32/33 UART1 · IO45/46 UART2</b> · clean spares: IO11, IO22, IO23, IO27, IO28-31, IO37, IO38, IO49, IO50 · 2 VO4-cautious spares (IO47, IO48) · 3 strap-cautious spares (IO34, IO35, IO36 — plus IO37/IO38 now strap-cautious frees) · 6 consumed by the internal microSD (IO39-44). The DSI screen freed the old SPI bus outright. C61 side: IO9 = C61 BOOT; the joystick-on-C61 plan is RETIRED — the C61 is a protocol client (UART RPC IO14/15). Strapping on the P4: IO34-38 latched at reset, freed after (datasheet §3.1). <b>LP domain (callout ⑩ + F1): the VDD_LP header pins are IO3-6 · IO9 · IO10 · IO11 — LP UART/I2C can route to any of them via the LP GPIO Matrix; the offload is a documented OPTION, wiring unchanged.</p>`;
+  // plug lists
+  const plug = (pin,fn,to,note) => `<tr><td class="pin mono">${pin}</td><td>${fn}</td><td class="m mono">${to}</td><td class="note">${note||''}</td></tr>`;
+  h+=`<div class="pm-grid" style="margin-top:14px">
+   <table class="pmt"><caption>DSI SCREEN — J1 FFC CONNECTION LIST (UG V1.0 §2.5 J1 · Pi pin order · 15-pin 1.0 mm FFC)</caption>
+    <tr><th>J1 PIN</th><th>SIGNAL</th><th>CARRIES</th><th>NOTE</th></tr>
+    ${plug('1 · GND','ground','in the FFC','screen logic return (power GND uses its own wire)')}
+    ${plug('2 · DSI_DATAN1','lane 1 N','2-lane DPHY diff pair','dedicated P4 pads — NOT GPIOs (datasheet pins 34-40)')}
+    ${plug('3 · DSI_DATAP1','lane 1 P','2-lane DPHY diff pair','≤1.5 Gbps/lane — 480×800@60 ≈ 220 Mbps/lane')}
+    ${plug('4 · GND','ground','in the FFC','')}
+    ${plug('5 · DSI_CLKN','DSI clock N','diff pair','video-mode pixel clock')}
+    ${plug('6 · DSI_CLKP','DSI clock P','diff pair','')}
+    ${plug('7 · GND','ground','in the FFC','')}
+    ${plug('8 · DSI_DATAN0','lane 0 N','2-lane DPHY diff pair','')}
+    ${plug('9 · DSI_DATAP0','lane 0 P','2-lane DPHY diff pair','')}
+    ${plug('10 · GND','ground','in the FFC','')}
+    ${plug('11 · SCL','(ribbon) I2C — GT911 rides the DSI ribbon to the IO16/17 I2C0 bus','GT911 touch @ 0x5D — POLLED','v17: the ribbon carries the touch onto the main I2C0 bus (IO16/17, 100 kHz — SCD30-capped); the dedicated FPC-I2C-on-IO7/IO8 story was legacy')}
+    ${plug('12 · SDA','(ribbon) I2C — GT911 @ 0x5D','no INT line on the ribbon','Goodix polled at ~30 Hz while the display is on; no clash with OLED 0x3C · SCD30 0x61 · VEML7700 0x10')}
+    ${plug('13 · GND','ground','in the FFC','')}
+    ${plug('14 · VCC','3.3 V OUTPUT','screen 3V3 logic (≈45 mA class)','board DCDC OUT — never inject 3.3 V here (UG: "Do not use as power input" applies reversed too)')}
+    ${plug('15 · VCC','3.3 V OUTPUT','parallels pin 14','')}
+   </table>
+   <table class="pmt"><caption>DSI SCREEN — POWER INPUT (separate 2-pin connector on the panel)</caption>
+    <tr><th>PIN</th><th>FUNCTION</th><th>GOES TO</th><th>NOTE</th></tr>
+    ${plug('5V','screen power (backlight + panel)','5V rail tap (2600,240)','Waveshare 4.3-DSI-TOUCH-A: 5 V ⎓ supply ≥200 mA (spec 4.75–5.25 V; typ/max TBD — model 250 mA full backlight) — C8 100µF hangs at this feed (rail-head C1 1000µF backstops ms bursts)')}
+    ${plug('GND','ground return','GND rail','descent at the screen GND pin (2700)')}
+   </table>
+   <table class="pmt"><caption>JOYSTICK — 8-PIN PLUG LIST — RETIRED PLAN (v17: not built; kept for reference)</caption>
+    <tr><th>PIN</th><th>FUNCTION</th><th>GOES TO</th><th>NOTE</th></tr>
+    ${plug('COM','common','GND collector (left zone)','retired — all buttons close to GND')}
+    ${plug('UP','button','C61_IO0 (J3-10)','retired — input + internal pull-up')}
+    ${plug('DWN','button','C61_IO1 (J3-11)','retired — input + internal pull-up')}
+    ${plug('LFT','button','C61_IO4 (J3-12)','retired — strap MTDI')}
+    ${plug('RHT','button','C61_IO5 (J3-13)','retired')}
+    ${plug('MID','button','C61_IO6 (J3-14)','retired')}
+    ${plug('SET','button','C61_IO7 (J3-15)','retired — strap')}
+    ${plug('RST','button','C61_IO8 (J3-16)','retired — strap (boot bit with IO9)')}
+   </table></div>`;
+  h+=`<div class="pm-grid" style="margin-top:14px">
+   <table class="pmt"><caption>GPS MODULE — QUESCAN AN3126 M10 · 5-PIN PLUG LIST</caption>
+    <tr><th>PIN</th><th>FUNCTION</th><th>GOES TO</th><th>NOTE</th></tr>
+    ${plug('1 · 1PPS','pulse-per-second OUT','IO20 (J3-24)','3.3 V ~100 ms pulse · MCPWM capture latches the edge IN HARDWARE — zero ISR-dispatch jitter · RMC names the second, this edge pins WHEN it began')}
+    ${plug('2 · RX','config input ← P4','IO46 (J4-6)','UART2 TX — send config (baud, sentence set); 9600 default')}
+    ${plug('3 · TX','NMEA output → P4','IO45 (J4-7)','UART2 RX — RMC time+date @ 9600 · 1 Hz · idle during night light sleep (RX gated) — RTC holds, first RMC after wake re-anchors ≤ 1 s')}
+    ${plug('4 · GND','ground','GND rail (east drop)','')}
+    ${plug('5 · VCC','power 3.3 V','3V3 rail trunk','~25 mA tracking / ~35 mA acquiring · always on')}
+   </table>
+   <table class="pmt"><caption>SCD30 CO₂ SENSOR — 4-PIN PLUG LIST</caption>
+    <tr><th>PIN</th><th>FUNCTION</th><th>GOES TO</th><th>NOTE</th></tr>
+    ${plug('VDD','power 3.3 V','3V3 trunk (junction)','~19 mA while measuring · 3.3–5.5 V — run at 3V3 to match bus levels')}
+    ${plug('GND','ground','GND trunk (junction)','joins the OLED GND descent')}
+    ${plug('SCL','I2C clock','IO17 (taps the OLED SCL trunk)','100 kHz max (Sensirion suggests ≤50 kHz) · clock stretching handled by the driver')}
+    ${plug('SDA','I2C data','IO16 (taps the OLED SDA trunk)','address 0x61 (OLED 0x3C — no clash)')}
+   </table></div>`;
+  h+=`<div class="pm-grid" style="margin-top:14px">
+   <table class="pmt"><caption>LD2450 RADAR — 4-PIN PLUG LIST (radar 1)</caption>
+    <tr><th>PIN</th><th>FUNCTION</th><th>GOES TO</th><th>NOTE</th></tr>
+    ${plug('5V','power','SW 5V (switched leg)','~50–120 mA by variant (70 modelled) · OFF in NIGHT IDLE via the MOSFET')}
+    ${plug('GND','ground','GND rail','')}
+    ${plug('TX','target data → P4','IO32 (J4-20)','UART1 RX · 256000 8N1 · 3.3 V logic')}
+    ${plug('RX','config ← P4','IO33 (J4-21)','UART1 TX')}
+   </table>
+   <table class="pmt"><caption>LD6003 RADAR — 4-PIN + ITS TPS62827 BUCK (radar 2 — BASE module CONFIRMED)</caption>
+    <tr><th>PIN</th><th>FUNCTION</th><th>GOES TO</th><th>NOTE</th></tr>
+    ${plug('VCC','power 3.3 V — NEVER 5 V','TPS62827 OUT (C10)','Hi-Link spec: 3.1–3.5 V · ripple ≤50 mV · source ≥1 A · ~135 mA avg, ≤600 mA acquisition peaks')}
+    ${plug('GND','ground','GND rail','')}
+    ${plug('TX','breathing + heart-rate frames → P4','IO18','UART3 RX · 115200 8N1 · 3.3 V logic · BASE heart-rate module — Hi-Link binary protocol (0x55 0xAA frame header) · v17: firmware map pins UART3 on IO18 (no strap caveats, no ROM-boot stray bytes)')}
+    ${plug('RX','config ← P4','IO19','UART3 TX · v17 realignment (was IO38 — strap-freed pin)')}
+    ${plug('BUCK IN','5 V in (same switched leg)','SW 5V (MOSFET out)','TI TPS62827 buck: 4 A max · Vin 2.4–5.5 V · Vout 0.6–4 V (module = fixed 3.3 V) · 2.2 MHz · C9 4.7µF at IN (TI BOM)')}
+    ${plug('BUCK EN','enable','IO7 (LD6003_EN)','v17: EN = the LD6003 gate — VIH ≥1.0 V, VIL ≤0.4 V, do NOT leave floating; EN low = shutdown ~0.5 µA')}
+    ${plug('BUCK OUT','3.3 V out','LD6003 VCC (C10)','C10 100µF at OUT (TI BOM wants ≥22 µF — exceeded) · measure 3.3 V here before the first radar wiring session')}
+   </table></div>`;
+  h+=`<div class="pm-grid" style="margin-top:14px">
+   <table class="pmt"><caption>BUS ALLOCATION (P4)</caption>
+    <tr><th>BUS</th><th>PINS</th><th>DEVICES</th></tr>
+    <tr><td><b style="color:#0e7490">I2C0</b></td><td class="m mono">IO16 SDA · IO17 SCL</td><td>SSD1306 OLED (0x3C) · SCD30 (0x61) · VEML7700 (0x10) · GT911 (0x5D via the DSI ribbon, polled) — pull-ups onboard · bus capped at 100 kHz by the SCD30</td></tr>
+    <tr><td><b style="color:#8fa3bd">MIPI DSI</b></td><td class="m mono">dedicated pads (chip pins 34-40)</td><td>the 4.3" screen (ST7701S) — 2 lanes + CLK, DPHY v1.1 ≤1.5 Gbps/lane (480×800@60 ≈ 220 Mbps/lane), video mode from a PSRAM framebuffer (esp_lcd_dpi): zero GPIOs, zero per-frame CPU · touch GT911 rides the ribbon onto I2C0 (no dedicated FPC I2C anymore)</td></tr>
+    <tr><td><b style="color:#7c3aed">I2S</b></td><td class="m mono">IO4 BCLK · IO5 LRC · IO6 DIN · IO9 SD</td><td>MAX98357A amp (P4 has 3 I2S controllers; SD = shutdown/channel)</td></tr>
+    <tr><td><b style="color:#a05e17">UART1</b></td><td class="m mono">IO32 RX · IO33 TX</td><td>LD2450 radar @ 256000 8N1</td></tr>
+    <tr><td><b style="color:#a05e17">UART2</b></td><td class="m mono">IO45 RX · IO46 TX</td><td>GPS AN3126 — NMEA @ 9600 · 1PPS → IO20 (MCPWM capture)</td></tr>
+    <tr><td><b style="color:#a05e17">UART3</b></td><td class="m mono">IO18 RX · IO19 TX</td><td>LD6003 (base heart-rate module) @ 115200 8N1 (v17: firmware-map pins, no strap caveats)</td></tr>
+    <tr><td><b style="color:#be185d">RMT</b></td><td class="m mono">IO10</td><td>WS2812B data (RMT 800 kHz) → strip DIN direct — no shifter (C1)</td></tr>
+    <tr><td><b style="color:#475569">CONTROL</b></td><td class="m mono">IO21 RADAR_EN · IO7 LD6003_EN · IO26 BL_PWM · IO3 BTN_WAKE · IO1 ALM_SW</td><td>LD2450 MOSFET CTL+ (LD2450 leg only — v17) · TPS62827 EN (the LD6003 gate — VIH ≥1.0 V) · DSI backlight PWM (LEDC 5 kHz) · WAKE button (LP GPIO — night wake + alarm dismiss)</td></tr>
+    <tr><td class="pin mono">Alarm toggle</td><td class="m mono">IO1</td><td class="note">SPST to GND, latched · internal pull-up, closed = ON — re-fires the ALARM_OPT_HARDSW alarm every hardsw_period_min (5..120 min)</td></tr>
+    <tr><td><b style="color:#475569">SDMMC1</b></td><td class="m mono">IO39-44 + LDO_VO4</td><td>the INTERNAL J11 microSD — 4-bit @ 3.3 V on the LDO_VO4 rail (domain = IO39–48 per the UG): 3.3 V LOCKED — HS 1.8 V would break IO45/46 (the GPS UART2 lines)</td></tr>
+   </table>
+   <table class="pmt"><caption>BUDGET</caption>
+    <tr><th></th><th>COUNT</th><th>DETAIL</th></tr>
+    <tr><td>header pins total</td><td class="m mono">54</td><td>27 J3 + 27 J4 (UG V1.0 §2.5 tables — audited 1:1 vs the wiki; v17: the net rows in the tables above ARE the firmware map (sensor_hal.h) — IO16/17 I2C0 · IO18/19 UART3 landed where the drawing's I2C/UART3 trunks arrive)</td></tr>
+    <tr><td>P4 GPIO used</td><td class="m mono">17</td><td>1 wake + 3 GPS (UART2 + 1PPS) + 4 radar/switch (UART1 + UART3 + RADAR_EN + LD6003_EN) + 2 I2C0 + 4 I2S + 1 WS_DIN + 1 BL_PWM (+ IO8 VEML7700_INT optional) — the DSI screen costs ZERO header GPIOs for video (dedicated pads); touch rides the ribbon onto I2C0, backlight = IO26 PWM</td></tr>
+    <tr><td>P4 clean spares</td><td class="m mono">11</td><td>IO11 · IO22 · IO23 · IO27 · IO28-31 · IO37 · IO38 · IO49 · IO50 (IO28-31 still form a native SPI2 pad set; IO37/38 freed by the v17 UART3 move; IO30 listed with the freed SPI2 set)</td></tr>
+    <tr><td>P4 cautious spares</td><td class="m mono">7</td><td>IO34 (JTAG-source strap) · IO35 (BOOT strap + parallels the button) · IO36 (boot-mode strap) — latched, freed post-boot · IO47/IO48 (LDO_VO4 domain — keep the rail 3.3 V) · IO37/IO38 (strapping pads if re-purposed)</td></tr>
+    <tr><td>consumed by internal SD</td><td class="m mono">6</td><td>IO39–44 (SDMMC1 native pads) + LDO_VO4 rail — upgrading the SD to 8-bit would also eat IO45-48 (currently the GPS UART2 on IO45/46 + the IO47/48 spares) — re-plan then</td></tr>
+    <tr><td>C61 GPIO used</td><td class="m mono">0</td><td>joystick plan RETIRED (v17) — the C61 is a standalone protocol client over UART RPC (IO14/15); no joystick fork, no GPIO scan task</td></tr>
+    <tr><td>C61 reserved</td><td class="m mono">4</td><td>IO9 = C61 BOOT · EN (reset) · U0TXD/U0RXD (C61 console for HUSB-bridge flashing)</td></tr>
+    <tr><td>USB pads (not GPIO)</td><td class="m mono">4</td><td>IO24/25 = FUSB (USB-Serial/JTAG) · dedicated USB_DM/DP = HUSB — none on headers, no pin cost</td></tr>
+   </table></div>
+  <div class="pm-grid" style="margin-top:14px">
+   <table class="pmt"><caption>BUILD ORDER — fresh board, no swap (replaces the old DHT22 swap procedure)</caption>
+    <tr><th>#</th><th>STEP</th><th>DETAIL</th></tr>
+    <tr><td class="pin mono">1</td><td>first power-on</td><td class="note">5V/2A brick (3A fine too) → cut RED/BLACK → J4-1 5V + J3-1 GND ONLY. Verify: ≈5.0–5.1 V at J4-1, 3.3 V at J3-8/9, power LED on (UG §1.2), RGB lights (factory fw)</td></tr>
+    <tr><td class="pin mono">2</td><td>firmware baseline</td><td class="note">Flash per wiki: FUSB → P4 USB2UART bridge fw → HUSB → C61 client fw → FUSB → P4 app. Keep BOTH firmwares in your tree from day 1</td></tr>
+    <tr><td class="pin mono">3</td><td>C61 protocol client</td><td class="note">v17: the C61 runs the STANDALONE protocol-client firmware (UART RPC on IO14/15) — no joystick scan fork; flash it over HUSB</td></tr>
+    <tr><td class="pin mono">4</td><td>DSI screen + touch</td><td class="note">J1 FFC (15-pin, contacts DOWN at the board's bottom-contact drawer) + the panel's 2-pin 5V power from the rail tap + C8. Bring up with the official Waveshare BSP (idf.py add-dependency "waveshare/esp32_p4_platform" — ST7701S panel + GT911 touch; esp_lcd_st7701 / esp_lcd_touch_gt911 on the Espressif registry are the generic equivalents); verify: panel image, backlight ramps via the IO26 PWM (LEDC 5 kHz), i2c scan shows the GT911 @ 0x5D on the IO16/17 bus</td></tr>
+    <tr><td class="pin mono">5</td><td>I2C bus</td><td class="note">OLED (IO16/17) first — scan shows 0x3C — then SCD30 (0x61) + VEML7700 (0x10) on the same trunk junctions; bus at 100 kHz</td></tr>
+    <tr><td class="pin mono">6</td><td>audio + strip</td><td class="note">I2S 4 wires + amp 5V via the west drop (C2 100µF + C4 100nF pair; 4.7µF ceramic at the DAC/mod rail if hum appears) · WS_DIN → strip DIN direct (no shifter, wire ≤ 20 cm), ≤16 LEDs</td></tr>
+    <tr><td class="pin mono">7</td><td>radars + switches</td><td class="note">LD2450 (UART1) on the IO21 MOSFET leg; then the TPS62827 + LD6003 (UART3 IO18/19 — BASE heart-rate module) with EN on IO7; verify NIGHT-IDLE cut-off of BOTH gates, 3.3 V at the buck OUT (C10), and clean 0x55 0xAA frames at 115200 on UART3</td></tr>
+    <tr><td class="pin mono">8</td><td>GPS + 1PPS</td><td class="note">UART2 @ 9600 + 1PPS → IO20 MCPWM capture (rising edge); cap_value deltas ≈ 1 pulse/s; NTP demotes to fallback</td></tr>
+    <tr><td class="pin mono">9</td><td>internal SD</td><td class="note">push a card into J11, mount SDMMC 4-bit, GLTF cache warm-up at T−1</td></tr>
+   </table>
+   <table class="pmt"><caption>MODULE OUTPUTS — signals the peripherals drive</caption>
+    <tr><th>MODULE OUTPUT</th><th>GOES TO</th><th>LEVEL / BEHAVIOUR</th></tr>
+    <tr><td class="pin mono">GT911 touch (I2C 0x5D)</td><td class="m mono">IO16/17 via the DSI ribbon</td><td class="note">3.3 V I2C read (POLLED — no INT wire on the ribbon; poll ~30 Hz while the display is on; strap address — scan 0x5D/0x14 both if the panel straps the alternate)</td></tr>
+    <tr><td class="pin mono">Backlight</td><td class="m mono">IO26 (PWM)</td><td class="note">LEDC 5 kHz duty 0–100% (firmware map SENSOR_HAL_BACKLIGHT_PIN) — 0% = off (night/day-idle), ramp for the sunrise effect; the I2C 0x45/0x96 story was legacy</td></tr>
+    <tr><td class="pin mono">WAKE button</td><td class="m mono">IO3</td><td class="note">closure to GND, internal pull-up, active LOW · LP GPIO — the light-sleep wake + physical alarm dismiss</td></tr>
+    <tr><td class="pin mono">LD2450 TX</td><td class="m mono">IO32 (UART1 RX)</td><td class="note">3.3 V logic @ 256000 8N1 · verify breakout variant (C3)</td></tr>
+    <tr><td class="pin mono">VEML7700 INT</td><td class="m mono">IO8 (optional)</td><td class="note">light-sensor interrupt — tie LOW if unused; usable as the wake-on-light LP input (firmware map)</td></tr>
+    <tr><td class="pin mono">TPS62827 EN</td><td class="m mono">IO7 (LD6003_EN)</td><td class="note">logic EN: VIH ≥1.0 V, VIL ≤0.4 V — never floating; low = shutdown ~0.5 µA (the LD6003's second gate)</td></tr>
+    <tr><td class="pin mono">LD6003 TX</td><td class="m mono">IO18 (UART3 RX)</td><td class="note">3.3 V logic @ 115200 8N1 · base heart-rate module (breathing + HR frames) · v17: firmware-map pin, no strap caveats</td></tr>
+    <tr><td class="pin mono">SSD1306 SDA/SCL</td><td class="m mono">IO16 / IO17</td><td class="note">open-drain + onboard pull-ups · address 0x3C</td></tr>
+    <tr><td class="pin mono">SCD30 SDA/SCL</td><td class="m mono">IO16 / IO17 (shared)</td><td class="note">open-drain · 0x61 · bus at 100 kHz (SCD30 max) · clock stretching</td></tr>
+    <tr><td class="pin mono">GPS TX</td><td class="m mono">IO45 (UART2 RX)</td><td class="note">3.3 V NMEA sentences (RMC = time+date) · 9600 bd default · 1 Hz</td></tr>
+    <tr><td class="pin mono">GPS 1PPS</td><td class="m mono">IO20 (MCPWM capture)</td><td class="note">3.3 V ~100 ms pulse each second — edge timestamped in HARDWARE by the capture unit; ISR reads a latched count (zero dispatch jitter)</td></tr>
+    <tr><td class="pin mono">Joystick ×7 buttons</td><td class="m mono">— RETIRED (v17)</td><td class="note">plan retired: the C61 is a standalone protocol client (UART RPC IO14/15) — no joystick GPIOs are read by anyone</td></tr>
+    <tr><td class="pin mono">MAX98357 OUT+ / OUT−</td><td class="m mono">SPEAKER</td><td class="note">bridged class-D audio — never route to GPIOs or GND</td></tr>
+    <tr><td class="pin mono">WS2812B DO (last LED)</td><td class="m mono">— unconnected</td><td class="note">strip data-out at the far end — intentionally left open</td></tr>
+    <tr><td class="pin mono">MOSFET SW_OUT+</td><td class="m mono">LD2450 5V pin + TPS62827 IN</td><td class="note">switched POWER (high-side P-MOS), not a logic signal</td></tr>
+   </table></div>
+  <p class="leadnote">1PPS + MCPWM (why BOTH — unchanged discipline on the P4): the AN3126's 1PPS is a 3.3 V ~100 ms pulse whose rising edge marks each exact GPS second. Wired to IO20, the ESP32-P4's MCPWM capture unit (2 groups, each with a dedicated capture submodule — datasheet §4.2.2.16) latches a free-running timer on that edge IN HARDWARE; the ISR merely reads the latched count, so interrupt-dispatch jitter (µs-class on plain GPIO ISRs) never touches the measurement. NMEA RMC on UART2 (IO45) tells you WHICH second it is; the captured edge tells you exactly WHEN it began — together they steer the displayed clock toward sub-ms. Firmware (Arduino core 3.x / IDF 5.x): mcpwm_new_capture_channel() + the MCPWM capture timer API — or the legacy mcpwm_gpio_init(MCPWM_UNIT_0, MCPWM_CAP_0, 20) + mcpwm_capture_enable_channel() wrappers. NIGHT-IDLE note: the HP clock domain stops in light sleep, so capture pauses overnight BY DESIGN — the internal RTC holds the seconds and the first captured 1PPS edge after wake re-aligns the phase (≤ 1 s); UART RX is gated overnight as well (the first RMC re-anchors absolute time, or enable UART-RX-edge wakeup). Same reason DAY IDLE keeps the CPU awake for the radar UARTs.</p>
+  <p class="leadnote">No 5 V logic exists anywhere in the system — every peripheral output lands on a P4/C61 input at 3.3 V. The DSI lanes are dedicated differential pads (no shared-bus question at all), and v17 runs ONE shared I²C0 bus on IO16/17 (100 kHz): OLED 0x3C · SCD30 0x61 · VEML7700 0x10 · GT911 0x5D (via the DSI ribbon, polled). The old two-bus story (IO26/27 + FPC IO7/IO8 @400 kHz) was legacy — with the SCD30 fitted the bus stays ≤100 kHz anyway, and multiple onboard pull-up pairs parallel fine at that speed. v17: what the firmware map says is what this table shows — no divergence.</p>
+   <p class="leadnote">* y = schematic world coordinate (matches wiring diagram). Pin order follows the WT9932P4C61-TINY User Guide V1.0 (2026-5-24) §2.5 J3/J4 tables — audited 1:1 against the wiki board_features tables; ALWAYS verify against your board silkscreen before wiring.</p>`;
+document.getElementById('pinmapBody').innerHTML=h;
+}
+
+/* ==================================================================
+   FEASIBILITY CHECK TAB
+================================================================== */
+function fcard(st,title,math,fix){
+  return `<div class="fcard ${st}"><h4>${title}<span class="st ${st}">${st.toUpperCase()}</span></h4>
+    <div class="fm">${math}</div>${fix?`<div class="fix">${fix}</div>`:''}</div>`;
+}
+function buildFeas(){
+  // A1 'expected' = a SETTLED alarm snapshot (T+5 min, ramp complete) — independent of live sim state
+  const _as=S.alarmStart, _wu=S.wifiUntil;
+  S.alarmStart=S.t-300; S.wifiUntil=-1;
+  const pNow=computePower('ALARM',{nleds:SIMCFG.nleds,vol:SIMCFG.vol});
+  S.alarmStart=_as; S.wifiUntil=_wu;
+  const night=2.5+8.5+19+25+0.65*SIMCFG.nleds;   // board sleep + OLED + SCD30 + GPS + strip quiescent (3V3 side via DCDC + strip on 5V)
+  const h=`
+  <div class="verdict"><div class="vi">✔</div><div><h2>VERDICT: BUILDABLE AS DESIGNED — v19 (WT9932P4C61-TINY · 4.3-DSI-TOUCH-A · + INMP441 wake-word mic IO11/12/13 · pin map = firmware map · audited vs UG V1.0 · S3 retired)</h2>
+   <p>5 advisory warnings (A4 · C1 · C3 · E1 · E2) — nothing blocking. <b>v17 IS THE TPS62827 TRUTH PASS: the LD6003 feed is a TI TPS62827 step-down BUCK with an EN pin (NOT an LDO, NOT AMS1117 — 4 A · Vin 2.4–5.5 V · fixed 3.3 V out · 2.2 MHz · EN = IO7, VIH ≥1.0 V), and the PIN MAP now IS the firmware map (sensor_hal.h): I2C0 on IO16/17 · UART3 on IO18/19 · IO7 = LD6003_EN · IO8 = VEML7700_INT · IO21 = LD2450-only MOSFET · IO26 = backlight PWM — the divergence footnote is gone by construction. Cap math corrected to PARALLEL (the v16 series example was wrong). <b>v16 CORRECTS THE CAP INVENTORY: the real stock is 1×1000µF + 40×100µF + 8×100nF + ~3×4.7µF (the 40×1000µF bulk-buy never happened) — decoupling re-valued on that stock, wiring UNCHANGED</b> (A3: the one 1000µF stays at the rail head; the 40-pack covers C2/C3/C7/C8; the 8-pack the HF partners; the 4.7µF ceramics the audio DAC/mod rail). <b>v15 ANSWERS THE LP-DOMAIN QUESTION (callout ⑩ + F1): the LP core CAN run the night comms</b> — LP UART/I2C route to any VDD_LP GPIO (GPIO0-15) via the LP GPIO Matrix (datasheet §4.1.1.4/§4.2.2), and ESP-IDF ships ulp_lp_core + lp_i2c/lp_uart with an official deep-sleep example; but the payoff is ~2-3 mA of a ~60 mA night floor ⇒ wiring UNCHANGED, the offload is a documented option. v14 FOLDS IN THE REAL PANEL: the Waveshare <b>4.3-DSI-TOUCH-A</b> (480×800 portrait · ST7701S · GT911 · MIPI 2-lane · 500 cd/m² · 5 V supply ≥200 mA, spec 4.75–5.25 V). The v13 J1 wiring stands UNCHANGED — 15-pin Pi-order FFC: video on the P4's DEDICATED DSI pads; v17 supersedes the v14-era touch/backlight text: GT911 @ 0x5D rides the ribbon onto IO16/17 and the backlight is IO26 PWM, 3V3 out on pins 14/15, separate 5 V feed + C8. The smaller panel LIGHTENS the budget: 9 GPIOs still FREED (24→16), and the worst-case envelope drops 1967→<b>1726 mA = 86% of a 2 A brick</b> ⇒ the 5V/2A brick is viable again (a 3A brick = 58%, optional margin). Settled ALARM ≈ ${Math.round(pNow.brick)} mA; night floor ≈ ${Math.round(night)} mA @5V (screen off, GPS+SCD30 always on, radars cut by their two gates). Wake story unchanged: no INT line on a Pi-order FPC ⇒ the WAKE button on IO3 (LP GPIO) (B3). Driver = the official Waveshare BSP (waveshare/esp32_p4_platform; esp_lcd_st7701 + esp_lcd_touch_gt911 on the Espressif registry). v10/v12 AUDIT backbone carried: all 54 header pins + wire landings verified 1:1 vs UG V1.0 §2.5 + ESP32-P4 datasheet; LDO_VO4 stays 3.3 V (IO45/46 = GPS UART2).</p></div></div>
+
+  <div class="fgroup"><h3>A · POWER</h3>
+  ${fcard('pass','A1 — Peak current budget',
+   `Expected ALARM peak at T+5 min (vol ${Math.round(SIMCFG.vol*100)}%, N=${SIMCFG.nleds} LEDs, ramp complete, screen at full backlight): <span class="m">≈ ${Math.round(pNow.brick)} mA</span> vs the 5V/2A brick.<br>
+    Absolute worst-case ENVELOPE (deliberate coincidences: amp @100% sustained past the 5-min auto-quiet + C61 WiFi burst + both radar legs incl. the LD6003 + full sunrise + DSI screen at 0xFF): <span class="m">≈ 1726 mA = 86% of the 2 A brick</span> — headroom 1.16× (a 3 A brick: 58%, 1.74×).<br>
+    v17 CHANGE: the LD6003 island is a TPS62827 buck (EN = IO7) — its 4 A ceiling makes the radar leg trivially safe; cap math reworked to PARALLEL in A3. v16 CHANGE: cap inventory corrected — C7/C8 are now 100µF (40-pack) riding behind C1 1000µF at the rail head; the ms-peak absorption story in A3 is re-worked honestly. v15 CHANGE: the LP-domain analysis (callout ⑩ + feasibility F1) — ZERO wiring changes. v14 CHANGE: the real panel is the 4.3" 4.3-DSI-TOUCH-A — a ~0.25 A-class 5V load at full backlight (spec: supply must deliver ≥200 mA, 4.75–5.25 V; typ/max TBD) vs the 7" placeholder's 0.5 A ⇒ <b>the 5V/2A brick is VIABLE again</b> (cut-cable topology unchanged). Optional belt-and-braces on 2 A: cap alarm backlight at 0x80 → envelope ≈ 1601 mA = 80%.<br>
+    Everything still flows brick → CUT cable RED wire → the +5V rail head: keep the RED feed wire ≤ ~2 A sustained, 22 AWG and short.<br>
+    The rail distributes IN PARALLEL — amp · strip · MOSFET leg · the screen's own tap; the J4-1 5V pin carries ONLY the board's DCDC domain (3V3 draw × 3.3/5 / η ≈ 0.08–0.43 A incl. screen logic — far inside any header-pin rating).<br>
+    MS-scale peaks (WiFi TX + audio PWM + LD6003 acquisition + backlight PWM) can touch ~2 A for milliseconds — C1 1000µF at the rail head absorbs them (C7/C8 100µF ride on top; ESTIMATES).`,
+   'The brick was never the limit — the RED feed wire is. Keep the strip ≤ 16 LEDs, cap the alarm brightness (0xC0 is plenty at the bedside), and stagger the alarm ramp as designed. Screen power = Waveshare spec class (5 V · ≥200 mA supply; modelled 250 mA full — typ TBD, ESTIMATE); P4 currents = Table 5-7 class; C61 WiFi = C6-family class — all labelled ESTIMATES. The number worth bench-measuring: the settled ALARM brick draw.')},
+  ${fcard('pass','A2 — 3V3 topology: the onboard DCDC owns everything',
+   `The TINY board's DCDC (rated 2 A output — wiki §4) replaces the S3's weak LDO: the 3V3 domain = P4 (110 mA active class) + C61 (up to ~350 mA WiFi bursts) + internal SDMMC (40 mA reads) + OLED 8.5 + SCD30 19 + GPS 25 + DSI screen 3V3 logic (≈45 mA class via J1, display-on states) ≈ <span class="m">0.21 A display-on typical · 0.60 A burst-envelope @3.3 V</span> — ≈ 30% of the DCDC rating.<br>
+    Conversion loss ≈ 8% (η-modelled) — <span class="m">no LDO dissipation wart anymore</span>: the old S3 LDO's 0.17–0.43 W is now ~0.05 W of DCDC loss inside the board's own thermal design.<br>
+    The 3V3 net has exactly ONE regulator on the shared rail (the board's own DCDC) — peripherals hang off the J3 3.3V output pins; nothing else sources 3V3 onto the shared rail (the LD6003's TPS62827 buck is a dedicated EN-gated island — C3).`,
+   'Feed the 3V3 rail from BOTH J3-8 and J3-9 (bridged at the rail head, as wired). Never inject 3.3V into them — the UG marks both J3 3.3V pins "Do not input 3.3 V" (outputs ONLY).')},
+  ${fcard('pass','A3 — Decoupling & bulk capacitance — SEVEN caps: your real inventory (v16 correction)',
+   `The real stock (v16 correction — the 40×1000µF bulk-buy never happened): <b>1×1000µF/16V + 40×100µF + 8×100nF + ~3×4.7µF ceramic</b>. The whole external set (every module carries its own onboard decoupling): <b>C1 1000µF</b> rail-head reservoir — the single 1000µF goes to the most valuable spot (strip + audio + backlight + radar/screen ms-transients) · <b>C2 100µF + C4 100nF</b> amp pair · <b>C3 100µF + C5 100nF</b> 3V3 rail-head pair (the wire run out to OLED/SCD30/GPS) · <b>C7 100µF</b> module bulk by the radar zone · <b>C8 100µF</b> at the DSI screen's 5V feed (spec: supply that will not sag or current-starve — <4.75 V or <200 mA capability = startup failure / display abnormalities) · <b>C9 4.7µF</b> at the TPS62827 IN + <b>C10 100µF</b> at its OUT (v17 NEW — the TI BOM wants 4.7 µF in / ≥22 µF out; the 100µF EXCEEDS the out minimum) · <b>~3×4.7µF ceramics</b>: one is now C9, the rest = audio DAC/mod-rail bulk (where a 10µF was once specced) — fit at the amp if hum appears.<br>
+    The 40×1000µF bulk-buy verdict, rewritten honestly: <span class="m">it never happened — the 40-pack that DID arrive is 100µF, and that is still a perfectly usable decoupling stock</span> (35×100µF remain after C2/C3/C7/C8/C10). 100µF covers every module-local bulk role; only the ONE rail-head reservoir genuinely wants 1000µF, and you have exactly one — placed there.<br>
+    Worked examples (ESTIMATES, ΔV = I·t/C with caps IN PARALLEL — caps on the SAME RAIL ADD): C1 1000µF and C8 100µF sit on the same 5V rail, so they are electrically PARALLEL: <span class="m">C_total = 0.001 + 0.0001 = 0.0011 F … plus the rail ceramics ⇒ &gt;1.1 mF class</span>; with BOTH caps (plus C1∥C8∥ceramics ≈ 2.1 mF when the screen tap and rail head are treated as one node for a 5V-rail-wide burst): <span class="m">ΔV = I·t/C = 0.5·0.001/0.0021 ≈ 0.24 V</span> — the v16 text "C1+C8: ΔV = 0.5·0.001/0.0011" was SERIES math (1/C1+1/C8) and WRONG; parallel caps ADD. Amp 0.5 A PWM burst for 1 ms from C1 1000µF alone: ΔV ≈ 0.5 V instantaneous, but the ceramics (C4/C5) supply the kHz components and the brick's average draw never exceeds ~75%. Screen backlight 200 mA burst 1 ms from C8 100µF ALONE (local view): <span class="m">ΔV = 0.2·0.001/0.0001 = 2.0 V</span> — which is exactly why C8 rides behind C1 at the rail head: with C1∥C8 = 1.1 mF the same burst holds to ≈0.18 V (0.2·0.001/0.0011 — PARALLEL), and C8's job becomes local HF/PWM smoothing.<br>
+    The S3 build's 11-cap BOM is dead — the external SD socket (C16), the DHT22 (C13), the 5V-entry stack and the strip 470µF are all GONE (internal SD, no DHT, one big reservoir, module-local pairs).`,
+   'Spare 100µFs (35 after C2/C3/C7/C8/C10): snap one in ONLY if noise ever appears (GPS VCC · strip 5 V feed · a 2nd at the rail head). The one 1000µF stays at the rail head — do NOT spend it on a module. The 4.7µF pack: C9 is one, 2 remain + the audio-DAC option. The less the better ✓.')},
+  ${fcard('warn','A4 — WS2812B idle draw (strip is always powered — the radar legs are the only switches)',
+   `Quiescent ≈ 0.6–1 mA per LED, always on: with the v10 night floor (board 2.5 + OLED 8.5 + SCD30 19 + GPS 25 mA @3.3 V → ≈ 36 mA on the 5V side via the DCDC) + strip: <span class="m">N=${SIMCFG.nleds} → total ≈ ${Math.round(night)} mA @5 V</span>.<br>
+    N=16 → ≈ 47 mA; N=60 → ≈ 71 mA — the GPS+SCD30 floor dominates now, so a longer strip costs proportionally less than on the S3 build.<br>
+    The strip stays POWERED in idle states by design (sunrise needs it; the two radar gates — MOSFET + TPS62827 EN — are the only switches).`,
+   'Keep the strip ≤ 16 LEDs (bedside scale), or accept a higher night floor. Two gates now: the IO21 MOSFET carries the LD2450 leg (~0.07 A avg) and the TPS62827 EN (IO7) gates the LD6003 island (135 mA avg, ≤600 mA pk ≪ the 4 A buck).')}
+  </div>
+
+  <div class="fgroup"><h3>B · GPIO &amp; BUSSES</h3>
+  ${fcard('pass','B1 — Pin budget (P4 + C61 split)',
+   `54 header pins (J3 27 + J4 27). <b>P4 GPIO: 17 used</b> (1 wake + 3 GPS + 5 radar/switch [UART1 + UART3 + RADAR_EN + LD6003_EN] + 2 I2C0 + 4 I2S + 1 WS_DIN + 1 BL_PWM, + IO8 VEML7700_INT optional) — the DSI screen costs ZERO header GPIOs for video (dedicated pads; GT911 rides the ribbon onto I2C0, backlight = IO26 PWM) · <span class="m">clean spares: IO11 · IO22 · IO23 · IO27 · IO28-31 · IO37/38 · IO49 · IO50 (IO28-31 still a native SPI2 pad set)</span> · 2 VO4-cautious spares (IO47/48) · 3 strap-cautious spares (IO34/35/36) · 6 consumed by the internal J11 microSD (IO39-44) · LDO_VO4 rail pin.<br>
+    <b>C61 GPIO: 0 used</b> — the joystick plan is RETIRED (v17): the C61 is a standalone protocol client (UART RPC over IO14/15) · IO9 = C61 BOOT (kept free) · EN + U0TXD/U0RXD reserved for C61 flashing.<br>
+    IO45-48 caveat (audit-confirmed): SD1_CDATA4-7 pads on the switchable LDO_VO4 domain (UG: that rail "controls the power for IO39 to IO48") — free as GPIOs in 4-bit mode (as used here for the GPS UART2 on IO45/46), but the whole IO39-48 bank shares ONE software rail ⇒ LDO_VO4 stays 3.3 V — NEVER SD-HS 1.8 V mode; an 8-bit SD upgrade would clash too — re-plan then.<br>
+    v17: the joystick is RETIRED outright — the PCF8574 question is MOOT (B4).`,
+   'Strapping pins IO34-38 are latched at reset then freed (datasheet-proven) — v17 freed IO37/38 by moving UART3 to IO18/19; never HOLD the BOOT button (UG boot table: SPI boot = GPIO35 HIGH · joint download = GPIO35 LOW + GPIO36 HIGH) or force IO36 at power-on. IO7 = LD6003_EN (TPS62827 EN) and IO8 = VEML7700_INT per the firmware map — the old FPC-I2C-on-IO7/8 story is retired; GT911 rides the DSI ribbon onto I2C0 (IO16/17).')},
+  ${fcard('pass','B2 — Bus allocation (no conflicts)',
+   `<b>MIPI DSI:</b> the screen on J1 — 2 data lanes + clock on DEDICATED pads (DSI_DATAP/N 0+1 · DSI_CLKP/N — datasheet pins 34-40), video-mode refresh straight out of a PSRAM framebuffer: no bus pins, no per-frame CPU cost (esp_lcd_new_dsi_bus → ST7701S init — official Waveshare BSP <b>waveshare/esp32_p4_platform</b>, or the Espressif registry's esp_lcd_st7701 → esp_lcd_new_panel_dpi).<br>
+    I2C0 (IO16/17 — firmware map): OLED 0x3C + SCD30 0x61 + VEML7700 0x10 + GT911 0x5D (via the DSI ribbon, polled — Goodix strap address) — no clash; capped at 100 kHz by the SCD30. (v16's two-bus story — IO26/27 + a dedicated FPC I2C on IO7/IO8 — was the legacy map.)<br>
+    I2S (of 3 controllers) → MAX98357 · UART1 → LD2450 · UART2 → GPS (NMEA + config) · UART3 → LD6003 on IO18/19 (of 5 HP UARTs — console stays on the FUSB USB-Serial/JTAG) · the GPS 1PPS lands on IO20 via an MCPWM capture submodule (GPIO-matrix input — any input-capable pin works) · RMT for WS2812B on IO10 · LEDC 5 kHz for the DSI backlight on IO26 (firmware map).<br>
+    SDMMC1 (of 2 SDMMC hosts) owns the internal J11 slot.`,
+   'The C61 link is a STANDALONE protocol client over UART RPC (IO14/15) — v17 retired the ESP-Hosted-joystick plan; the C61 still flashes over HUSB (E2).')},
+  ${fcard('pass','B3 — Night wake source (v13: the WAKE button replaces T_IRQ)',
+   `The DSI touch CANNOT wake light sleep: a 15-pin Pi-order FFC has NO INT line — the GT911 is I2C-polled, and polling (like the HP UARTs) is dead in light sleep. ⇒ a physical WAKE BUTTON on IO3 — an LP-GPIO-domain pin (VDD_LP, GPIO1-14 class — datasheet Table 2-1) ⇒ genuine light-sleep wake. Press = night wake · alarm DISMISS (a slap-target beats a touchscreen at 6 am). DAY IDLE wake stays radar-driven (CPU awake in WFI — your documented decision).`,
+   'The button is one freed pin + one momentary switch — the wired plan includes it. Without it, NIGHT IDLE still wakes on the LP-timer deadlines (minute rollover · T−10 · T0 · NTP tick) and the OLED shows the time all night.')},
+  ${fcard('pass','B4 — PCF8574 verdict (v8) — SUPERSEDED by the platform swap',
+   `Historical: on the S3 build a PCF8574 (0x20-0x27) could repatriate the 7 joystick GPIOs for 8 spares. v9 moved the joystick to the C61's own GPIOs; v17 RETIRES the joystick plan entirely (C61 = standalone protocol client) — ZERO P4 pins either way and the question is moot.<br>
+    If you EVER need more P4 pins: the verdict survives — plain PCF8574 at 0x20 (never the A variant: 0x38-0x3F clashes with the OLED's 0x3C — NXP Table 5); buttons/inputs only; the DSI lanes are dedicated pads and I2S/WS2812/UARTs/1PPS can never move (MHz-class reasoning, unchanged since v8); a 400 kHz expander buys nothing while the SCD30 pins the bus at ≤100 kHz.`,
+   'First lever for more pins is the 3 cautious spares + the clean IO11/IO22/IO23 — only THEN an expander.')}
+  </div>
+
+  <div class="fgroup"><h3>C · SIGNAL LEVELS</h3>
+  ${fcard('warn','C1 — WS2812B: 3.3 V data DIRECT into the 5 V strip (shifter removed — your call)',
+   `WS2812B VIH(min) ≈ 0.7·VDD = <span class="m">3.5 V > 3.3 V</span> from the P4 GPIO — out of spec on paper. v10 bridged it with a 74AHCT125 shifter; v11 REMOVES the shifter per your decision: IO10 → strip DIN direct. This is the common practice and it usually works (real first-LED thresholds sit below the datasheet line), but it is a genuine spec miss — the worst case is a flaky first pixel, never damage.`,
+   'Robust rules: wire ≤ 20 cm · first LED close to the board · solid common GND. If the strip ever glitches: put ONE 1N5819 in the strip\'s 5 V feed (strip sees ≈4.4 V → 3.3 V data is back inside 0.7·VDD — the classic fix). The onboard RGB (IO51) is driven at 3.3 V natively — unaffected.')},
+  ${fcard('pass','C2 — MAX98357A: 5 V rail, 3.3 V logic',
+   `Logic inputs are 1.8–5 V tolerant independent of VIN ⇒ 3.3 V I2S from the P4 into the 5 V-powered amp is in-spec. SD pin: 0 V = shutdown (your silent-idle), 3.3 V = RIGHT channel only.`,
+   'Feed identical samples on L/R (or mono-sum in software) since SD high selects RIGHT. GAIN/SENSE pins: leave floating (module defaults).')},
+  ${fcard('warn','C3 — Radars: LD2450 @ 5 V · LD6003 @ 3.3 V via its OWN TPS62827 BUCK (v17 truth)',
+   `LD2450 runs at 5 V (~70 mA), gated by the IO21 MOSFET. The LD6003 — user-confirmed BASE module, the 60 GHz respiratory/heart-rate version (no suffix — not the B/C/D/F/G presence/tracking variants Hi-Link sells separately) — is a 3.3 V-ONLY part: Hi-Link spec 3.1–3.5 V, ripple ≤50 mV, supply capable of ≥1 A (it draws ~135 mA avg with ≤600 mA acquisition peaks). v17 TRUTH: it feeds from a <b>TI TPS62827 step-down BUCK module</b> (NOT an LDO — NOT AMS1117): 4 A max, Vin 2.4–5.5 V, Vout adjustable 0.6–4 V (module = fixed 3.3 V), 2.2 MHz switching, <b>EN pin</b> (VIH ≥1.0 V, VIL ≤0.4 V, do not leave floating; EN low = shutdown ~0.5 µA). The buck hangs on the SAME switched 5 V leg, but the LD6003 island is gated by its OWN EN = IO7 (LD6003_EN) — the IO21 MOSFET cuts the LD2450 leg only. TI BOM at the buck: C9 4.7µF at IN · C10 100µF at OUT (≥22 µF min — exceeded) · 470 nH inductor (on-module). The 60 GHz RF bursts stay OFF the board\'s shared 3V3 sensor domain. UART: both radars are 3.3 V logic ⇒ direct to IO32/33 (UART1) and IO18/19 (UART3, v17 firmware-map pins).`,
+   'VARIANT RESOLVED (v12, user-confirmed): the BASE LD6003 — Hi-Link 60 GHz respiratory/heart-rate module, no suffix. The 4-pin + buck wiring stands as drawn: VCC 3.3 V ONLY · GND · TX → IO18 · RX ← IO19 @ 115200 8N1 (binary protocol, 0x55 0xAA header). Keep the first-session bench habit: 3.3 V at the buck OUT (C10) + EN high (IO7) + clean 0x55 0xAA frames on UART3 before trusting the data; if a non-standard breakout ever drives TX at ~5 V, a 1k/2k divider into IO18 is the fallback (P4 TX → radar RX is safe at 3.3 V). LD2450 stays on 5 V — verify ITS breakout variant too.')},
+  ${fcard('pass','C4 — microSD: INTERNAL (the external-module question is dead)',
+   `The J11 slot is onboard: 4-bit SDMMC on IO39-44 with its own LDO_VO4 rail — which the UG says "controls the power for IO39 to IO48", so 3.3 V is LOCKED in this build (1.8 V HS would break IO45/46 = the GPS UART2 lines) — level shifting, decoupling and pull-ups are the BOARD's problem, not yours. The old C4 warning (the 5 V "TF module" regulator+shifter traps) is retired with the external socket.`,
+   'Any brand-name card works; class 10+ for the GLTF cache. The wiki factory test even mounts the card from the back-of-board slot — insert before boot for clean mounts.')},
+  ${fcard('pass','C5 — All other interfaces natively 3.3 V',
+   `DSI screen: the differential lanes are dedicated DPHY pads (no level question) ✓ · GT911 @ 0x5D rides the DSI ribbon onto the IO16/17 I2C0 bus at 3.3 V (POLLED) ✓ · backlight = IO26 PWM (LEDC 5 kHz, 3.3 V logic driving the panel's dim input) ✓ · screen power 5 V on its own feed; logic 3V3 from J1 pins 14/15 (board OUTPUT — never inject) ✓ · SSD1306 3.3 V ✓ · SCD30 at 3V3 ✓ · VEML7700 at 3V3 (INT to IO8, tie low if unused) ✓ · GPS AN3126 at 3V3 — TX/RX direct to IO45/46 ✓; 1PPS 3.3 V logic into IO20 (input-only usage, no contention) ✓ · C61 protocol client at 3.3 V ✓ · WAKE button to GND + internal pull-up ✓ · MOSFET CTL input 3.3–12 V @ 1–5 mA ✓ · TPS62827 EN thresholds VIH ≥1.0 V / VIL ≤0.4 V — driven by IO7, never floating ✓.`)}
+  </div>
+
+  <div class="fgroup"><h3>D · TIMING &amp; COMPUTE</h3>
+  ${fcard('pass','D1 — DSI display pipeline &amp; alarm timeline fit',
+   `The DPI panel refreshes AUTONOMOUSLY from the PSRAM framebuffer in DSI video mode (esp_lcd_new_dsi_bus → esp_lcd_new_panel_dpi; buffers via esp_lcd_dpi_panel_get_frame_buffer): 480×800@60 ≈ 28 MHz pixel clock (with blanking) ≈ 0.45 Gbps over 2 lanes ≈ 220 Mbps/lane — a QUARTER of the 7" placeholder's load, nowhere near the P4's DPHY 2-lane × 1.5 Gbps (datasheet §4.2.1.7). No SPI frame-pushing, no per-frame CPU cost: the render loop only draws what changed (LVGL dirty-rects), so audio, radar UARTs and the 1PPS capture lose their biggest timing competitor — the SPI screen's 40 MHz bus fight is deleted outright.<br>
+    Timeline: DAY IDLE → wake = a backlight ramp on the IO26 PWM (LEDC 5 kHz, ~0.5 s — the panel never slept, no SLPOUT wait); from NIGHT light sleep: DSI re-init + first frame ≈ 0.3–0.5 s class — both ≪ the T−1 FULL_POWER minute.`,
+   'Use RGB565 framebuffers (0.75 MB each, double-buffered = 1.5 MB) and 16-byte-aligned draw buffers; mind the IDF flicker note — very high DPI clocks can out-run DMA bandwidth (480×800 is nowhere near that line). The panel is PORTRAIT-native 480×800 (Waveshare: landscape = software config); design the clock UI portrait, or software-rotate once per composed frame (90°/270° is software on DSI panels — no hardware axis swap). Keep the FFC short, un-folded, correctly seated (contacts down at J1 — the UG bottom-contact drawer — contacts toward the cable end).')},
+  ${fcard('pass','D2 — Memory &amp; storage (WT01P461-S1)',
+   `PSRAM 16/32 MB (module variants N16R16/N16R32): 2× DSI framebuffers RGB565 @480×800 = 1.5 MB + GLTF textures 1.5 MB + heap ≈ 2.5 MB ≈ 5.5 MB used — fits either variant (N16R32 = acres) ✓. Flash 16 MB (P4) + 4 MB (C61, the protocol client's own): app + fonts + UI assets ≈ 3–4 MB ≪ 16 MB ✓.<br>
+    Your measured GLTF: 1.46 MB file, 816 prims, 146 ms load — over the INTERNAL 4-bit SDMMC (≈ 4× the old SPI sustained rate, 10-20 MB/s class) expect <span class="m">≈ 0.1–0.2 s cold</span>; cache to PSRAM during FULL_POWER (T−1) — 60 s available.<br>
+    <b>LANDED (v16 note — no longer a plan): the glTF wallpaper RENDERs and has since S29</b> — cgltf parse → PSRAM arrays, textured (SCFEFF.glb is the default wallpaper), 43/43 stress suite, on-target QEMU P4 renders + visual audits green. Same for the two other once-deferred features: <b>X25519 setup channel is implemented and tested (SAS 34/34)</b> and <b>OTA Ed25519 verify is implemented + host-proven</b> (RFC 8032 vectors + tampered-image rejection + 256 KiB round-trip).<br>
+    <b>v17: PIN MAP = FIRMWARE MAP (sensor_hal.h) — the v16 divergence footnote is retired BY CONSTRUCTION:</b> this drawing now shows <span class="m">IO16 I2C0_SDA · IO17 I2C0_SCL</span> (bus: SSD1306 0x3C · SCD30 0x61 · VEML7700 0x10 · GT911 0x5D — GT911 via the DSI ribbon, polled), <span class="m">IO7 = LD6003_EN = TPS62827 EN</span> (the LD6003's own gate — the LD2450 rides the IO21 MOSFET), <span class="m">IO8 = VEML7700_INT optional</span> (wake-on-light LP input; tie low if unused), <span class="m">IO18/IO19 = UART3 RX/TX</span> for the LD6003, and <span class="m">IO26 = the DSI backlight PWM</span> (LEDC 5 kHz). IO4-6 I2S · IO9 AMP_SD · IO10 WS_DIN · IO20 PPS_CAP · IO32/33 UART1 · IO45/46 UART2 all stand as drawn. The C61 is a standalone protocol client (UART RPC over IO14/15) — the callout ④ joystick/ESP-Hosted story is marked RETIRED in the drawing. No divergence remains: the tables above ARE the firmware map.`,
+   'Pre-warm the model cache at T−1, not at T0. The P4 768 KB on-chip SRAM + PSRAM is a big upgrade from the S3 — the GLTF path no longer flirts with limits.')},
+  ${fcard('pass','D3 — Time strategy — GPS + 1PPS/MCPWM = MASTER (fitted) · NTP = fallback',
+   `RMC on UART2/IO45 names the second (arrival ±4 ms). The 1PPS edge on IO20 is captured by an MCPWM capture submodule — a free-running timer is latched IN HARDWARE on the rising edge; the ISR just reads the latched count: no interrupt-dispatch jitter (µs-class on plain GPIO ISRs), ~10⁴–10⁵× finer than NTP over WiFi. RMC + captured edge together steer the clock to sub-ms. NTP (2 h ticks, bounded windows) demotes to fallback (GPS cold start ~30 s; indoor fixes can take minutes — keep both).<br>
+    Light-sleep note: the HP clock domain stops overnight (NIGHT IDLE), so capture pauses BY DESIGN, and UART RX is gated — NMEA frames are lost by design; the internal RTC holds, and the first captured 1PPS edge + first RMC after wake re-align phase and absolute time ≤ 1 s (or enable UART-RX-edge wakeup on UART2/IO45). Same reason DAY IDLE keeps the CPU awake for the radar UARTs.`,
+   'esp_wifi_stop() before every light sleep (already in the state machine); BT permanently off. GPS 1PPS/MCPWM = master, NTP = backup, internal RTC = short-term holdover — exactly the v8 target, now real.')},
+  ${fcard('pass','D4 — Alarm reliability (brownout path)',
+   `NVS writes are atomic (power-of-two partitions) ⇒ TRIGGERED survives mid-write power loss. Boot rule: TRIGGERED without ACK → 30 s warning → refire (demonstrated in SIMULATION → "brownout during ALARM").`,
+   'Mirror the log to the internal SD opportunistically (optional redundancy, never on the critical path).')}
+  </div>
+
+  <div class="fgroup"><h3>E · ASSEMBLY &amp; SAFETY</h3>
+  ${fcard('warn','E1 — Power entry: the CUT cable (single point)',
+   `Power enters ONCE, at the rail head — the cut cable's RED wire — and the rail distributes in parallel: amp · strip · MOSFET leg tap it directly, the DSI screen rides its own rail tap (C8 at the screen end), and only the board's DCDC domain (≈ 0.08–0.43 A incl. screen 3V3 logic) passes through the J4-1 5V pin itself — far inside any header-pin rating.<br>
+    The RED wire + rail head DO carry everything (worst-case envelope ≈ 1.73 A) — that is the wire to keep short, 22 AWG (or doubled). Rail = full brick voltage ≈5.0–5.1 V — the 4.3" panel's 4.75–5.25 V input window (spec) is met with margin ✓.<br>
+    5V-IN-PIN SAFETY — THE AUDITED ANSWER (v10): the official User Guide V1.0 §2.5 lists J4-1 as <b>"5 V power"</b> (voltage range 5 V) — powering the board from the 5V pin IS the documented use, and this build does it correctly: regulated 5 V brick (2–3 A ≫ the 1 A minimum of UG §5.1/5.2 — and the panel's own ≥200 mA input requirement, spec) · GND returned via J3 (J4 has no GND pin) · 3.3 V never injected into J3-8/9 (UG: "Do not input 3.3 V") · USB plugged at the same time → board "internally prioritizes J9" (UG, J4-1 row) — unplug the RED feed when flashing · no reverse-polarity or over-voltage protection is documented → the meter-first discipline stays.`,
+   'Cut-cable workmanship IS the safety item: strip RED/BLACK cleanly, tin, no stray strands. FIRST POWER-ON CHECK: with the brick live, measure ≈5.0 V at J4-1 and 3.3 V at J3-8/9 before plugging any module. The screen already has its own rail tap — meter its 5 V AT THE SCREEN CONNECTOR under load (Waveshare spec: <4.75 V or a supply unable to deliver ≥200 mA = startup failure / display abnormalities).')},
+  ${fcard('warn','E2 — Flashing (dev-time only) — TWO ports, TWO chips',
+   `P4 app + console: FUSB (J9) — USB-Serial/JTAG. C61: flash the P4 USB2UART bridge firmware first (FUSB), then switch the cable to HUSB (J10) and flash the C61's protocol-client image (wiki Getting-Started sequence — 3 firmware packages, in order).<br>
+    The brick CAN stay live while the PC plugs FUSB — the UG documents the priority rule (J4-1 row: "If J9 and J10 are both connected, the board internally prioritizes J9") — but backfeed isolation for the J4-1 path is NOT documented: <b>default discipline = unplug the brick's RED feed during flash sessions</b> (or verify isolation with a meter once, then trust it).<br>
+    Keep the C61 console pins (J3-6/7) and C61_EN (J3-5) unwired — they are your C61 rescue path.`,
+   'Production: never plug USB — power enters at J4-1 only; OTA over WiFi (via the C61) if ever needed — and note the OTA path is now REAL CODE, not a wish: Ed25519-verified OTA is implemented and host-proven in the project (orlp/ed25519 verify-only subset, RFC 8032 test vectors + tampered-image rejection + 256 KiB image round-trip; on-target reflash still to be bench-proven). Every C61 image you rebuild (the protocol client) flashes over HUSB with the bridge loaded — keep both images in the tree.')},
+  ${fcard('pass','E3 — Thermal',
+   `Dissipation at ALARM: brick ≈ 4.1 W (its own case) · the board's DCDC ≈ 0.05 W steady (8% of the 3V3 domain — the board's own thermal design) · amp ≈ 0.5 W in 3 W mode · the LD6003's TPS62827 buck ≈ 0.03 W steady (2.2 MHz synchronous buck, η≈90% class @ 135 mA — a buck this efficient barely warms) · F5305S at ≈ 0.21 A avg ≪ 5 A rating = negligible · the DSI screen's ~1.25 W (full backlight, modelled 250 mA @5 V) dissipates on the screen itself, not your wiring. No heatsinks needed anywhere.`)}
+  ${fcard('pass','F1 — LP-domain offload: CAN the LP core run the night comms?',
+   `CHIP (ESP32-P4 DS v0.7): ONE LP core — a 32-bit RISC-V, up to 40 MHz — plus LP RAM stay powered in DEEP sleep and can reach LP GPIO · LP UART · LP I2C · LP SPI · LP I2S and the RTC timers (§4.1.1.4). Pin routing is FLEXIBLE: LP UART and LP I2C route to ANY of GPIO0-15 (the VDD_LP pins) via the LP GPIO Matrix (§4.2.2, §4.2.3) — GPIO14/15 are only the DEFAULT LP UART pads. ESP-IDF ships the ulp_lp_core runtime + lp_i2c/lp_uart drivers, with an official example reading an I2C sensor through deep sleep (wake-on-threshold).<br>THIS BOARD: the only LP-domain pins on any header are J3's <b>IO3 · IO4 · IO5 · IO6 · IO9 · IO10 · IO11</b>. v17 note: the firmware map drives IO7 (LD6003_EN = TPS62827 EN) and IO8 (VEML7700_INT) — those live on the J1/J2 FPC pads, IO0/IO1 only on the camera FPC, GPIO12-15 carry the C61 UART RPC (IO14/15). The user's LP table, corrected: WAKE = IO3 ✓ · LP UART RX/TX = IO4/IO5 ✓ (I2S BCLK/LRC move off) · LP I2C SDA = IO6 ✓ but SCL IO7→IO9 · 1PPS GPIO8→IO11 · RADAR_EN →IO10. Net: same 16 signal pins, 5 wires move, spares 9→7.`,
+   `OPTIONAL — still not wired as of v16 (the analysis stands; nothing in the cap or inventory correction touches it). The payoff is architectural, not power: chip-side light sleep 0.8 mA vs deep sleep 0.012 mA (Table 5-8) ≈ 2-3 mA of the ~60 mA night floor — the night loads are PHYSICAL (GPS · OLED · SCD30 · C61), not CPU. Do it for night service with the HP core fully DOWN (LP-side 1PPS timestamps close the ⑥ night gap · duty-cycled presence · night HR logging) or a future battery build. Price: the I2S trio + AMP_SD + WS_DIN move to HP spares; pull-downs on the HP pins that go Hi-Z in deep sleep (MOSFET gate · WS DIN · AMP SD); a ④-class dual-firmware handover (LP app + HP app mailbox, I2C bus-ownership transfer, RC_FAST baud-drift calibration for the LP UART at 115200).`)}
+  </div>
+  <p class="leadnote">Numbers derive from the same component model as the SIMULATION tab; worst-case lines add deliberate coincidence envelopes (see A1). P4/C61 current figures are datasheet-class ESTIMATES (Table 5-7 + C6-family WiFi numbers) — the one number worth measuring on your bench is the settled ALARM brick draw. Adjust LED count / volume in the SIMULATION tab — expected ALARM peak and night floor here follow.</p>`;
+document.getElementById('feasBody').innerHTML=h;
+}
+
+/* ==================================================================
+   LEGEND · TABS · INIT
+================================================================== */
+function buildLegend(){
+  document.getElementById('legend').innerHTML=`
+   <div class="lt">LEGEND</div>
+   <div class="row"><span class="sw" style="border-color:${BUSHEX.p5}"></span><span class="lb">+5V rail (cut-cable RED wire)</span></div>
+   <div class="row"><span class="sw" style="border-color:${BUSHEX.p33}"></span><span class="lb">+3V3 rail (onboard DCDC OUT)</span></div>
+   <div class="row"><span class="sw" style="border-color:${BUSHEX.gnd}"></span><span class="lb">GND rail (common return)</span></div>
+   <div class="row"><span class="sw" style="border-color:#8fa3bd"></span><span class="lb">MIPI DSI FFC — 2-lane video + FPC I2C (touch · backlight)</span></div>
+   <div class="row"><span class="sw" style="border-color:${BUSHEX.i2c}"></span><span class="lb">I2C (OLED 0x3C · SCD30 0x61)</span></div>
+   <div class="row"><span class="sw" style="border-color:${BUSHEX.i2s}"></span><span class="lb">I2S audio</span></div>
+   <div class="row"><span class="sw" style="border-color:${BUSHEX.uart}"></span><span class="lb">UART — GPS (UART2 + 1PPS) · LD2450 (UART1) · LD6003 (UART3)</span></div>
+   <div class="row"><span class="sw" style="border-color:${BUSHEX.misc}"></span><span class="lb">WS2812B data</span></div>
+   <div class="row"><span class="sw" style="border-color:${BUSHEX.ctl}"></span><span class="lb">control (RADAR_EN · LD6003_EN · BL_PWM · WAKE · retired joystick)</span></div>
+   <div class="row"><span style="display:inline-flex;align-items:center;gap:6px">●</span><span class="lb">junction (connected)</span></div>
+   <div class="row"><span>⌒</span><span class="lb">hop (NOT connected — wires cross)</span></div>`;
+  document.getElementById('legend').classList.add('closed');
+  document.getElementById('legend').querySelector('.lt').onclick=e=>{
+    document.getElementById('legend').classList.toggle('closed'); };
+}
+document.getElementById('tabs').addEventListener('click', e=>{
+  const b=e.target.closest('button'); if(!b) return;
+  document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x===b));
+  document.querySelectorAll('main section.view').forEach(v=>v.classList.remove('on'));
+  document.getElementById('view-'+b.dataset.v).classList.add('on');
+  if(b.dataset.v==='wiring') setTimeout(fitView,30);
+  if(b.dataset.v==='feas') buildFeas();
+});
+analyzeNets(); renderSchematic();     // v10: explicit first render (the old SENSOR-VIEW toggle used to do this)
+buildLegend();
+buildPinmap();
+buildSim();
+buildFeas();
+fitView();
+S.bootAt=S.t; S.wifiUntil=S.t+16;          // boot NTP window actually lights the wifi lamp (15–20 s, bounded)
+S.alarmAt=nextAlarmT();
+slog('evt','boot @ 22:14 — NTP window open (bounded 15–20 s)');
+requestAnimationFrame(simLoop);
+
+</script>
+</body>
+</html>

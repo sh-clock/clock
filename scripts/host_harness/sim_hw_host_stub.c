@@ -74,3 +74,55 @@ void gt911_get_sample(gt911_sample_t *out)
 void gt911_touch_map(int32_t raw_x, int32_t raw_y,
                      int32_t *logical_x, int32_t *logical_y)
 { (void)raw_x; (void)raw_y; (void)logical_x; (void)logical_y; }
+
+/* ---- in-memory NVS fake (wake_word.c template store) ---- */
+#include "nvs.h"
+esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *h)
+{ (void)ns; (void)mode; if (h) { *h = 1; } return 0; }
+static struct { char key[16]; uint8_t data[512]; size_t len; } g_nvs[8];
+static size_t g_nvs_n;
+esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
+{
+    (void)h;
+    for (size_t i = 0; i < g_nvs_n; i++) {
+        if (strcmp(g_nvs[i].key, key) == 0) {
+            if (*len < g_nvs[i].len) { return 6; }
+            memcpy(out, g_nvs[i].data, g_nvs[i].len);
+            *len = g_nvs[i].len;
+            return 0;
+        }
+    }
+    return 2;
+}
+esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *in, size_t len)
+{
+    (void)h;
+    size_t i;
+    for (i = 0; i < g_nvs_n; i++) {
+        if (strcmp(g_nvs[i].key, key) == 0) { break; }
+    }
+    if (i == g_nvs_n) {
+        if (i >= 8) { return 1; }
+        snprintf(g_nvs[i].key, sizeof(g_nvs[i].key), "%s", key);
+        g_nvs_n++;
+    }
+    if (len > sizeof(g_nvs[i].data)) { return 6; }
+    memcpy(g_nvs[i].data, in, len);
+    g_nvs[i].len = len;
+    return 0;
+}
+esp_err_t nvs_erase_key(nvs_handle_t h, const char *key)
+{
+    (void)h;
+    for (size_t i = 0; i < g_nvs_n; i++) {
+        if (strcmp(g_nvs[i].key, key) == 0) {
+            memmove(&g_nvs[i], &g_nvs[i + 1],
+                    (g_nvs_n - i - 1) * sizeof(g_nvs[0]));
+            g_nvs_n--;
+            return 0;
+        }
+    }
+    return 2;
+}
+esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return 0; }
+void nvs_close(nvs_handle_t h) { (void)h; }

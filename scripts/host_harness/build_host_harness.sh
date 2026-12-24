@@ -41,7 +41,7 @@ OUT=scripts/host_harness/ui_visual_harness
 # Opt-in ASan build (crash triage): ASAN=1 ./build_host_harness.sh
 # builds ui_visual_harness_asan with -fsanitize=address -g (same sources,
 # same flags otherwise). The default binary and its PPMs stay identical.
-EXTRA_CFLAGS=""
+EXTRA_CFLAGS="-fsanitize=address -fno-omit-frame-pointer -g"
 if [ -n "$ASAN" ] && [ "$ASAN" != "0" ]; then
     OUT=scripts/host_harness/ui_visual_harness_asan
     EXTRA_CFLAGS="-fsanitize=address -fno-omit-frame-pointer -g"
@@ -63,6 +63,7 @@ gcc -std=gnu11 -O1 -D_DEFAULT_SOURCE -o "$OUT" $EXTRA_CFLAGS \
   scripts/host_harness/ui_model_fake.c \
   scripts/host_harness/sim_hw_host_stub.c \
   main/sensors_sim.c \
+  main/wake_word.c \
   main/ui_clock_face.c \
   main/ui_theme.c \
   main/ui_calendar.c \

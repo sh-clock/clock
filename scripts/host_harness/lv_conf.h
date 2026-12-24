@@ -40,7 +40,7 @@
  * implementation, never pixel values or heap layout. */
 #pragma once
 #define LV_COLOR_DEPTH 16
-#define LV_MEM_SIZE 65536
+#define LV_MEM_SIZE 77824
 #define LV_FONT_MONTSERRAT_14 1
 #define LV_FONT_MONTSERRAT_20 1
 #define LV_FONT_MONTSERRAT_28 1
