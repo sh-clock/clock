@@ -2116,9 +2116,16 @@ static void scenario_wakeword(void)
                "mode=%s screen=%d after 'clock off'",
                clock_mode_name(power_modes_get()), g_pwr.screen);
 
-    /* day window: words are logged + ignored */
+    /* day window: words are logged + ignored. Morning reality: the
+     * user is present (walked in at day start) — without presence the
+     * honest both-radars-absent rule parks the clock in DAY_IDLE, and
+     * that dead-radar path is the staticwake scenario's job. */
     skip_until(2026, 12, 18, 9, 0);
     g_world.lux = 300.0f;
+    g_world.person_present = true;
+    g_world.hr_valid = true;
+    g_world.ld2450_target = true;
+    g_world.ld2450_moving = true;
     tick_second(0);
     assert_log("ww_day_active", power_modes_get() == CLOCK_MODE_ACTIVE,
                "mode=%s at 09:00", clock_mode_name(power_modes_get()));

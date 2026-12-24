@@ -88,15 +88,17 @@ void scd30_poll(clock_sensors_t *sn)
         sn->co2_valid = false;
         return;
     }
-    /* 3 values x (4B float + 1B CRC) */
-    if (!crc8(data + 0, 2, data[2]) || !crc8(data + 3, 2, data[5]) ||
-        !crc8(data + 6, 2, data[8])) {
+    /* 3 values x (4B float + 1B CRC): value k at data[5k..5k+3], its
+     * CRC at data[5k+4] (Sensirion framing — the old +3/+6 offsets
+     * read into the next word's bytes). */
+    if (!crc8(data + 0, 4, data[4]) || !crc8(data + 5, 4, data[9]) ||
+        !crc8(data + 10, 4, data[14])) {
         ESP_LOGW(TAG, "scd30 CRC mismatch");
         return;
     }
     sn->co2_ppm = befloat(data + 0);
-    sn->temperature_c = befloat(data + 3);
-    sn->humidity_pct = befloat(data + 6);
+    sn->temperature_c = befloat(data + 5);
+    sn->humidity_pct = befloat(data + 10);
     sn->co2_valid = sn->co2_ppm > 0 && sn->co2_ppm < 40000;
     sn->scd30_connected = true;
 }

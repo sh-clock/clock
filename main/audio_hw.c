@@ -61,9 +61,10 @@ esp_err_t sensor_hal_audio_init(void)
         .mode = GPIO_MODE_OUTPUT,
     };
     gpio_config(&io);
-    /* AMP_SD is active-HIGH shutdown: keep HIGH (amp off) at boot so
-     * the speaker is not live until an alarm ramps. */
-    gpio_set_level(SENSOR_HAL_AMP_SD, 1);
+    /* MAX98357A SD_MODE: LOW = shutdown, HIGH = active (datasheet
+     * Table 5; Adafruit breakout R1 pulls SD to Vin). Keep LOW (amp
+     * off) at boot so the speaker is not live until an alarm ramps. */
+    gpio_set_level(SENSOR_HAL_AMP_SD, 0);
     /* The ramp task synthesizes the alarm tone; it must run for any
      * sound to be produced (audit: it was never started). */
     if (xTaskCreate(ramp_task_decl, "ramp", 4096, NULL, 8, NULL) != pdPASS) {
@@ -87,13 +88,13 @@ void sensor_hal_alarm_ramp_start(int target_pct, int ramp_seconds)
     s_target_pct = target_pct;
     s_ramp_seconds = ramp_seconds;
     s_ramping = true;
-    gpio_set_level(SENSOR_HAL_AMP_SD, 0);   // LOW = amp active
+    gpio_set_level(SENSOR_HAL_AMP_SD, 1);   // HIGH = amp active (Left)
 }
 
 void sensor_hal_alarm_ramp_stop(void)
 {
     s_ramping = false;
-    gpio_set_level(SENSOR_HAL_AMP_SD, 1);   // HIGH = shutdown
+    gpio_set_level(SENSOR_HAL_AMP_SD, 0);   // LOW = shutdown
 }
 
 static void ramp_task_decl(void *arg)
