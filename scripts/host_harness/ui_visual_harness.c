@@ -668,8 +668,8 @@ int main(int argc, char **argv)
                s_layout_gated_pages, s_layout_violations);
         printf("VISUAL HARNESS COMPLETE\n");
         printf("LVGL heap: peak ever used %zu of %zu bytes (%.1f%%)\n",
-               s_peak_global, (size_t)65536,
-               100.0 * (double)s_peak_global / 65536.0);
+               s_peak_global, (size_t)LV_MEM_SIZE,
+               100.0 * (double)s_peak_global / (double)LV_MEM_SIZE);
         return (s_fault_fail || s_layout_violations) ? 1 : 0;
     }
 
@@ -961,9 +961,9 @@ int main(int argc, char **argv)
          * bus_client with the answer TRUE (the old wiring inverted
          * the buttons — MATCH reported a mismatch) and the surface
          * is deleted, not hidden. */
-        lv_obj_t *btns[8];
+        lv_obj_t *btns[16];
         int nb = collect_class(lv_screen_active(), &lv_button_class,
-                               btns, 8, 0);
+                               btns, 16, 0);
         lv_obj_t *match = NULL;
         for (int i = 0; i < nb && !match; i++) {
             lv_obj_t *fc = lv_obj_get_child(btns[i], 0);
@@ -1214,6 +1214,6 @@ int main(int argc, char **argv)
     printf("assert gate: %d failure(s)\n", s_assert_fail);
     printf("VISUAL HARNESS COMPLETE\n");
     printf("LVGL heap: peak ever used %zu of %zu bytes (%.1f%%)\n",
-           s_peak_global, (size_t)65536, 100.0 * (double)s_peak_global / 65536.0);
+           s_peak_global, (size_t)LV_MEM_SIZE, 100.0 * (double)s_peak_global / (double)LV_MEM_SIZE);
     return (s_layout_violations || s_assert_fail) ? 1 : 0;
 }
