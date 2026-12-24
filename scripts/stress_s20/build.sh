@@ -61,7 +61,7 @@ cp -f "$WT/main/assets/scfeff.glb" "$OUT/scfeff.glb"
 # static definition at :353 — ESP-IDF treats that as a warning, host
 # gcc 14 defaults make it an error. Harness-side flag only; the main
 # source is deliberately NOT touched (reported as a finding).
-EXTRA="-fpermissive"
+EXTRA="-fpermissive -DCLOCK_HOST_BUILD"
 
 # -I "$LVGL" (the component ROOT, after -I "$LVGL/src" so lvgl.h still
 # resolves to src/lvgl.h first): mirrors the product build, where the
@@ -85,6 +85,7 @@ gcc -std=gnu11 -O1 -Wall $EXTRA $SAN -o "$OUT/stress_s20" \
   -I "$WT/main/third_party/stb" \
   "$S/stress_driver.c" \
   "$S/stress_model_fake.c" \
+  "$S/fake_idf/driver/i2s_std_host.c" \
   "$WT/main/ui_clock_face.c" \
   "$WT/main/ui_theme.c" \
   "$WT/main/ui_calendar.c" \
@@ -94,6 +95,8 @@ gcc -std=gnu11 -O1 -Wall $EXTRA $SAN -o "$OUT/stress_s20" \
   "$WT/main/status_display.c" \
   "$WT/main/status_font.c" \
   "$WT/main/power_modes.c" \
+  "$WT/main/wake_word.c" \
+  "$WT/main/inmp441.c" \
   "$WT/main/alarm_engine.c" \
   "$WT/main/audio_alarm.c" \
   "$WT/main/sim_hw.c" \

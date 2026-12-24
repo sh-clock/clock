@@ -19,6 +19,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "wake_word.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -69,6 +70,9 @@ sensors_sim_fault_t sensors_sim_fault_of(sensors_sim_sensor_t sensor);
  * "switch ON -> periodic re-fires" scenarios in sim builds. The app
  * reads it only through sensor_hal_alarm_switch_on(). */
 void sensor_hal_sim_alarm_switch_set(bool on);
+
+/* Wake word (S35 INMP441 sim): "speak" a word into the engine. */
+void sensor_sim_wake_word_inject(ww_word_t word);
 
 #ifdef __cplusplus
 }

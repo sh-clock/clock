@@ -8,6 +8,8 @@ typedef int esp_err_t;
 #define ESP_ERR_NO_MEM 1
 #define ESP_ERR_NOT_FOUND 2
 #define ESP_ERR_INVALID_ARG 3
+#define ESP_ERR_INVALID_STATE 5
+#define ESP_ERR_INVALID_SIZE 6
 #define ESP_RETURN_ON_ERROR(x, tag, ...) do { esp_err_t __e = (x); if (__e != ESP_OK) return __e; } while (0)
 static inline const char *esp_err_to_name(esp_err_t e)
 {

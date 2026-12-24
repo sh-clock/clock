@@ -19,7 +19,7 @@ LOG="${2:?outdir}"
 SUF="${3:?suffix}"
 mkdir -p "$LOG"
 
-SCENARIOS="timeline ramp dropouts longrun staticwake nightalarm alarmswitch \
+SCENARIOS="timeline ramp dropouts longrun staticwake nightalarm alarmswitch wakeword \
 historyday historywarm historysparse"
 
 fails=0
@@ -57,5 +57,5 @@ for s in $SCENARIOS; do
         "$(echo "$f" | cut -d' ' -f1)" "$af" "${pool:-?}" "$((t1 - t0))"
     [ "$st" = "pass" ] || echo "    -> see $LOG/run_${SUF}_$s.log"
 done
-echo "scenarios failed: $fails / 10"
+echo "scenarios failed: $fails / 11"
 exit $((fails > 0))

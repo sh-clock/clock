@@ -26,6 +26,7 @@
 
 #include "sdkconfig.h"
 #include "clock_model.h"
+#include "fake_idf/nvs.h"
 #include "clock_app.h"
 #include "power_modes.h"
 #include "pps_time.h"
@@ -118,6 +119,91 @@ void clock_row_cache_set_last_fired(const char *alm_id, const char *date)
     }
 }
 esp_err_t clock_row_cache_restore_nvs(void) { return ESP_OK; }
+
+/* in-memory NVS fake: blob store keyed by namespace+key (the
+ * wakeword templates persist here on host). */
+
+/* wake-word inject: the harness "speaks"; inmp441_read() (host branch)
+ * plays it into the engine. One injection = one utterance, followed by
+ * trailing silence (a real mic is continuous — the inter-word gap is
+ * what flushes the live buffer between words). */
+#include "inmp441.h"
+#include "wake_word.h"
+static int16_t s_inj[16000 + 8192];
+static int s_inj_len, s_inj_pos;
+void sensor_sim_wake_word_inject(ww_word_t word)
+{
+    s_inj_len = ww_sim_word_audio(word, s_inj,
+                                  (int)(sizeof(s_inj) / sizeof(s_inj[0])));
+    for (int i = s_inj_len; i < (int)(sizeof(s_inj) / sizeof(s_inj[0])); i++) {
+        s_inj[i] = 0;   /* trailing silence */
+    }
+    s_inj_len = (int)(sizeof(s_inj) / sizeof(s_inj[0]));
+    s_inj_pos = 0;
+}
+int inmp441_sim_pull(int16_t *out, int cap)
+{
+    int n = 0;
+    while (n < cap && s_inj_pos < s_inj_len) {
+        out[n++] = s_inj[s_inj_pos++];
+    }
+    return n;
+}
+
+esp_err_t nvs_open(const char *ns, int mode, nvs_handle_t *h)
+{
+    (void)ns; (void)mode;
+    *h = 1;
+    return ESP_OK;
+}
+static struct { char key[16]; uint8_t data[512]; size_t len; } g_nvs_blobs[8];
+static size_t g_nvs_n;
+esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
+{
+    (void)h;
+    for (size_t i = 0; i < g_nvs_n; i++) {
+        if (strcmp(g_nvs_blobs[i].key, key) == 0) {
+            if (*len < g_nvs_blobs[i].len) { return ESP_ERR_INVALID_SIZE; }
+            memcpy(out, g_nvs_blobs[i].data, g_nvs_blobs[i].len);
+            *len = g_nvs_blobs[i].len;
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *in, size_t len)
+{
+    (void)h;
+    size_t i;
+    for (i = 0; i < g_nvs_n; i++) {
+        if (strcmp(g_nvs_blobs[i].key, key) == 0) { break; }
+    }
+    if (i == g_nvs_n) {
+        if (i >= 8) { return ESP_ERR_NO_MEM; }
+        snprintf(g_nvs_blobs[i].key, sizeof(g_nvs_blobs[i].key), "%s", key);
+        g_nvs_n++;
+    }
+    if (len > sizeof(g_nvs_blobs[i].data)) { return ESP_ERR_INVALID_SIZE; }
+    memcpy(g_nvs_blobs[i].data, in, len);
+    g_nvs_blobs[i].len = len;
+    return ESP_OK;
+}
+esp_err_t nvs_erase_key(nvs_handle_t h, const char *key)
+{
+    (void)h;
+    for (size_t i = 0; i < g_nvs_n; i++) {
+        if (strcmp(g_nvs_blobs[i].key, key) == 0) {
+            memmove(&g_nvs_blobs[i], &g_nvs_blobs[i + 1],
+                    (g_nvs_n - i - 1) * sizeof(g_nvs_blobs[0]));
+            g_nvs_n--;
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return ESP_OK; }
+void nvs_close(nvs_handle_t h) { (void)h; }
+
 
 /* fake calendar rows (verbatim from ui_model_fake.c — the calendar
  * view's data shape) */
@@ -423,7 +509,9 @@ void sensor_hal_poll_all(void) { /* the DRIVER applies the scripted snapshot */ 
  * alarm_engine.c's interlock reads this. Default ON = old behavior. */
 static bool s_alarm_sw = true;
 bool sensor_hal_alarm_switch(void) { return s_alarm_sw; }
+bool sensor_hal_alarm_switch_on(void) { return s_alarm_sw; }
 void sensor_sim_alarm_switch_set(bool on) { s_alarm_sw = on; }
+void sensor_hal_sim_alarm_switch_set(bool on) { s_alarm_sw = on; }
 
 /* ================= bus client stubs ================= */
 

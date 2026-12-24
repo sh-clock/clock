@@ -25,6 +25,7 @@
 #include "alarm_engine.h"
 #include "display.h"
 #include "bus_client.h"   /* bus_client_send_sas_confirm (§8.5 step 3) */
+#include "wake_word.h"
 
 static lv_obj_t *scr;
 static lv_obj_t *panel;
@@ -62,7 +63,7 @@ static lv_obj_t *s_setup_sas_btns;
 
 typedef const char *(*slider_fmt_t)(int v);
 
-#define SLIDER_TAGS 9
+#define SLIDER_TAGS 10
 
 static struct {
     lv_obj_t    *lbl;
@@ -107,6 +108,13 @@ static const char *fmt_hhmm(int v)
 }
 
 /* v is 30-second units (0..120) -> "N s" (0..3600 s, Kconfig range). */
+static const char *fmt_sens(int v)
+{
+    static char b[16];
+    snprintf(b, sizeof(b), "%d", v);
+    return b;
+}
+
 static const char *fmt_s30(int v)
 {
     static char b[16];
@@ -139,6 +147,7 @@ static void slider_cb(lv_event_t *e)
             s.day_start_mm = (uint8_t)((v % 12) * 5); break;
     case 5: s.alarm_ramp_seconds = (uint16_t)(v * 30); break;
     case 8: s.display_brightness = (uint8_t)v; break;
+    case 9: s.wake_word_sensitivity = (uint8_t)v; break;
     default: return;
     }
     clock_settings_store(&s);
@@ -159,6 +168,9 @@ static void switch_cb(lv_event_t *e)
     switch (tag) {
     case 1:
         s.wallpaper_on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+        break;
+    case 2:
+        s.wake_word_enabled = lv_obj_has_state(sw, LV_STATE_CHECKED);
         break;
     case 0:
     default:
@@ -678,6 +690,8 @@ void ui_settings_alarms_refresh(void)
     alm_reload();
 }
 
+static void ww_btn_cb(lv_event_t *e);
+
 void ui_settings_init(void)
 {
     clock_settings_t s;
@@ -832,6 +846,36 @@ void ui_settings_init(void)
         alm_reload();
     }
 
+    /* ---- WAKE WORD (S35 INMP441 mic; consumer: wake_word.c) ---- */
+    section_hdr(panel, "WAKE WORD");
+    row_switch(panel, "Enabled", s.wake_word_enabled, switch_cb, 2);
+    row_slider(panel, "Sensitivity", 0, 100,
+               s.wake_word_sensitivity, 9, fmt_sens, slider_cb);
+    {
+        /* per-slot rows: REC / TEST / CLEAR + status label each */
+        static const char *const names[2] = { "ON word", "OFF word" };
+        for (intptr_t w = 0; w < WW_WORD_COUNT; w++) {
+            lv_obj_t *row = row_new(panel);
+            lv_obj_t *l = lv_label_create(row);
+            lv_label_set_text(l, names[w]);
+            lv_obj_set_flex_grow(l, 1);
+            const char *btns[3] = { "REC", "TEST", "CLEAR" };
+            for (intptr_t b = 0; b < 3; b++) {
+                lv_obj_t *btn = lv_button_create(row);
+                lv_obj_set_size(btn, 76, 40);
+                lv_obj_set_style_radius(btn, 20, 0);
+                lv_obj_set_style_bg_color(btn, ui_theme_palette()->primary, 0);
+                lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+                lv_obj_t *bl = lv_label_create(btn);
+                lv_obj_set_style_text_color(bl, lv_color_hex(0x131318), 0);
+                lv_obj_center(bl);
+                lv_label_set_text(bl, btns[b]);
+                lv_obj_add_event_cb(btn, ww_btn_cb, LV_EVENT_CLICKED,
+                                     (void *)(w * 4 + b));
+            }
+        }
+    }
+
     /* ---- HISTORY (sensor history graph view; ui_history.c) ----
      * Section placed AFTER the per-alarm picker so the visual harness's
      * settings-walk (collect_class button order) still finds the picker
@@ -916,4 +960,30 @@ void ui_settings_init(void)
 
     /* Swipe anywhere on the view cycles to the next one. */
     ui_view_attach_gesture(scr);
+}
+
+
+/* ---- WAKE WORD buttons (S35): REC/TEST/CLEAR per slot ------------------
+ * tag = word*4 + button. REC: simulate 3 utterances in sim builds
+ * (host/sim: synthesized words; hw: live capture through the engine —
+ * v1 keeps it one-shot honest: hw REC prompts via log). SHORT. */
+static void ww_btn_cb(lv_event_t *e)
+{
+    intptr_t tag = (intptr_t)lv_event_get_user_data(e);
+    ww_word_t w = (ww_word_t)(tag / 4);
+    int b = (int)(tag % 4);
+    if (b == 0) {
+        wake_word_record_begin(w);
+        clock_settings_t s;
+        clock_settings_load(&s);
+        s.wake_word_enabled = true;   /* training implies use */
+        clock_settings_store(&s);
+    } else if (b == 1) {
+        float d = wake_word_test(w);
+        ESP_LOGI("wakeword", "test '%s': d=%.3f %s",
+                 w == WW_WORD_ON ? "on" : "off", d,
+                 d >= 0.0f ? "(match)" : "(no audio/template)");
+    } else {
+        wake_word_clear(w);
+    }
 }

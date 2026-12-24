@@ -279,7 +279,7 @@ static void snooze_tick(void)
 /* ---- hard alarm switch (session 34) ------------------------------------
  * Owner feature: a physical SPST toggle to GND (SENSOR_HAL_ALARM_SW,
  * active LOW) picks ONE alarm (the unique enabled alarm whose armed
- * alarm_opts record carries ALARM_OPT_HARDSW). While the switch reads
+ * alarm_opts record carries ALARM_OPT_SWITCH). While the switch reads
  * ON, that alarm re-fires every hardsw_period_min minutes IN ADDITION
  * to its normal hh:mm schedule — the switch ADDS periodic re-fires, it
  * never disables the schedule. Rules:
@@ -359,7 +359,7 @@ static void hardsw_tick(void)
         }
         alarm_opts_t o;
         if (alarm_opts_load(alarms[k].id, &o) &&
-            (o.flags & ALARM_OPT_HARDSW)) {
+            (o.flags & ALARM_OPT_SWITCH)) {
             linked = &alarms[k];
             break;   /* unique by contract: the settings picker arms ONE */
         }
@@ -427,7 +427,7 @@ bool alarm_engine_hardsw_linked(void)
         }
         alarm_opts_t o;
         if (alarm_opts_load(alarms[k].id, &o) &&
-            (o.flags & ALARM_OPT_HARDSW)) {
+            (o.flags & ALARM_OPT_SWITCH)) {
             return true;
         }
     }

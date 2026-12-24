@@ -74,6 +74,8 @@
 #include "gt911.h"
 #include "sensor_history.h"
 #include "ui_history.h"
+#include "wake_word.h"
+#include "inmp441.h"
 
 extern int64_t g_virt_us;              /* virtual clock (stress_model_fake) */
 int harness_backlight_pct(void);
@@ -613,6 +615,15 @@ static void tick_second(int do_render)
     if (g_hist_on) {
         sensor_history_push(&sn);
     }
+    /* mirrors app_main.c main_task's mic drain: inject → inmp441_read
+     * → wake_word_feed (a poll miss costs nothing) */
+    {
+        static int16_t mic[INMP441_CHUNK];
+        int n = inmp441_read(mic, INMP441_CHUNK);
+        if (n > 0) {
+            wake_word_feed(mic, n);
+        }
+    }
     /* mirrors app_main.c sensor_task (the honest presence gate): only
      * a POWERED, CONNECTED LD2450 yields a verdict — radar-off/
      * disconnected feeds "unknown" (no-data is NOT absence) */
@@ -925,6 +936,7 @@ static void boot_face(void)
      * that was never built and silently did nothing. Build it here,
      * exactly like the product boot. */
     ui_history_init();
+    wake_word_start();   /* mirrors app_main.c: tpl_load from NVS */
     {
         lv_mem_monitor_t mon;
         lv_mem_monitor(&mon);
@@ -2052,6 +2064,93 @@ static void scenario_alarmswitch(void)
            g_render_ticks, g_rendered, g_skipped);
 }
 
+
+/* ---- 8. WAKE WORD (S35 INMP441: night on/off) ------------------------ */
+
+static void scenario_wakeword(void)
+{
+    seed_alarms(0);
+    /* train both slots from the synthesized words (3 utterances each).
+     * The sim word is 16000 samples (silence+word), completing the
+     * 15600-sample record window in ONE feed per utterance. */
+    for (int w = 0; w < WW_WORD_COUNT; w++) {
+        wake_word_record_begin((ww_word_t)w);
+        static int16_t au[16000];
+        int n = ww_sim_word_audio((ww_word_t)w, au, 16000);
+        for (int u = 0; u < WW_UTTS; u++) {
+            wake_word_record_feed(au, n);
+        }
+        wake_word_record_commit();
+    }
+    clock_settings_t s;
+    clock_settings_load(&s);
+    s.wake_word_enabled = true;
+    s.wake_word_sensitivity = 60;
+    clock_settings_store(&s);
+
+    /* night: 02:00, dark, asleep -> NIGHT_SLEEP */
+    seed_local(2026, 12, 18, 2, 0, 0);
+    g_world.lux = 2.0f;
+    g_world.person_present = false;
+    g_world.hr_valid = false;
+    g_world.ld2450_target = false;
+    apply_world();
+    tick_second(0);
+    assert_log("ww_night_sleep", power_modes_get() == CLOCK_MODE_NIGHT_SLEEP,
+               "mode=%s at 02:00 dark", clock_mode_name(power_modes_get()));
+
+    /* inject ON -> NIGHT_STANDBY, screen on */
+    sensor_sim_wake_word_inject(WW_WORD_ON);
+    for (int i = 0; i < 60; i++) { tick_second(0); }
+    assert_log("ww_on_standby",
+               power_modes_get() == CLOCK_MODE_NIGHT_STANDBY && g_pwr.screen == 1,
+               "mode=%s screen=%d after 'clock on'",
+               clock_mode_name(power_modes_get()), g_pwr.screen);
+
+    /* inject OFF -> NIGHT_SLEEP, screen off */
+    sensor_sim_wake_word_inject(WW_WORD_OFF);
+    for (int i = 0; i < 60; i++) { tick_second(0); }
+    assert_log("ww_off_sleep",
+               power_modes_get() == CLOCK_MODE_NIGHT_SLEEP && g_pwr.screen == 0,
+               "mode=%s screen=%d after 'clock off'",
+               clock_mode_name(power_modes_get()), g_pwr.screen);
+
+    /* day window: words are logged + ignored */
+    skip_until(2026, 12, 18, 9, 0);
+    g_world.lux = 300.0f;
+    tick_second(0);
+    assert_log("ww_day_active", power_modes_get() == CLOCK_MODE_ACTIVE,
+               "mode=%s at 09:00", clock_mode_name(power_modes_get()));
+    sensor_sim_wake_word_inject(WW_WORD_OFF);
+    for (int i = 0; i < 8; i++) { tick_second(0); }
+    assert_log("ww_day_ignored",
+               power_modes_get() == CLOCK_MODE_ACTIVE && g_pwr.screen == 1,
+               "'clock off' by day ignored (mode=%s screen=%d)",
+               clock_mode_name(power_modes_get()), g_pwr.screen);
+
+    /* night again: unknown noise (wrong word slot fed raw noise) = no-op */
+    seed_local(2026, 12, 18, 23, 30, 0);
+    g_world.lux = 2.0f;
+    tick_second(0);
+    assert_log("ww_night2_sleep", power_modes_get() == CLOCK_MODE_NIGHT_SLEEP,
+               "mode=%s at 23:30", clock_mode_name(power_modes_get()));
+    {
+        /* raw noise ~0.4 s into the mic queue: nothing should match */
+        static int16_t nz[6400];
+        for (int i = 0; i < 6400; i++) { nz[i] = (int16_t)(3000 * ((i * 7) % 11) / 11 - 1500); }
+        for (int i = 0; i < 6400; i += INMP441_CHUNK) {
+            wake_word_feed(nz + i, INMP441_CHUNK);
+        }
+        for (int i = 0; i < 4; i++) { tick_second(0); }
+    }
+    assert_log("ww_noise_noop",
+               power_modes_get() == CLOCK_MODE_NIGHT_SLEEP && g_pwr.screen == 0,
+               "unknown noise: mode=%s screen=%d (no match)",
+               clock_mode_name(power_modes_get()), g_pwr.screen);
+    printf("EVT RENDER phase=wakeword ticks=%d rendered=%d skipped=%d\n",
+           g_render_ticks, g_rendered, g_skipped);
+}
+
 /* ================= 7. SENSOR-HISTORY (case 13, S24) ====================
  * The REAL store (main/sensor_history.c, host file backend under
  * $SENSOR_HISTORY_DIR) driven through the SAME sensor-task wiring
@@ -2893,6 +2992,8 @@ int main(int argc, char **argv)
         scenario_historywarm();
     } else if (strcmp(scn, "historysparse") == 0) {
         scenario_historysparse();
+    } else if (strcmp(scn, "wakeword") == 0) {
+        scenario_wakeword();
     } else {
         fprintf(stderr, "unknown scenario %s\n", scn);
         return 2;

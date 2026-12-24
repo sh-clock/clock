@@ -15,6 +15,8 @@ void power_modes_set(clock_mode_t m);
 clock_mode_t power_modes_get(void);
 void power_modes_tick(void);
 void power_modes_alarm_set(bool active);
+/* Wake-word NIGHT_STANDBY hold ('clock on' pins standby while dark). */
+void power_modes_voice_hold(bool on);
 bool power_modes_radios_off(void);
 /* Is the LD2450 powered in the current mode? (ACTIVE / DAY_IDLE /
  * ALARM keep it on; the night modes cut the MOSFET.) The sensor task

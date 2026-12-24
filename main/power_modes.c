@@ -61,6 +61,7 @@ typedef struct {
     int64_t last_presence_us;     // LD6003 presence timestamp
     int64_t idle_since_us;         // DAY_IDLE entry stamp (lockout timer)
     bool night_window;            // computed each tick
+    bool voice_hold;              // wake-word NIGHT_STANDBY hold
 } power_t;
 
 static power_t g_p = { .mode = CLOCK_MODE_ACTIVE };
@@ -174,6 +175,13 @@ void power_modes_set(clock_mode_t m)
     apply_mode(m);
 }
 
+/* Wake-word hold: 'clock on' at night pins NIGHT_STANDBY while dark;
+ * 'clock off' (or day) clears it. */
+void power_modes_voice_hold(bool on)
+{
+    g_p.voice_hold = on;
+}
+
 clock_mode_t power_modes_get(void)
 {
     return g_p.mode;
@@ -226,8 +234,10 @@ void power_modes_tick(void)
     if (g_p.mode == CLOCK_MODE_NIGHT_STANDBY) {
         /* Demote back to NIGHT_SLEEP when it goes dark again (the light
          * was turned off); stay put otherwise (day-window escape is
-         * handled by the day branch below since night==false). */
-        if (night) {
+         * handled by the day branch below since night==false).
+         * The wake-word hold ('clock on' while dark) suspends the dark
+         * demote until 'clock off' or day — the user asked for it. */
+        if (night && !g_p.voice_hold) {
             bool dark = sn.lux_valid && sn.lux < (float)s.night_lux_threshold;
             if (dark) {
                 apply_mode(CLOCK_MODE_NIGHT_SLEEP);
@@ -237,6 +247,7 @@ void power_modes_tick(void)
          * the next branch. */
         if (!night) {
             /* Day began while in standby: ACTIVE regardless of lux. */
+            g_p.voice_hold = false;
             apply_mode(CLOCK_MODE_ACTIVE);
             g_p.last_presence_us = now_us;
         }
