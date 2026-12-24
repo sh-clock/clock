@@ -1,7 +1,9 @@
 /*
  * veml7700.c — VEML7700 ambient light over I2C0 (0x10). Registers per
  * Vishay datasheet: ALS command (0x00), gain handled via config
- * word. Read lux (raw * resolution for gain 1x, IT 100ms => 0.0071).
+ * word. Read lux (counts * 0.0576 for gain 1x, IT 100ms — the base
+ * 0.0036 of Adafruit's table x (800/100) IT x (2/1) gain; plus the
+ * Vishay AN 84323 non-linear correction above 1000 lx).
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -38,16 +40,23 @@ bool veml7700_init(i2c_master_bus_handle_t bus)
 
 void veml7700_poll(clock_sensors_t *sn)
 {
-    uint8_t reg = 0x04;   // ALS high byte register
+    uint8_t reg = 0x04;   // ALS data register (16-bit word)
     uint8_t raw[2];
     if (i2c_master_transmit_receive(s_dev, &reg, 1, raw, 2, 100) != ESP_OK) {
         sn->veml7700_connected = false;
         sn->lux_valid = false;
         return;
     }
-    uint16_t counts = (uint16_t)((raw[0] << 8) | raw[1]);
-    /* gain x1, IT 100ms: lux = counts * 0.0036 (datasheet resolution) */
-    sn->lux = (float)counts * 0.0036f;
+    /* datasheet Fig 9: first byte on the bus is the LSB */
+    uint16_t counts = (uint16_t)(raw[0] | (raw[1] << 8));
+    /* gain x1, IT 100ms: 0.0036 * (800/100) * (2/1) = 0.0576 lx/count */
+    float lux = (float)counts * 0.0576f;
+    if (lux > 1000.0f) {
+        /* Vishay AN 84323 correction for >1000 lx */
+        lux = (((6.0135e-13f * lux - 9.3924e-9f) * lux + 8.1488e-5f) * lux
+               + 1.0023f) * lux;
+    }
+    sn->lux = lux;
     sn->lux_valid = true;
     sn->veml7700_connected = true;
 }

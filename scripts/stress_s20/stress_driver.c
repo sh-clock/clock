@@ -1476,7 +1476,10 @@ static void scenario_dropouts(void)
                "(screen %p -> %p, no CO2 label on the new view)",
                (void *)scr_before, (void *)scr_after);
     swipe_left();                             /* -> settings */
-    assert_log("drop_gt911_settings_reached", true, "second swipe");
+    assert_log("drop_gt911_settings_reached",
+               chip_text("SCHEDULE") != NULL,
+               "second swipe reached settings (SCHEDULE hdr '%s')",
+               chip_text("SCHEDULE") ? chip_text("SCHEDULE") : "(null)");
     /* VIEW_COUNT is 4 since ui_history (ui_clock_face.c ui_view_next):
      * the cycle is clock -> calendar -> settings -> history -> clock. */
     swipe_left();                             /* -> history */

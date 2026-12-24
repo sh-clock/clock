@@ -69,9 +69,10 @@ extern "C" {
  * espressif/esp_lcd_touch_gt911 v1.2.2 driver):
  *   0x814E status: bit7=buffer ready, bit6=overflow, bit5..4=proximity,
  *                  bit3=key event, bit2..0=number of points
- *   0x814F.. point data, 8 bytes per point, big-endian fields:
- *                  +0 track id, +2..3 X (BE16), +4..5 Y (BE16),
- *                  +6..7 area/strength (BE16)
+ *   0x814F.. point data, 8 bytes per point, LITTLE-endian 16-bit fields
+ *                  (esp_lcd_touch_gt911 + Linux goodix.c): +0 track id,
+ *                  +1..2 X, +3..4 Y, +5..6 size/strength, +7 reserved.
+ *                  (Register ADDRESSES are BE; the point fields are LE.)
  *   Reading the point data is acknowledged by writing 0 to 0x814E. */
 #define GT911_REG_STATUS        0x814E
 #define GT911_REG_POINT_DATA    0x814F

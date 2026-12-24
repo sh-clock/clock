@@ -229,9 +229,12 @@ static void gt911_poll_task(void *arg)
                 uint8_t pts[GT911_MAX_POINTS * 8];
                 if (gt911_read(GT911_REG_POINT_DATA, pts,
                               (size_t)n * 8) == ESP_OK) {
-                    /* Point 0 only: LVGL pointer indev is single-touch. */
-                    int32_t raw_x = (int32_t)((pts[2] << 8) | pts[3]);
-                    int32_t raw_y = (int32_t)((pts[4] << 8) | pts[5]);
+                    /* Point 0 only: LVGL pointer indev is single-touch.
+                     * Point record (LE16 fields per esp_lcd_touch_gt911
+                     * + Linux goodix.c): +0 track id, +1 X lo, +2 X hi,
+                     * +3 Y lo, +4 Y hi, +5/+6 size. */
+                    int32_t raw_x = (int32_t)((pts[2] << 8) | pts[1]);
+                    int32_t raw_y = (int32_t)((pts[4] << 8) | pts[3]);
                     int32_t lx, ly;
                     gt911_touch_map(raw_x, raw_y, &lx, &ly);
                     portENTER_CRITICAL(&s_lock);
@@ -287,8 +290,8 @@ static bool gt911_self_check(void)
     /* map: lx = (W-1)-raw_y, ly = raw_x — want-table must MATCH the map
      * (the old one contradicted it; init always failed on hw). */
     static const int32_t want[4][2] = {
-        {GT911_LOGICAL_W - 1, 0}, {GT911_LOGICAL_W - 1, 0},
-        {0, GT911_LOGICAL_H - 1}, {0, GT911_LOGICAL_H - 1},
+        {GT911_LOGICAL_W - 1, 0}, {GT911_LOGICAL_W - 1, GT911_LOGICAL_H - 1},
+        {0, 0}, {0, GT911_LOGICAL_H - 1},
     };
     for (int i = 0; i < 4; i++) {
         int32_t lx, ly;
