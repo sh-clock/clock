@@ -61,6 +61,7 @@ static clock_app_t g_app = {
         .absence_timeout_min = 10,
         .wallpaper_on = true,
         .display_brightness = 100,
+        .hardsw_period_min = 20,
     },
     /* statusbar inputs: a realistic mid-strength AP so line 2 reads
      * "C61:UP WIFI:84%" (status_display.c: 100*(rssi+100)/50, -58 ->
