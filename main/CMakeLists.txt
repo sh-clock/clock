@@ -47,6 +47,7 @@ if(NOT CONFIG_CLOCK_ENGINE_BUILD)
             scd30.c
             ld2450.c
             ld6003.c
+            ld6003_frame.c
             veml7700.c
             gps_nmea.c
             audio_hw.c
