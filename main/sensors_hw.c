@@ -89,8 +89,14 @@ void sensor_hal_ld2450_power(bool on)
     gpio_set_level(SENSOR_HAL_RADAR_EN, on ? 1 : 0);
 }
 
-/* Hard alarm toggle: active-high input, internal pull-down (OFF rests). */
+/* Hard alarm toggle: active-high input, internal pull-down (OFF rests).
+ * Alias for the unified S38 API (same physical switch). */
 bool sensor_hal_alarm_switch(void)
+{
+    return gpio_get_level(SENSOR_HAL_ALARM_SW) == 1;
+}
+
+bool sensor_hal_alarm_switch_on(void)
 {
     return gpio_get_level(SENSOR_HAL_ALARM_SW) == 1;
 }

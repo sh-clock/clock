@@ -318,10 +318,19 @@ static void sim_gps(clock_sensors_t *sn)
 
 /* -------- hard alarm toggle (S34) ---------------------------------------
  * Sim of the SPST on SENSOR_HAL_ALARM_SW: default ON so plain builds
- * behave exactly like before; the harness flips it via the setter. */
+ * behave exactly like before; the harness flips it via the setter.
+ * ONE state for ONE physical switch — the old second static
+ * (s_alarm_switch_on, default OFF) was a split-brain: the suppress
+ * check read "ON" while the periodic re-fire read "OFF" in the same
+ * build. Single API: sensor_hal_alarm_switch(). */
 static bool s_alarm_sw = true;
 
 bool sensor_hal_alarm_switch(void)
+{
+    return s_alarm_sw;
+}
+
+bool sensor_hal_alarm_switch_on(void)
 {
     return s_alarm_sw;
 }
@@ -331,25 +340,13 @@ void sensor_sim_alarm_switch_set(bool on)
     s_alarm_sw = on;
 }
 
-/* -------- sensor_hal API (sim implementation) ------------------------ */
-
-/* Hard alarm switch (session 34): a harness-controllable static, default
- * OFF (open). The app NEVER calls the setter; the stress/visual
- * harnesses flip it to script "switch on" scenarios. */
-static bool s_alarm_switch_on;
-
 void sensor_hal_sim_alarm_switch_set(bool on)
 {
-    if (on != s_alarm_switch_on) {
-        s_alarm_switch_on = on;
+    if (on != s_alarm_sw) {
+        s_alarm_sw = on;
         ESP_LOGI(TAG, "sim hard alarm switch %s",
                  on ? "ON (closed)" : "OFF (open)");
     }
-}
-
-bool sensor_hal_alarm_switch_on(void)
-{
-    return s_alarm_switch_on;
 }
 
 void sensor_hal_poll_all(void)

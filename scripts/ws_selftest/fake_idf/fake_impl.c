@@ -268,3 +268,12 @@ int nvs_erase_key(nvs_handle_t h, const char *key)
     return 0x1102;   /* ESP_ERR_NVS_NOT_FOUND */
 }
 void vSemaphoreDelete(SemaphoreHandle_t m) { (void)m; /* leak-by-design: bounded test lifetimes */ }
+
+/* Hard alarm switch stubs (S38): the REAL alarm_engine.c now reads the
+ * physical ALM_SW GPIO (S34). On the ws P4-hop host build there is no
+ * GPIO — the switch is a static the p4_selftest can flip via the
+ * *_set hook to script switch-on/off scenarios. */
+static bool ws_alarm_sw_on = true;
+bool sensor_hal_alarm_switch(void) { return ws_alarm_sw_on; }
+bool sensor_hal_alarm_switch_on(void) { return ws_alarm_sw_on; }
+void ws_fake_alarm_switch_set(bool on) { ws_alarm_sw_on = on; }

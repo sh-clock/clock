@@ -83,8 +83,11 @@ esp_err_t sensor_hal_ws2812_init(void);
 void sensor_hal_ws2812_flash(bool on);
 
 /* Hard alarm toggle switch (ALARM_OPT_SWITCH interlock): true = ON.
- * Active-high SPST on SENSOR_HAL_ALARM_SW; hw reads the GPIO. */
+ * Active-high SPST on SENSOR_HAL_ALARM_SW; hw reads the GPIO.
+ * Both names read the SAME physical switch (unified S38): hw aliases
+ * one to the other; sim/stress share one static. */
 bool sensor_hal_alarm_switch(void);
+bool sensor_hal_alarm_switch_on(void);
 
 #if defined(CONFIG_CLOCK_SENSOR_SIM) && CONFIG_CLOCK_SENSOR_SIM
 /* Sim/harness hook: set the virtual switch position (default ON). */

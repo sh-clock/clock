@@ -25,10 +25,9 @@
 #include "clock_model.h"
 #include "clock_app.h"
 #include "alarm_engine.h"
-#include "sensor_hal.h"   /* session 34: sensor_hal_alarm_switch_on() */
+#include "sensor_hal.h"   /* hard alarm switch interlock (S34) */
 #include "pps_time.h"
 #include "bus_client.h"
-#include "sensor_hal.h"
 
 /* §10 occurrence-date helper: defined below the emitters; forward-
  * declared because target builds use -std=gnu23 (implicit decls are
