@@ -63,6 +63,7 @@ gcc -std=gnu11 -O1 -D_DEFAULT_SOURCE -o "$OUT" $EXTRA_CFLAGS \
   scripts/host_harness/ui_model_fake.c \
   scripts/host_harness/sim_hw_host_stub.c \
   main/sensors_sim.c \
+  main/ld6003_frame.c \
   main/wake_word.c \
   main/ui_clock_face.c \
   main/ui_theme.c \
