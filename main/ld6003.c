@@ -9,6 +9,7 @@
  */
 
 #include <stdbool.h>
+#include <string.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <driver/uart.h>
@@ -33,17 +34,36 @@ static int64_t s_last_frame_us;
 static bool s_was_connected;      /* prev-frame connected state: edge-triggers
                                    * the disconnect ESP_LOGW below (gps_nmea.c
                                    * "no NMEA for 60 s" pattern) */
+static bool s_en_on = true;       /* mirrors the EN pin: intentional OFF is
+                                   * not a "disconnect" (honest reporting) */
 static ld6003_rx_t s_rx;
+
+void ld6003_power_notify(bool on)
+{
+    s_en_on = on;
+    if (!on) {
+        s_last_frame_us = 0;
+        s_was_connected = false;
+        memset(&s_rx, 0, sizeof(s_rx));
+    } else {
+        /* fresh boot grace: the radar is mute ~1.5 s after power-on
+         * and must not read as a 3 s dropout instantly. */
+        s_last_frame_us = esp_timer_get_time();
+        memset(&s_rx, 0, sizeof(s_rx));
+    }
+}
 
 void ld6003_reset(void)
 {
-    /* TPS EN power-on (owner's example): low 100 ms, high, boot wait.
-     * INIT ONLY — power_modes.c toggles EN at arbitrary times and must
-     * not run this. */
+    /* TPS EN power-on (owner's example): low 100 ms, high, boot wait,
+     * then flush boot garbage. INIT ONLY — power_modes.c toggles EN
+     * at arbitrary times and must not run this. */
     sensor_hal_ld6003_power(false);
     vTaskDelay(pdMS_TO_TICKS(100));
     sensor_hal_ld6003_power(true);
+    ld6003_power_notify(true);
     vTaskDelay(pdMS_TO_TICKS(1500));
+    uart_flush_input(LD6003_UART);
 }
 
 void ld6003_init(void)
@@ -79,10 +99,28 @@ void ld6003_poll(clock_sensors_t *sn)
             sn->presence = v.present;
             sn->heart_rate_bpm = v.hr_bpm;
             sn->hr_valid = v.present && v.hr_bpm > 0;
+            sn->breath_rpm = v.breath_rpm;
+            sn->ld6003_dist_cm = v.dist_cm;
             sn->ld6003_connected = true;
             s_was_connected = true;
             s_last_frame_us = esp_timer_get_time();
         }
+    }
+    if (!s_en_on) {
+        /* Intentional power-down (DAY_IDLE / ALARM / sleep gating):
+         * NOT a disconnect. Reset the codec so a mid-run power-ON
+         * starts clean, and clear the fields like the absent case. */
+        if (s_was_connected) {
+            s_was_connected = false;
+            s_last_frame_us = 0;
+            memset(&s_rx, 0, sizeof(s_rx));
+            sn->ld6003_connected = false;
+            sn->presence = false;
+            sn->hr_valid = false;
+            sn->breath_rpm = 0;
+            sn->ld6003_dist_cm = 0;
+        }
+        return;
     }
     /* Disconnect detection: after a 3 s silent gap with no valid
      * frame, mark disconnected. */
@@ -96,5 +134,7 @@ void ld6003_poll(clock_sensors_t *sn)
         sn->ld6003_connected = false;
         sn->presence = false;
         sn->hr_valid = false;
+        sn->breath_rpm = 0;
+        sn->ld6003_dist_cm = 0;
     }
 }

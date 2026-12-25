@@ -26,6 +26,7 @@ void ld6003_poll(clock_sensors_t *sn);
 void veml7700_poll(clock_sensors_t *sn);
 void ld2450_init(void);
 void ld6003_init(void);
+void ld6003_power_notify(bool on);
 bool scd30_init(i2c_master_bus_handle_t bus);
 bool veml7700_init(i2c_master_bus_handle_t bus);
 
@@ -48,12 +49,9 @@ void sensors_hw_init(void)
     };
     ESP_ERROR_CHECK(i2c_new_master_bus(&bc, &s_i2c_bus));
 
-    bool ok_scd = scd30_init(s_i2c_bus);
-    bool ok_veml = veml7700_init(s_i2c_bus);
-    ld2450_init();
-    ld6003_init();
-    ESP_LOGI(TAG, "sensors up: scd30=%d veml7700=%d", ok_scd, ok_veml);
-
+    /* EN GPIOs configured BEFORE the sensor inits that pulse them
+     * (ld6003_reset's 100 ms low / high / 1500 ms boot wait does
+     * nothing if the pin is not yet an output). */
     gpio_config_t io = {
         .pin_bit_mask = (1ULL << SENSOR_HAL_RADAR_EN) |
                         (1ULL << SENSOR_HAL_LD6003_EN),
@@ -62,6 +60,12 @@ void sensors_hw_init(void)
     gpio_config(&io);
     gpio_set_level(SENSOR_HAL_RADAR_EN, 1);
     gpio_set_level(SENSOR_HAL_LD6003_EN, 1);
+
+    bool ok_scd = scd30_init(s_i2c_bus);
+    bool ok_veml = veml7700_init(s_i2c_bus);
+    ld2450_init();
+    ld6003_init();
+    ESP_LOGI(TAG, "sensors up: scd30=%d veml7700=%d", ok_scd, ok_veml);
 
     /* Alarm toggle switch input (active high, pull-down). */
     gpio_config_t sw = {
@@ -104,6 +108,7 @@ bool sensor_hal_alarm_switch_on(void)
 void sensor_hal_ld6003_power(bool on)
 {
     gpio_set_level(SENSOR_HAL_LD6003_EN, on ? 1 : 0);
+    ld6003_power_notify(on);
 }
 
 void sensor_hal_screen_power(bool on)
