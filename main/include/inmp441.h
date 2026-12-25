@@ -35,3 +35,4 @@ bool inmp441_connected(void);
 #ifdef __cplusplus
 }
 #endif
+void inmp441_start_drain(void);

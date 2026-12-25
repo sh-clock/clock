@@ -49,9 +49,9 @@ void veml7700_poll(clock_sensors_t *sn)
     }
     /* datasheet Fig 9: first byte on the bus is the LSB */
     uint16_t counts = (uint16_t)(raw[0] | (raw[1] << 8));
-    /* gain x1, IT 100ms: 0.0036 * (800/100) * (2/1) = 0.0576 lx/count */
-    float lux = (float)counts * 0.0576f;
-    if (lux > 1000.0f) {
+    /* AN84323 p.5: 0.0672 lx/count at gain x1, IT 100ms (Vishay authority, not Adafruit's 6/7 value) */
+    float lux = (float)counts * 0.0672f;
+    if (lux > 1000.0f) { /* AN84323 quartic correction, >=1000lx */
         /* Vishay AN 84323 correction for >1000 lx */
         lux = (((6.0135e-13f * lux - 9.3924e-9f) * lux + 8.1488e-5f) * lux
                + 1.0023f) * lux;

@@ -85,6 +85,7 @@ static esp_err_t boot(void)
     /* INMP441 mic (wake words): own init so a missing mic never
      * blocks boot — the engine then reports not-connected. */
     inmp441_init();
+    inmp441_start_drain();   /* S40: 16kHz stream needs a drain task, not a 1Hz poll */
 #endif
     ESP_RETURN_ON_ERROR(wake_word_start(), TAG, "wake word");
     ESP_RETURN_ON_ERROR(display_init(), TAG, "display");

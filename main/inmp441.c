@@ -76,6 +76,9 @@ esp_err_t inmp441_init(void)
                               .ws_inv = false },
         },
     };
+    /* P4 (I2S_HW_VERSION_2): the Philips macro hard-codes BOTH on
+     * this target — pin LEFT explicitly (L/R tied low = left). */
+    std.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
     err = i2s_channel_init_std_mode(s_rx, &std);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "I2S1 std init: %s", esp_err_to_name(err));
@@ -112,7 +115,7 @@ int inmp441_read(int16_t *out, int cap)
     }
     for (int i = 0; i < n; i++) {
         /* >>14: 24-bit-significant mic -> 16-bit PCM scale. */
-        int32_t v = raw[i] >> 14;
+        int32_t v = raw[i] >> 16;   /* 24-bit left-aligned in 32-bit word: >>16 = 16-bit PCM (canonical) */
         if (v > 32767) v = 32767;
         if (v < -32768) v = -32768;
         out[i] = (int16_t)v;
@@ -121,5 +124,25 @@ int inmp441_read(int16_t *out, int cap)
 }
 
 bool inmp441_connected(void) { return s_ok; }
+
+/* 16kHz stream vs 1Hz poll: the old path kept 64ms/s (~97% dropped).
+ * A small drain task keeps the ring flowing into the wake-word buffer. */
+static void inmp441_drain(void *arg)
+{
+    extern int wake_word_feed(const int16_t *pcm, int n);
+    static int16_t buf[512];
+    while (1) {
+        int n = inmp441_read(buf, 512);
+        if (n > 0) {
+            wake_word_feed(buf, n);
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+void inmp441_start_drain(void)
+{
+    xTaskCreate(inmp441_drain, "micdrain", 3072, NULL, 5, NULL);
+}
 
 #endif /* P4: real INMP441 driver */

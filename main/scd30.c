@@ -53,10 +53,11 @@ bool scd30_init(i2c_master_bus_handle_t bus)
     if (i2c_master_bus_add_device(bus, &dc, &s_dev) != ESP_OK) {
         return false;
     }
-    /* soft reset then start continuous mode with default pressure */
-    uint8_t cmd1[] = { 0xD1, 0x04 };
+    /* Soft reset (0xD304, §1.4.10), then start continuous with CRC.
+     * Doc: after reset the boot time is <2s; wait 2s. */
+    uint8_t cmd1[] = { 0xD3, 0x04 };
     i2c_master_transmit(s_dev, cmd1, 2, 100);
-    vTaskDelay(pdMS_TO_TICKS(30));
+    vTaskDelay(pdMS_TO_TICKS(2000));
     uint8_t cmd2[] = { 0x00, 0x10, 0x00, 0x00, 0x81 };  // start w/ CRC
     s_ok = i2c_master_transmit(s_dev, cmd2, 5, 100) == ESP_OK;
     return s_ok;
@@ -69,11 +70,18 @@ void scd30_poll(clock_sensors_t *sn)
         sn->co2_valid = false;
         return;
     }
-    /* read data ready */
+    /* Read data ready: SCD30 does NOT support repeated start (§1.1)
+     * — transmit, >3 ms, then receive. */
     uint8_t rd[] = { 0x02, 0x02 };
     uint8_t ready[3];
-    if (i2c_master_transmit_receive(s_dev, rd, 2, ready, 3, 100) != ESP_OK) {
-        sn->scd30_connected = false;   /* honest: bus error = disconnected */
+    if (i2c_master_transmit(s_dev, rd, 2, 200) != ESP_OK) {
+        sn->scd30_connected = false;
+        sn->co2_valid = false;
+        return;
+    }
+    vTaskDelay(pdMS_TO_TICKS(4));
+    if (i2c_master_receive(s_dev, ready, 3, 200) != ESP_OK) {
+        sn->scd30_connected = false;
         sn->co2_valid = false;
         return;
     }
@@ -83,22 +91,35 @@ void scd30_poll(clock_sensors_t *sn)
     }
     uint8_t rd2[] = { 0x03, 0x00 };
     uint8_t data[18];
-    if (i2c_master_transmit_receive(s_dev, rd2, 2, data, 18, 200) != ESP_OK) {
+    if (i2c_master_transmit(s_dev, rd2, 2, 200) != ESP_OK) {
         sn->scd30_connected = false;
         sn->co2_valid = false;
         return;
     }
-    /* 3 values x (4B float + 1B CRC): value k at data[5k..5k+3], its
-     * CRC at data[5k+4] (Sensirion framing — the old +3/+6 offsets
-     * read into the next word's bytes). */
-    if (!crc8(data + 0, 4, data[4]) || !crc8(data + 5, 4, data[9]) ||
-        !crc8(data + 10, 4, data[14])) {
-        ESP_LOGW(TAG, "scd30 CRC mismatch");
+    vTaskDelay(pdMS_TO_TICKS(4));
+    if (i2c_master_receive(s_dev, data, 18, 350) != ESP_OK) {
+        sn->scd30_connected = false;
+        sn->co2_valid = false;
         return;
     }
-    sn->co2_ppm = befloat(data + 0);
-    sn->temperature_c = befloat(data + 5);
-    sn->humidity_pct = befloat(data + 10);
+    /* Sensirion word framing: every 2-byte word followed by its own
+     * CRC (6 words, §1.1). Value k floats: bytes {6k, 6k+1, 6k+3,
+     * 6k+4}; CRCs over the 2-byte pairs at 6k+2 / 6k+5. SparkFun's
+     * readMeasurement() decodes identically (cases 0,1,3,4 data,
+     * 2,5 CRC). */
+    for (int k = 0; k < 3; k++) {
+        if (!crc8(data + 6 * k, 2, data[6 * k + 2]) ||
+            !crc8(data + 6 * k + 3, 2, data[6 * k + 5])) {
+            ESP_LOGW(TAG, "scd30 CRC mismatch");
+            return;
+        }
+    }
+    uint8_t f0[4] = { data[0], data[1], data[3], data[4] };
+    uint8_t f1[4] = { data[6], data[7], data[9], data[10] };
+    uint8_t f2[4] = { data[12], data[13], data[15], data[16] };
+    sn->co2_ppm = befloat(f0);
+    sn->temperature_c = befloat(f1);
+    sn->humidity_pct = befloat(f2);
     sn->co2_valid = sn->co2_ppm > 0 && sn->co2_ppm < 40000;
     sn->scd30_connected = true;
 }

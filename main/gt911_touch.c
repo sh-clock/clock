@@ -221,7 +221,7 @@ static void gt911_poll_task(void *arg)
             }
         } else if (status & 0x80) {
             s_err_streak = 0;
-            uint8_t n = status & 0x07;   /* bit3 is key-event, not points */
+            uint8_t n = status & 0x0F;   /* bits 3..0 = point count (PG guide) */   /* bit3 is key-event, not points */
             if (n > GT911_MAX_POINTS) {
                 n = GT911_MAX_POINTS;    /* clamp garbage counts */
             }

@@ -153,7 +153,7 @@ void sensor_hal_gps_task(void *arg)
                     int sats = atoi(fields[7]);
                     float hdop = atof(fields[8]);
                     bool fix = fields[6][0] != '0' && fields[6][0] != 0;
-                    /* rough 2D uncertainty, METERS: hdop × 2.5 m CEP
+                    /* rough 2D uncertainty, METERS: hdop x 2.5 m ~ 1-sigma DRMS (UERE 2.5m)
                      * (the old ×25 produced decimeters printed as m —
                      * 10× inflated on the statusbar). */
                     uint32_t unc = fix ? (uint32_t)(hdop * 2.5f) : 0;

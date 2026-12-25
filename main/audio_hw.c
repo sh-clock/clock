@@ -55,6 +55,9 @@ esp_err_t sensor_hal_audio_init(void)
         },
     };
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_tx, &std), TAG, "std");
+    /* CRITICAL: without enable(), i2s_channel_write blocks forever
+     * (semaphore only given on enable — i2s_common.c). Alarm mute fix. */
+    ESP_RETURN_ON_ERROR(i2s_channel_enable(s_tx), TAG, "enable");
 
     gpio_config_t io = {
         .pin_bit_mask = 1ULL << SENSOR_HAL_AMP_SD,
