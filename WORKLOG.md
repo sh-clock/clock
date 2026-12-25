@@ -1525,3 +1525,11 @@ host-test covers only the wp/UI chains"). Scope: scripts/** +
 - Stress re-verified 11/11 after /tmp wipe (sandbox recycled tmp — the "11/11 failed" was a missing binary, not a regression; rebuild fixed).
 - Wiring doc: repo already carries complete p4_v19.html (S37: INMP441 IO11/12/13 I2S1, S3 tester retired, budget 21 used). Synced to download/. Verified chip/pins/JS syntax/HTML balance.
 - Pushed f3e37f1.
+
+## Session 43 (2026-12-25) — wiring truth-audit + ALM_SW P0 fix + flash prep
+- Owner asked: confirm wiring + flash steps. Ran the fw-vs-doc pin crosscheck (firmware sensor_hal.h vs p4_v19.html pin rows).
+- RESULT: 21/21 pins agree EXCEPT one real P0 — ALM_SW: doc (v18 chip, pin row, GPIO budget, comment = 4 places) says SPST-to-GND on IO1, pull-up, closed=ON (active-LOW); firmware had IO22 + pull-down + active-HIGH. Origin: S34 parallel-agent merge — the doc-side agent landed IO1, the code-side agent's message ALSO said IO1, but the merged header kept 22. With the doc's physical wiring the switch could NEVER read ON.
+- FIXED: sensor_hal.h IO22->IO1; sensors_hw.c pull-up + ==0 (active-LOW). Sim/stress model the logical state (polarity-agnostic) — stress 11/11 unchanged green; sensors_hw.c syntax gate OK.
+- Repaired scripts/hw_syntax_check.sh: was hardcoded to /tmp/s34 (wiped every session) — now repo-relative with regenerated stub headers (i2c_master bus config, gpio enums, ESP_ERROR_CHECK).
+- Flash facts verified from repo: IDF v6.1.1 (CI clones tag v6.1.1), target esp32p4 (sdkconfig.p4), 32MB flash (N32R32), custom partitions.csv (nvs@0x11000, factory 4M, ota_0/1, storage 3M, ends 0xF20000 — fits), QIO flashmode, TICK_LEAD 15ms engaged.
+- Pushed c54bbe3.
