@@ -6,12 +6,12 @@
  * Design: the sim layer implements the same sensor_hal API as the real
  * drivers, so the entire app (power modes, alarm engine, UI, statusbar)
  * runs unmodified. Simulated feeds:
- *   - SCD30: CO2 420..1500 ppm slow drift, T 21-23C, RH 40-55%
+ *   - SCD30: CO2 310..1200 ppm (floor >= outdoor air), T 21-23C, RH 40-55%
  *   - LD6003: presence with scripted enter/leave schedule; HR 52-72bpm
  *     while present, 0 when away (not detectable)
  *   - LD2450: target walking in/out scripted around presence
  *   - VEML7700: lux day curve (night dark) + "light on" scenario
- *   - GPS: fix, 6-10 sats, uncertainty 1.5-4m, NMEA time string
+ *   - GPS: fix, 6-10 sats, uncertainty 2-10m (hdopx2.5 m, like hw), NMEA time string
  *   - PPS: 1 Hz simulated pulse (the pps_time module accepts a sim
  *     edge source instead of MCPWM)
  *   - SSD1306 statusbar + WS2812 + audio ramp: backed by the host-side
@@ -31,6 +31,7 @@
 #include "clock_model.h"
 #include "clock_app.h"
 #include "sensor_hal.h"
+#include "ld6003_frame.h"
 #include "sensors_sim.h"
 #include "pps_time.h"
 #include "sim_hw.h"
@@ -187,8 +188,11 @@ static void sim_scd30(clock_sensors_t *sn)
     default:
         break;
     }
-    sn->co2_ppm = 420.0f + 200.0f * sinf((float)t / 97.0f)
-                + (sim_presence() ? 180.0f : 0.0f);
+    /* keep the floor at/above outdoor air (~410 ppm — an SCD30 cannot
+     * read below it) and reach ~1200+ with presence so elevated-CO2
+     * UI paths get coverage */
+    sn->co2_ppm = 430.0f + 120.0f * sinf((float)t / 97.0f)
+                + (sim_presence() ? 650.0f : 0.0f);
     sn->temperature_c = 21.5f + 1.2f * sinf((float)t / 311.0f);
     sn->humidity_pct = 47.0f + 5.0f * sinf((float)t / 173.0f);
     sn->co2_valid = true;
@@ -241,14 +245,33 @@ static void sim_radars(clock_sensors_t *sn)
         sn->breath_rpm = 0;
         sn->ld6003_dist_cm = 0;
     } else {
+        /* Route the values through the SAME codec the hw driver uses
+         * (ld6003_frame.c): build a vital frame, feed it byte-by-byte,
+         * publish the parsed result — the sim then can never drift
+         * from the hw decode semantics. */
+        static const uint8_t dev_id[6] = {0xB8, 0x5B, 0x07, 0x40, 0x07, 0x78};
+        uint8_t buf[LD6003_FRAME_MAX];
+        size_t n = ld6003_build_vital_frame(buf, sizeof(buf), dev_id,
+                                            present ? (uint8_t)(62 + (t % 8)) : 0,
+                                            present ? (uint8_t)(12 + (t % 7)) : 0,
+                                            present, present ? (uint16_t)(60 + (t % 91)) : 0);
+        ld6003_rx_t rx = {0};
+        ld6003_vital_t v;
+        bool ok = false;
+        for (size_t i = 0; i < n; i++) {
+            if (ld6003_feed_byte(&rx, buf[i], &v)) {
+                ok = true;
+                break;
+            }
+        }
         sn->ld6003_connected = true;
-        sn->presence = present;
-        sn->hr_valid = present;
-        sn->heart_rate_bpm = present ? (uint8_t)(62 + (t % 8)) : 0;
+        sn->presence = ok ? v.present : present;
+        sn->hr_valid = ok ? (v.present && v.hr_bpm > 0) : present;
+        sn->heart_rate_bpm = ok ? v.hr_bpm : (present ? (uint8_t)(62 + (t % 8)) : 0);
         /* plausible vitals while present: breath 10-18 rpm, distance
          * 600-1500 mm (payload carries cm) — 0 when absent, like hw */
-        sn->breath_rpm = present ? (uint8_t)(12 + (t % 7)) : 0;
-        sn->ld6003_dist_cm = present ? (uint16_t)(60 + (t % 91)) : 0;
+        sn->breath_rpm = ok ? v.breath_rpm : (present ? (uint8_t)(12 + (t % 7)) : 0);
+        sn->ld6003_dist_cm = ok ? v.dist_cm : (present ? (uint16_t)(60 + (t % 91)) : 0);
     }
 
     /* ALARM mode powers the LD6003 down (brownout risk): it reports no
@@ -312,7 +335,8 @@ static void sim_gps(clock_sensors_t *sn)
     sn->gps_sats = (uint8_t)(6 + (t % 5));
     sn->gps_signal = sn->gps_sats >= 9 ? 4 : (sn->gps_sats >= 8 ? 3 :
                      (sn->gps_sats >= 7 ? 2 : 1));
-    sn->gps_uncertainty = 150u + (uint32_t)(50.0f * fabsf(sinf((float)t / 13.0f)));
+    /* hdop×2.5 m scale like the hw GGA path (gps_nmea.c): 2-10 m */
+    sn->gps_uncertainty = 2u + (uint32_t)(8.0f * fabsf(sinf((float)t / 13.0f)));
     sn->gps_connected = true;
 }
 

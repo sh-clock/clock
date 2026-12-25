@@ -109,7 +109,11 @@ static bool IRAM_ATTR pps_cap_isr(mcpwm_cap_channel_handle_t ch,
      * timestamp of the edge (cap_value's timer origin is unrelated to
      * esp_timer, so phase is measured in esp_timer space). */
     atomic_store(&s_last_edge_us, esp_timer_get_time());
-    atomic_store(&s_last_offset_us, (int64_t)edata->cap_value % 1000000LL);
+    /* esp_timer phase of the edge. The capture counter's origin is
+     * unrelated to esp_timer, so the old cap_value % 1e6 was a value
+     * in a meaningless time frame (nothing consumed it; keep the
+     * statusbar accessor honest). */
+    atomic_store(&s_last_offset_us, esp_timer_get_time() % 1000000LL);
     atomic_fetch_add(&s_pps_count, 1);
     atomic_store(&s_pps_seen, 1);
     return false;   // no wake from ISR; the pump polls
