@@ -67,12 +67,13 @@ void sensors_hw_init(void)
     ld6003_init();
     ESP_LOGI(TAG, "sensors up: scd30=%d veml7700=%d", ok_scd, ok_veml);
 
-    /* Alarm toggle switch input (active high, pull-down). */
+    /* Alarm toggle switch input (doc: SPST to GND, pull-up, closed=ON
+     * — active LOW). */
     gpio_config_t sw = {
         .pin_bit_mask = 1ULL << SENSOR_HAL_ALARM_SW,
         .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
     };
     gpio_config(&sw);
 }
@@ -93,16 +94,16 @@ void sensor_hal_ld2450_power(bool on)
     gpio_set_level(SENSOR_HAL_RADAR_EN, on ? 1 : 0);
 }
 
-/* Hard alarm toggle: active-high input, internal pull-down (OFF rests).
- * Alias for the unified S38 API (same physical switch). */
+/* Hard alarm toggle: SPST to GND, internal pull-up (OFF rests high),
+ * closed = ON — active LOW (doc v18/v19 semantics). */
 bool sensor_hal_alarm_switch(void)
 {
-    return gpio_get_level(SENSOR_HAL_ALARM_SW) == 1;
+    return gpio_get_level(SENSOR_HAL_ALARM_SW) == 0;
 }
 
 bool sensor_hal_alarm_switch_on(void)
 {
-    return gpio_get_level(SENSOR_HAL_ALARM_SW) == 1;
+    return gpio_get_level(SENSOR_HAL_ALARM_SW) == 0;
 }
 
 void sensor_hal_ld6003_power(bool on)

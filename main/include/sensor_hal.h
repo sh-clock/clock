@@ -50,8 +50,9 @@ extern "C" {
 #define SENSOR_HAL_INMP_SD    13
 #define SENSOR_HAL_BACKLIGHT_PIN 26   // WT99 P4 DSI backlight PWM
 
-/* P4: IO22 — clean spare GPIO (p4_v17 pin map; no driver touches it). */
-#define SENSOR_HAL_ALARM_SW   22
+/* P4: IO1 (ALM_SW, p4_v19 pin row; the v18 doc landed IO1 but the
+ * S34 merge kept 22 — S43 crosscheck caught the drift). */
+#define SENSOR_HAL_ALARM_SW   1
 
 /* ---- sensor drivers (hw or sim, one flag decides) ------------------------ */
 
@@ -83,7 +84,7 @@ esp_err_t sensor_hal_ws2812_init(void);
 void sensor_hal_ws2812_flash(bool on);
 
 /* Hard alarm toggle switch (ALARM_OPT_SWITCH interlock): true = ON.
- * Active-high SPST on SENSOR_HAL_ALARM_SW; hw reads the GPIO.
+ * SPST to GND on SENSOR_HAL_ALARM_SW (pull-up, closed=ON — active LOW); hw reads the GPIO.
  * Both names read the SAME physical switch (unified S38): hw aliases
  * one to the other; sim/stress share one static. */
 bool sensor_hal_alarm_switch(void);
