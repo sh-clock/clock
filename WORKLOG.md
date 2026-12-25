@@ -1518,3 +1518,10 @@ host-test covers only the wp/UI chains"). Scope: scripts/** +
 - >1000lx VEML path covered in sim (was max 360lx — AN84323 quartic branch never exercised). Stress asserts updated to expect the D suffix; 11/11 green.
 - Golden regen for statusbar; delta proof: changed region = exactly the D glyph bbox (336..356 x 0..28), 256 px — intentional, nothing else moved. Golden gate 19/19, faults 14/14, pixel checks green.
 - Pushed 9ac07cb to origin/main.
+
+## Session 42 (2026-12-25) — pps math verified + doc truth-check
+- CORRECTION to S41 CONTINUE: glTF wallpaper was NOT deferred — real since S18 (cgltf, SCFEFF.glb default, fuzz-tested; S30 prescale fix). Stale note propagated from an old audit list.
+- pps PI-loop host numeric test (scripts/stress_s20/pps_pi_test.c): Ki=0.02/Kp=0.1/clamps verbatim; 7/7 (drift learns ±40/-80 us/s truth exactly, phase bounded, clamp saturates under +1s/s abuse, perfect quartz parked). 2 initial FAILs were the TEST's fake 1 s initial offset — product loop math correct, zero product changes.
+- Stress re-verified 11/11 after /tmp wipe (sandbox recycled tmp — the "11/11 failed" was a missing binary, not a regression; rebuild fixed).
+- Wiring doc: repo already carries complete p4_v19.html (S37: INMP441 IO11/12/13 I2S1, S3 tester retired, budget 21 used). Synced to download/. Verified chip/pins/JS syntax/HTML balance.
+- Pushed f3e37f1.
