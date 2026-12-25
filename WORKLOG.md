@@ -1511,3 +1511,10 @@ host-test covers only the wp/UI chains"). Scope: scripts/** +
 - FIXED: SCD30 word-CRC framing (hw could never publish), 0xD304 reset, no-repeated-start reads; VEML 0.0672 LSB (Vishay); INMP441 >>16 + LEFT slot + drain task (was 97% audio loss); MAX98357 enable (mute); GT911 0x0F mask; GPS CEP->DRMS label.
 - VERIFIED CORRECT no-change: LD2450 (V1.02 + ESPHome exact), GPS NMEA fields (Trimble/u-blox), VEML polynomial/byte order, INMP441/amp electrical config, GT911 data path.
 - Stress 11/11, golden 19/19 green after fixes. Verdict: vendor-verified sensor layer, ready to flash; zero on-hw time remains the risk. See download/CONTINUE_s40.md.
+
+## Session 41 (2026-12-25) — S40 tail items closed
+- CI verified GREEN on cf12f0d (both S40 commits).
+- pps discipline 'D' flag now rendered on statusbar line 1 (pps_count accessor was advertised-but-dead; gate = pps_count()>0, NOT INT64_MIN — offset stores a real value at boot).
+- >1000lx VEML path covered in sim (was max 360lx — AN84323 quartic branch never exercised). Stress asserts updated to expect the D suffix; 11/11 green.
+- Golden regen for statusbar; delta proof: changed region = exactly the D glyph bbox (336..356 x 0..28), 256 px — intentional, nothing else moved. Golden gate 19/19, faults 14/14, pixel checks green.
+- Pushed 9ac07cb to origin/main.
