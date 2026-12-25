@@ -1026,7 +1026,7 @@ static void scenario_timeline(void)
         assert_log("tl_no_banner", pink + lav == 0,
                    "banner px %d+%d (ALARM banner must be hidden)", pink, lav);
         statusbar_decode(bar);
-        assert_log("tl_statusbar_gps", bar_eq(bar[0], "GPS:100% +-8m"),
+        assert_log("tl_statusbar_gps", bar_eq(bar[0], "GPS:100% +-8m D"),
                    "line1='%s' (want GPS:100%% +-8m)", bar[0]);
         assert_log("tl_statusbar_c61", bar_eq(bar[1], "C61:UP WIFI:84%"),
                    "line2='%s' (rssi -58 -> 84%%)", bar[1]);
@@ -1422,7 +1422,7 @@ static void scenario_dropouts(void)
     {
         char bar[3][32];
         statusbar_decode(bar);
-        assert_log("drop_gps_recovers", bar_eq(bar[0], "GPS:100% +-8m"),
+        assert_log("drop_gps_recovers", bar_eq(bar[0], "GPS:100% +-8m D"),
                    "statusbar line1='%s'", bar[0]);
     }
 

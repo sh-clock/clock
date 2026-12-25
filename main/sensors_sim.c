@@ -308,6 +308,10 @@ static void sim_veml7700(clock_sensors_t *sn)
     }
     if (t < 200) {
         sn->lux = sim_light_on() ? 210.0f : 0.4f;   // night
+    } else if (t < 240) {
+        /* S41: exercise the >1000lx AN84323 correction path (sim max
+         * was ~360lx — the quartic branch was never covered). */
+        sn->lux = 1200.0f + 300.0f * sinf((float)t / 5.0f);
     } else {
         sn->lux = 320.0f + 40.0f * sinf((float)t / 61.0f);
     }

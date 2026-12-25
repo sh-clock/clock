@@ -588,3 +588,7 @@ void harness_history_no_storage(void)
     g_hist_storage = false;
 }
 
+
+/* S41: status_display.c now renders the PPS discipline flag; the fake
+ * reports "disciplined" — the golden snap path has a live sim PPS. */
+uint32_t pps_count(void) { return 1000; }

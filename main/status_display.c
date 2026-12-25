@@ -19,11 +19,7 @@
 #include "sensor_hal.h"
 #include "status_display.h"
 #include "status_font.h"
-#include "sensor_hal.h"
 #include "pps_time.h"
-#include "pps_time.h"
-#include "status_display.h"
-#include "status_font.h"
 
 static const char *TAG = "statusbar";
 
@@ -51,11 +47,13 @@ void status_display_render_gddram(uint8_t *gddram, const clock_status_t *st, con
 {
     memset(gddram, 0, 128 * 4);   // 128x32 = 4 pages
 
-    /* Line 1: GPS signal intensity + uncertainty (live) */
+    /* Line 1: GPS signal + uncertainty + PPS discipline (S41: pps
+     * accessors were advertised but never rendered). 'D' = disciplined. */
     char line[26];
     if (sn->gps_connected) {
-        snprintf(line, sizeof(line), "GPS:%d%% +-%lum",
-                 (int)(100 * sn->gps_signal / 4), sn->gps_uncertainty);
+        snprintf(line, sizeof(line), "GPS:%d%% +-%lum %c",
+                 (int)(100 * sn->gps_signal / 4), sn->gps_uncertainty,
+                 pps_count() > 0 ? 'D' : ' ');
     } else {
         snprintf(line, sizeof(line), "GPS:---- (disconn)");
     }
