@@ -1496,3 +1496,12 @@ host-test covers only the wp/UI chains"). Scope: scripts/** +
      (new, uncommitted scratch-style gate) gcc -fsyntax-only's
      sensors_hw.c (the one hw-path file the stress harness does not
      compile) against driver/gpio.h + driver/i2c_master.h stubs — OK.
+
+## Session 39 (2026-12-25) — S3 retire + example-parity audit wave
+- main == s35-inmp fast-forwarded; stray --help_*.ppm + s3_v8/v9.html purged (history on s3-legacy-archived). CI 4/4 green on cleanup + fix commits (51712752181, 51721774687).
+- LD6003 audited against the owner's uploaded working example; 5 fixes (EN-GPIO-before-init, intentional-OFF honesty, breath/dist fields, uart_flush_input, codec parity verified byte-for-byte).
+- WS remote-control audit: engine fully wired (RING/SILENCED/SNOOZED events, exit_proof end-to-end, P4 hop compiles REAL main/ files, C61 fw = this repo's c61 target). ws_selftest PASSED incl ASan/UBSan.
+- PPS: MCPWM capture + PI PLL were ALREADY implemented (old deferred list was stale); tick lead 0->15ms engaged (sdkconfig.p4/p4q); offset accessor fixed to esp_timer phase.
+- Sim-chain honesty: GPS unc 150-200m -> 2-10m, CO2 floor >=430ppm + 1200+ coverage, LD6003 sim routes through the shared codec (builder had zero callers).
+- CI red b6f831f root cause: visual harness didn't link ld6003_frame.c (sim codec call) — fixed, golden 19/19 + faults + pixel checks green.
+- VERDICT: code-ready to flash; hardware bring-up is the remaining risk. Details: download/CONTINUE_s39.md.
