@@ -1505,3 +1505,9 @@ host-test covers only the wp/UI chains"). Scope: scripts/** +
 - Sim-chain honesty: GPS unc 150-200m -> 2-10m, CO2 floor >=430ppm + 1200+ coverage, LD6003 sim routes through the shared codec (builder had zero callers).
 - CI red b6f831f root cause: visual harness didn't link ld6003_frame.c (sim codec call) — fixed, golden 19/19 + faults + pixel checks green.
 - VERDICT: code-ready to flash; hardware bring-up is the remaining risk. Details: download/CONTINUE_s39.md.
+
+## Session 40 (2026-12-25) — web-research audit wave (vendor-parity fixes)
+- 3 parallel research agents vs Sensirion/Vishay/Goodix/HLK/TDK/ADI docs + SparkFun/Adafruit/Linux/ESPHome/IDF sources.
+- FIXED: SCD30 word-CRC framing (hw could never publish), 0xD304 reset, no-repeated-start reads; VEML 0.0672 LSB (Vishay); INMP441 >>16 + LEFT slot + drain task (was 97% audio loss); MAX98357 enable (mute); GT911 0x0F mask; GPS CEP->DRMS label.
+- VERIFIED CORRECT no-change: LD2450 (V1.02 + ESPHome exact), GPS NMEA fields (Trimble/u-blox), VEML polynomial/byte order, INMP441/amp electrical config, GT911 data path.
+- Stress 11/11, golden 19/19 green after fixes. Verdict: vendor-verified sensor layer, ready to flash; zero on-hw time remains the risk. See download/CONTINUE_s40.md.
