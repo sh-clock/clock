@@ -68,7 +68,7 @@ extern "C" {
 /* GT911 register map (datasheet conventions, verified against the
  * espressif/esp_lcd_touch_gt911 v1.2.2 driver):
  *   0x814E status: bit7=buffer ready, bit6=overflow, bit5..4=proximity,
- *                  bit3=key event, bit2..0=number of points
+ *                  bit4=key event, bit3..0=number of points
  *   0x814F.. point data, 8 bytes per point, LITTLE-endian 16-bit fields
  *                  (esp_lcd_touch_gt911 + Linux goodix.c): +0 track id,
  *                  +1..2 X, +3..4 Y, +5..6 size/strength, +7 reserved.

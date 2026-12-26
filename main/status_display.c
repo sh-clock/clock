@@ -88,7 +88,7 @@ void status_display_render_gddram(uint8_t *gddram, const clock_status_t *st, con
     }
 }
 
-/* GDDRAM target: set by the real I2C driver (ssd1306.c) or the sim
+/* GDDRAM target: set by the real I2C driver (ssd1306_hw.c) or the sim
  * (sim_hw.c); the host visual harness sets its own buffer. */
 static uint8_t *s_target_gddram;
 

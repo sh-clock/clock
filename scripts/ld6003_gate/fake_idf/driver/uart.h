@@ -73,6 +73,7 @@ esp_err_t uart_set_pin(uart_port_t uart_num, int tx_io_num, int rx_io_num,
                        int rts_io_num, int cts_io_num);
 int uart_read_bytes(uart_port_t uart_num, void *buf, uint32_t length,
                     TickType_t ticks_to_wait);
+esp_err_t uart_flush_input(uart_port_t uart_num);   /* S38 boot-garbage flush */
 
 #ifdef __cplusplus
 }

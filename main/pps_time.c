@@ -25,6 +25,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <driver/mcpwm_cap.h>
+#include <driver/gpio.h>
 #include <esp_rom_sys.h>
 
 #include "pps_time.h"
@@ -46,6 +47,12 @@ static atomic_int_fast64_t s_last_edge_us;   // esp_timer ts of last edge
  * Positive = local quartz gains on GPS. Plain float: single writer (the
  * pump task) and aligned 32-bit reads are atomic on the target. */
 static float s_drift_usps = 0.0f;
+
+/* Boundary re-phase on epoch set (clock_time_set_epoch): the pump's
+ * chained boundary is anchored to the epoch write, not to the stale
+ * phase. seq is bumped on every set; the pump adopts the reset once. */
+static atomic_int_fast32_t s_boundary_seq = 0;
+static atomic_int_fast64_t s_boundary_reset_us;
 
 /* Subscribers waiting for the next second tick. */
 static TaskHandle_t s_tick_waiters[8];
@@ -134,6 +141,18 @@ static void pps_capture_start(void)
         .flags = { .pos_edge = true, .neg_edge = false,
                    .invert_cap_signal = false },
     };
+    /* The MCPWM capture API (v6.1.1 header) carries no pull config;
+     * the pin's pull belongs to the GPIO layer. PPS idles LOW, pulses
+     * HIGH: a pull-down keeps the input defined when the GPS is
+     * unplugged — a floating pin feeds phantom edges into the PI and
+     * fakes 'D' status. */
+    gpio_config_t pps_io = {
+        .pin_bit_mask = 1ULL << SENSOR_HAL_PPS_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+    };
+    gpio_config(&pps_io);
     ESP_ERROR_CHECK(mcpwm_new_capture_channel(s_cap_timer, &ccfg, &s_cap_chan));
 
     const mcpwm_capture_event_callbacks_t cbs = { .on_cap = pps_cap_isr };
@@ -164,6 +183,20 @@ static void second_pump_task(void *arg)
     while (1) {
         int64_t now_us = esp_timer_get_time();
         int64_t next_boundary_us = prev_boundary_us + 1000000LL;
+
+        /* Epoch was set (first fix / resync): adopt the re-phased
+         * boundary exactly once — step, not slew (absolute steps are
+         * set_epoch's job; the PI keeps refining phase afterwards). */
+        static uint_fast32_t s_adopted_seq;
+        uint_fast32_t seq = (uint_fast32_t)atomic_load(&s_boundary_seq);
+        if (seq != s_adopted_seq) {
+            s_adopted_seq = seq;
+            int64_t reset = atomic_load(&s_boundary_reset_us);
+            if (reset > now_us) {
+                next_boundary_us = reset;
+                prev_boundary_us = reset - 1000000LL;
+            }
+        }
 
         /* --- PPS discipline (PI, once per boundary) ------------------- */
         uint32_t cnt = (uint32_t)atomic_load(&s_pps_count);
@@ -260,6 +293,17 @@ void clock_time_set_epoch(time_t t, int32_t tz_off)
     atomic_store(&s_epoch, (uint_fast32_t)t);
     if (tz_off) {
         atomic_store(&s_tz_offset_s, tz_off);
+    }
+    /* Re-align the virtual second boundary to the esp_timer phase of
+     * the just-set epoch: NMEA arrives mid-second (up to several
+     * hundred ms late — gpsd), so without this the boundary phase is
+     * off by up to ±500 ms and the tick would flip the second at the
+     * wrong instant until the PI slews it out at 5 ms/s (~100 s).
+     * Step the boundary, keep the rate; the PPS PI re-fine-tunes. */
+    {
+        int64_t now_us = esp_timer_get_time();
+        s_boundary_reset_us = (now_us / 1000000LL + 1) * 1000000LL;
+        atomic_store(&s_boundary_seq, atomic_load(&s_boundary_seq) + 1);
     }
     ESP_LOGI(TAG, "epoch set: %lld tz %d", (long long)t, tz_off);
 }

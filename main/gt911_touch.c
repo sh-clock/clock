@@ -7,9 +7,11 @@
  *
  * Register conventions per the GT911 datasheet (and verified against
  * espressif/esp_lcd_touch_gt911 v1.2.2):
- *   - status 0x814E: bit7 buffer-ready, bit0..2 number of points
- *   - point data from 0x814F, 8 bytes/point, big-endian:
- *       +0 track id, +2..3 X, +4..5 Y, +6..7 area
+ *   - status 0x814E: bit7 buffer-ready, bit3..0 point count
+ *     (bit4 = key event on key-panel variants; unused here)
+ *   - point data from 0x814F, 8 bytes/point, LITTLE-endian 16-bit
+ *     (esp_lcd_touch_gt911 + Linux goodix.c): +0 track id,
+ *     +1..2 X, +3..4 Y, +5..6 size
  *   - the host ACKs a read by writing 0 back to 0x814E
  *   - I2C addr 0x5D (INT low at reset) or 0x14 (INT high)
  *
@@ -221,7 +223,7 @@ static void gt911_poll_task(void *arg)
             }
         } else if (status & 0x80) {
             s_err_streak = 0;
-            uint8_t n = status & 0x0F;   /* bits 3..0 = point count (PG guide) */   /* bit3 is key-event, not points */
+            uint8_t n = status & 0x0F;   /* bits 3..0 = point count */
             if (n > GT911_MAX_POINTS) {
                 n = GT911_MAX_POINTS;    /* clamp garbage counts */
             }

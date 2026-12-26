@@ -34,7 +34,7 @@ extern "C" {
 #define SENSOR_HAL_PPS_GPIO  20        // 1PPS -> MCPWM capture
 #define SENSOR_HAL_RADAR_EN  21        // LD2450 MOSFET
 #define SENSOR_HAL_LD6003_EN 7         // TPS62827 EN
-#define SENSOR_HAL_VEML7700_INT 8
+/* IO8: not wired — VEML7700 has no INT pin (S45). */
 #define SENSOR_HAL_AMP_SD     9
 #define SENSOR_HAL_WS2812_DIN 10        /* P4 pin map: IO10 WS_DIN */
 #define SENSOR_HAL_I2S_BCLK   4

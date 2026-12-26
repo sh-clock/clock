@@ -114,7 +114,7 @@ int inmp441_read(int16_t *out, int cap)
         n = cap;
     }
     for (int i = 0; i < n; i++) {
-        /* >>14: 24-bit-significant mic -> 16-bit PCM scale. */
+        /* >>16: 24 significant bits in 32-bit slot -> 16-bit PCM. */
         int32_t v = raw[i] >> 16;   /* 24-bit left-aligned in 32-bit word: >>16 = 16-bit PCM (canonical) */
         if (v > 32767) v = 32767;
         if (v < -32768) v = -32768;

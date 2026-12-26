@@ -10,6 +10,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <driver/uart.h>
@@ -28,8 +29,9 @@ static const char *TAG = "gps";
 
 static int64_t s_last_line_us;   /* esp_timer time of last $G line */
 
-/* field index -> string (in-place NUL splitting). */
-static int field_split(char *line, char **fields, int max)
+/* field index -> string (in-place NUL splitting). Keeps the checksum
+ * tail (after '*') reachable via *chk for the caller. */
+static int field_split(char *line, char **fields, int max, char **chk)
 {
     int n = 0;
     char *p = line;
@@ -40,6 +42,7 @@ static int field_split(char *line, char **fields, int max)
             fields[n++] = p + 1;
         } else if (*p == '*') {
             *p = 0;
+            *chk = p + 1;
             break;
         }
         p++;
@@ -47,11 +50,43 @@ static int field_split(char *line, char **fields, int max)
     return n;
 }
 
+/* NMEA checksum: 8-bit XOR of every char between '$' and '*'.
+ * Mandatory (gpsd, TinyGPSPlus) — one glitched byte on this UART
+ * would otherwise step the epoch arbitrarily. */
+static bool nmea_checksum_ok(const char *line, const char *chk)
+{
+    if (!chk || !*chk || !*(chk + 1)) {
+        return false;
+    }
+    uint8_t want = 0;
+    for (const char *p = line + 1; *p && *p != '*'; p++) {
+        want ^= (uint8_t)*p;
+    }
+    int hi = toupper((unsigned char)chk[0]);
+    int lo = toupper((unsigned char)chk[1]);
+    int hv = (hi >= '0' && hi <= '9') ? hi - '0' : (hi >= 'A' && hi <= 'F') ? hi - 'A' + 10 : -1;
+    int lv = (lo >= '0' && lo <= '9') ? lo - '0' : (lo >= 'A' && lo <= 'F') ? lo - 'A' + 10 : -1;
+    return hv >= 0 && lv >= 0 && (hv * 16 + lv) == want;
+}
+
+static bool digits_only(const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool parse_time_date(const char *hhmmss, const char *ddmmyy,
                             time_t *out)
 {
     if (strlen(hhmmss) < 6 || strlen(ddmmyy) < 6) {
         return false;
+    }
+    if (!digits_only(hhmmss, 6) || !digits_only(ddmmyy, 6)) {
+        return false;   /* garbage byte -> wild timegm() epoch step */
     }
     struct tm tmv = { 0 };
     tmv.tm_hour = (hhmmss[0]-'0')*10 + (hhmmss[1]-'0');
@@ -130,8 +165,12 @@ void sensor_hal_gps_task(void *arg)
                 /* Alive-stamp for the watchdog above: any $G line,
                  * valid fields or not — if the module talks, it lives. */
                 s_last_line_us = esp_timer_get_time();
+                char *chk = NULL;
                 char *fields[20];
-                int nf = field_split(line, fields, 20);
+                int nf = field_split(line, fields, 20, &chk);
+                if (!nmea_checksum_ok(line, chk)) {
+                    continue;   /* glitched sentence: never trust its time */
+                }
                 /* RMC: time(1) status(2) date(9). GGA: time(1) fix(6)
                  * sats(7) hdop(8). */
                 if (nf >= 10 && strstr(line, "RMC")) {

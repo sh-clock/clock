@@ -32,7 +32,9 @@ int inmp441_read(int16_t *out, int cap);
 /* Mic health for honest reporting (init failed / not wired). */
 bool inmp441_connected(void);
 
+/* Drain task pump (S40): launched from inmp441_init on hw builds. */
+void inmp441_start_drain(void);
+
 #ifdef __cplusplus
 }
 #endif
-void inmp441_start_drain(void);

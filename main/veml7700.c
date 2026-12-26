@@ -1,9 +1,10 @@
 /*
- * veml7700.c — VEML7700 ambient light over I2C0 (0x10). Registers per
- * Vishay datasheet: ALS command (0x00), gain handled via config
- * word. Read lux (counts * 0.0576 for gain 1x, IT 100ms — the base
- * 0.0036 of Adafruit's table x (800/100) IT x (2/1) gain; plus the
- * Vishay AN 84323 non-linear correction above 1000 lx).
+ * veml7700.c — VEML7700 ambient light over I2C0 (0x10). Read lux =
+ * counts x 0.0672 (gain x1, IT 100 ms — current Vishay docs; the
+ * older 0.0576/0.0036 series is superseded), plus the AN84323
+ * non-linear quartic correction above 1000 lx. NOTE: the VEML7700
+ * has NO INT pin (4 pads: VDD/GND/SDA/SCL) — IO8 stays unwired;
+ * the plan's "VEML7700_INT" line is dead (VEML6030/6035 have INT).
  *
  * SPDX-License-Identifier: GPL-3.0
  */

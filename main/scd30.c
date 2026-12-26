@@ -56,10 +56,10 @@ bool scd30_init(i2c_master_bus_handle_t bus)
     /* Soft reset (0xD304, §1.4.10), then start continuous with CRC.
      * Doc: after reset the boot time is <2s; wait 2s. */
     uint8_t cmd1[] = { 0xD3, 0x04 };
-    i2c_master_transmit(s_dev, cmd1, 2, 100);
+    i2c_master_transmit(s_dev, cmd1, 2, 200);
     vTaskDelay(pdMS_TO_TICKS(2000));
     uint8_t cmd2[] = { 0x00, 0x10, 0x00, 0x00, 0x81 };  // start w/ CRC
-    s_ok = i2c_master_transmit(s_dev, cmd2, 5, 100) == ESP_OK;
+    s_ok = i2c_master_transmit(s_dev, cmd2, 5, 200) == ESP_OK;
     return s_ok;
 }
 
@@ -83,6 +83,10 @@ void scd30_poll(clock_sensors_t *sn)
     if (i2c_master_receive(s_dev, ready, 3, 200) != ESP_OK) {
         sn->scd30_connected = false;
         sn->co2_valid = false;
+        return;
+    }
+    if (!crc8(ready, 2, ready[2])) {
+        ESP_LOGW(TAG, "scd30 data-ready CRC mismatch");
         return;
     }
     if (!(ready[1] & 1)) {
