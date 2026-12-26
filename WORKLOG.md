@@ -1533,3 +1533,12 @@ host-test covers only the wp/UI chains"). Scope: scripts/** +
 - Repaired scripts/hw_syntax_check.sh: was hardcoded to /tmp/s34 (wiped every session) — now repo-relative with regenerated stub headers (i2c_master bus config, gpio enums, ESP_ERROR_CHECK).
 - Flash facts verified from repo: IDF v6.1.1 (CI clones tag v6.1.1), target esp32p4 (sdkconfig.p4), 32MB flash (N32R32), custom partitions.csv (nvs@0x11000, factory 4M, ota_0/1, storage 3M, ends 0xF20000 — fits), QIO flashmode, TICK_LEAD 15ms engaged.
 - Pushed c54bbe3.
+
+## Session 45 (2026-12-26) — S44 audit fix wave (GPS P0s + IO8 truth)
+- GPS 4 bugs fixed in gps_nmea.c/pps_time.c: (1) NMEA checksum now mandatory (XOR-8 between $ and *; gpsd/TinyGPSPlus semantics — one glitched byte could step the epoch arbitrarily), (2) digits_only() before timegm (garbage -> wild epoch), (3) epoch-set boundary re-phase (set_epoch bumps s_boundary_seq; pump adopts reset once — was up to ±500ms misphase converging at 5ms/s), (4) PPS pin pull-down via gpio_config (MCPWM capture API has NO pull field — verified vs v6.1.1 header; floating pin fed phantom edges, faked 'D').
+- New host gate scripts/stress_s20/gps_nmea_test.c: checksum (good/corrupt/lowercase/short/non-hex), digits_only, boundary math — ALL PASS.
+- IO8 VEML7700_INT truth-fix: the part has NO INT pin (4 pads VDD/GND/SDA/SCL; only VEML6030/6035 have INT). Wiring doc p4_v19.html swept (all live sites now 'IO8 NOT WIRED'; storyboard splice repaired; node --check JS OK; HTML parser clean). Dead SENSOR_HAL_VEML7700_INT define dropped. veml7700.c stale 0.0576 header comment fixed (code = current-Vishay 0.0672).
+- Comment fixes: gt911_touch.c BE->LE + status-bit layout (bit3..0 count, bit4 key — matches espressif esp_lcd_touch_gt911 + Linux goodix.c), gt911.h same, inmp441.h decl inside extern-C, inmp441.c >>16, status_display.c ssd1306_hw.c.
+- SCD30: data-ready word CRC now verified; init tx timeouts 100->200ms (datasheet 150ms once-a-day clock stretch).
+- Gates: stress 11/11, gps_nmea_test PASS, pps_pi 7/7, goldens 19/19, faults 14/14, hw syntax OK, ld6003 gate OK (stub gained uart_flush_input — S38 addition had missed it), history/ws/net/sas selftests PASS. Pushed 270e8dd.
+- LD6003 recheck: owner's working example was integrated S34 (protocol truth-pass) + audited S38/39; today's upload contained only the protocol spec v5.0 (no LD6003 code) — nothing new to compare.
