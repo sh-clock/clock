@@ -22,6 +22,7 @@ esp_err_t sensor_hal_ws2812_init(void)
         .max_leds = 10,
         .color_component_format =
             LED_STRIP_COLOR_COMPONENT_FMT_GRB,   // WS2812B = GRB
+        .led_model = LED_MODEL_WS2812,           // explicit (0-enum was accidental)
         .flags = { .invert_out = false },
     };
     led_strip_rmt_config_t rmt = {
@@ -49,4 +50,11 @@ void ws2812_hw_set(int i, uint8_t r, uint8_t g, uint8_t b)
         led_strip_set_pixel(s_strip, i, r, g, b);
         led_strip_refresh(s_strip);
     }
+}
+
+/* Hardware build: the WS2812 strip has no power gate (always on,
+ * dark when pixels are zero) — the sim gate is a no-op here. */
+void sensor_hal_ws2812_power(bool on)
+{
+    (void)on;
 }

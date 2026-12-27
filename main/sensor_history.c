@@ -810,6 +810,9 @@ esp_err_t sensor_history_storage_init(void)
     }
 #endif
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    /* WT9932P4-TINY TF slot = P4 FIXED slot-0 pins (IO39-44). The
+     * DEFAULT macro picks slot 1 (GPIO-matrix) — wrong board. */
+    host.slot = SDMMC_HOST_SLOT_0;
 #if defined(SENSOR_HIST_PWR_LDO)
     host.pwr_ctrl_handle = pwr_ctrl;
 #endif
