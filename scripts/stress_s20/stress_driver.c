@@ -2149,8 +2149,14 @@ static void scenario_wakeword(void)
         /* raw noise ~0.4 s into the mic queue: nothing should match */
         static int16_t nz[6400];
         for (int i = 0; i < 6400; i++) { nz[i] = (int16_t)(3000 * ((i * 7) % 11) / 11 - 1500); }
+        /* 6400 is NOT a multiple of INMP441_CHUNK (512): the last chunk
+         * starting at 6144 would read nz[6144..6655] — 256 samples past
+         * the 6400-element array (ASan global-buffer-overflow, the
+         * plain build read OOB garbage silently). Chunk the feed on
+         * min(CHUNK, remaining) like every other feed site here. */
         for (int i = 0; i < 6400; i += INMP441_CHUNK) {
-            wake_word_feed(nz + i, INMP441_CHUNK);
+            int n = 6400 - i < INMP441_CHUNK ? 6400 - i : INMP441_CHUNK;
+            wake_word_feed(nz + i, n);
         }
         for (int i = 0; i < 4; i++) { tick_second(0); }
     }
