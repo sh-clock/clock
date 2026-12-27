@@ -451,6 +451,7 @@ static char s_wbuf[HIST_WBUF_SIZE]; /* pending (uncommitted) CSV bytes */
 static size_t s_wlen;
 static uint32_t s_pending_lines;
 static uint32_t s_last_flush_s;     /* uptime seconds of last commit   */
+static bool s_enospc_retried;       /* ENOSPC one-shot retry guard     */
 
 #if SENSOR_HIST_BACKEND == SENSOR_HIST_BACKEND_HOST
 static char s_root_dir[128];
@@ -531,7 +532,34 @@ static void hist_degrade(const char *why)
              why);
 }
 
-/* Commit the pending CSV bytes (one write + fsync per batch). */
+static void hist_prune_oldest(void);   /* fwd: defined below hist_prune */
+
+/* Commit the pending CSV bytes (one write + fsync per batch).
+ * Card-full (ENOSPC) is recoverable: the retention window is 30 days
+ * but prune-on-rollover only fires daily — on a full card, free
+ * space by deleting the oldest day files NOW and retry the write
+ * once; degrade only if that also fails (true dead card). */
+static bool hist_flush_write(void)
+{
+    const char *p = s_wbuf;
+    while (s_wlen > 0) {
+        ssize_t w = write(s_file, p, s_wlen);
+        if (w <= 0) {
+            if (errno == ENOSPC && !s_enospc_retried) {
+                s_enospc_retried = true;
+                hist_prune_oldest();
+                continue;   /* retry the same chunk once */
+            }
+            hist_degrade(strerror(errno));
+            return false;
+        }
+        p += w;
+        s_wlen -= (size_t)w;
+    }
+    fsync(s_file);
+    return true;
+}
+
 static void hist_flush(void)
 {
     if (s_wlen == 0) {
@@ -541,17 +569,10 @@ static void hist_flush(void)
         hist_degrade("commit without an open file");
         return;
     }
-    const char *p = s_wbuf;
-    while (s_wlen > 0) {
-        ssize_t w = write(s_file, p, s_wlen);
-        if (w <= 0) {
-            hist_degrade(strerror(errno));
-            return;
-        }
-        p += w;
-        s_wlen -= (size_t)w;
+    s_enospc_retried = false;
+    if (!hist_flush_write()) {
+        return;
     }
-    fsync(s_file);
     s_pending_lines = 0;
     s_last_flush_s = hist_uptime_s();
 }
@@ -574,6 +595,32 @@ static void hist_prune(const char *today)
         char path[160];
         hist_path(path, sizeof path, day);
         remove(path);   /* absent files are fine */
+    }
+}
+
+/* ENOSPC free-space path: same bounded set as hist_prune but from the
+ * CURRENT open day (no date argument). Called from the one-retry in
+ * hist_flush; deleting day files the retention window already
+ * disclaims. Absent files are fine; a still-full card degrades. */
+static void hist_prune_oldest(void)
+{
+    if (s_file < 0 || s_day_file[0] == 0) {
+        return;
+    }
+    int y, m, d;
+    if (sscanf(s_day_file, "%d-%d-%d", &y, &m, &d) != 3) {
+        return;
+    }
+    long z = hist_days_from_civil(y, m, d);
+    for (long i = SENSOR_HIST_RETAIN_DAYS + 1;
+         i <= SENSOR_HIST_RETAIN_DAYS + 3; i++) {
+        int oy, om, od;
+        hist_civil_from_days(z - i, &oy, &om, &od);
+        char day[24];
+        snprintf(day, sizeof day, "%04d-%02d-%02d", oy, om, od);
+        char path[160];
+        hist_path(path, sizeof path, day);
+        remove(path);
     }
 }
 

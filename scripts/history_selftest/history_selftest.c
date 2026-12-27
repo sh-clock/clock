@@ -25,6 +25,8 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <errno.h>
+#include <sys/syscall.h>
 
 #include "sensor_history.h"
 #include "clock_model.h"
@@ -45,6 +47,24 @@ time_t clock_time_epoch(void) { return atomic_load(&g_epoch); }
 
 static int g_fsync_calls;
 int fsync(int fd) { (void)fd; g_fsync_calls++; return 0; }  /* interposed */
+
+/* write() interpose: ENOSPC fault injection for the card-full test
+ * (S47). g_enospc_left > 0 = fail with ENOSPC until exhausted
+ * (simulated full card); 0 = real write. */
+static int g_enospc_left;
+ssize_t real_write(int fd, const void *buf, size_t n)
+{
+    return syscall(SYS_write, fd, buf, n);   /* libc bypass of our interpose */
+}
+ssize_t write(int fd, const void *buf, size_t n)
+{
+    if (g_enospc_left > 0) {
+        g_enospc_left--;
+        errno = ENOSPC;
+        return -1;
+    }
+    return real_write(fd, buf, n);
+}
 
 /* ---- harness-only diagnostics of the query path (main/sensor_history.c;
  * NOT part of the pinned API — declared here on purpose) --------------- */
@@ -436,6 +456,47 @@ static void *conc_producer(void *arg)
     return NULL;
 }
 
+
+static int mode_enospc(const char *dir)
+{
+    /* S47 card-full recovery: (a) ONE ENOSPC then space (prune freed
+     * it): the store must recover and keep persisting; (b) persistent
+     * ENOSPC (dead card): degrade honestly, ring survives. */
+    setenv("SENSOR_HISTORY_DIR", dir, 1);
+    g_epoch = day_base();
+    CHECK(sensor_history_storage_init() == ESP_OK, "init");
+
+    /* (a) single transient ENOSPC on the first flush write */
+    g_enospc_left = 1;
+    clock_sensors_t s = mk_snap(500, 62, 21, 41, 9, true);
+    for (int m = 0; m < 70; m++) {   /* 64-line batch + margin */
+        sensor_history_push(&s);
+        g_epoch += 60;
+        g_hist_uptime_us += 1000;
+    }
+    CHECK(sensor_history_storage_ok(), "recovered after one ENOSPC (prune freed space)");
+    CHECK(g_enospc_left == 0, "fault was consumed");
+
+    /* data really persisted after recovery */
+    uint32_t ts[96];
+    float vals[96];
+    size_t n = sensor_history_query(SENSOR_HIST_CO2, 48, ts, vals, 96);
+    CHECK(n >= 1, "post-recovery rows queryable: %zu", n);
+
+    /* (b) persistent ENOSPC = true dead card -> honest degrade */
+    g_enospc_left = 1000;
+    for (int m = 0; m < 70; m++) {
+        sensor_history_push(&s);
+        g_epoch += 60;
+        g_hist_uptime_us += 1000;
+    }
+    g_enospc_left = 0;   /* stop injecting before asserts */
+    CHECK(!sensor_history_storage_ok(), "persistent ENOSPC degrades");
+    CHECK(strstr(sensor_history_storage_desc(), "failed") != NULL,
+          "desc explains: %s", sensor_history_storage_desc());
+    return g_fail;
+}
+
 static int mode_concurrency(const char *dir)
 {
     (void)dir;   /* RAM rings only — see the mode comment */
@@ -572,6 +633,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "timedflush")) { rc = mode_timedflush(argv[2]); }
     else if (!strcmp(argv[1], "degrade")) { rc = mode_degrade(argv[2]); }
     else if (!strcmp(argv[1], "prune"))   { rc = mode_prune(argv[2]); }
+    else if (!strcmp(argv[1], "enospc"))  { rc = mode_enospc(argv[2]); }
     else if (!strcmp(argv[1], "concurrency")) { rc = mode_concurrency(argv[2]); }
     else if (!strcmp(argv[1], "none"))    { rc = mode_none(argv[2]); }
     else { fprintf(stderr, "unknown mode %s\n", argv[1]); return 2; }

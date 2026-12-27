@@ -57,6 +57,7 @@ run_suite() {   # run_suite <label> <binary> <root>
     run_mode "$label: 5-minute flush rule" "$bin" timedflush "$root/time"
     run_mode "$label: no-storage degradation (RAM window only)" "$bin" degrade "$root/degr"
     run_mode "$label: 30-day retention prune" "$bin" prune "$root/prune"
+    run_mode "$label: card-full ENOSPC recovery + dead-card degrade" "$bin" enospc "$root/enospc"
     run_mode "$label: concurrent producer/query (query seqlock)" "$bin" concurrency "$root/conc"
 }
 
