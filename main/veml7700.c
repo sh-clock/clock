@@ -1,7 +1,8 @@
 /*
  * veml7700.c — VEML7700 ambient light over I2C0 (0x10). Read lux =
- * counts x 0.0672 (gain x1, IT 100 ms — current Vishay docs; the
- * older 0.0576/0.0036 series is superseded), plus the AN84323
+ * counts x 0.0576 (gain x1, IT 100 ms — resolution-table value
+ * confirmed by 3 public repos (Adafruit/SparkFun/tedyapo); a
+ * stray 0.0672 exists in no repo), plus the AN84323
  * non-linear quartic correction above 1000 lx. NOTE: the VEML7700
  * has NO INT pin (4 pads: VDD/GND/SDA/SCL) — IO8 stays unwired;
  * the plan's "VEML7700_INT" line is dead (VEML6030/6035 have INT).
@@ -50,8 +51,11 @@ void veml7700_poll(clock_sensors_t *sn)
     }
     /* datasheet Fig 9: first byte on the bus is the LSB */
     uint16_t counts = (uint16_t)(raw[0] | (raw[1] << 8));
-    /* AN84323 p.5: 0.0672 lx/count at gain x1, IT 100ms (Vishay authority, not Adafruit's 6/7 value) */
-    float lux = (float)counts * 0.0672f;
+    /* 0.0576 lx/count at gain x1, IT 100 ms — the 0.0036-series
+     * resolution table (x1/100ms = 0.0576) confirmed by THREE repos:
+     * Adafruit (0.0036*8*2), SparkFun table, tedyapo factor2; the
+     * 0.0672 figure appears in NO public repo. */
+    float lux = (float)counts * 0.0576f;
     if (lux > 1000.0f) { /* AN84323 quartic correction, >=1000lx */
         /* Vishay AN 84323 correction for >1000 lx */
         lux = (((6.0135e-13f * lux - 9.3924e-9f) * lux + 8.1488e-5f) * lux
