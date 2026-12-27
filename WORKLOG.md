@@ -1542,3 +1542,13 @@ host-test covers only the wp/UI chains"). Scope: scripts/** +
 - SCD30: data-ready word CRC now verified; init tx timeouts 100->200ms (datasheet 150ms once-a-day clock stretch).
 - Gates: stress 11/11, gps_nmea_test PASS, pps_pi 7/7, goldens 19/19, faults 14/14, hw syntax OK, ld6003 gate OK (stub gained uart_flush_input — S38 addition had missed it), history/ws/net/sas selftests PASS. Pushed 270e8dd.
 - LD6003 recheck: owner's working example was integrated S34 (protocol truth-pass) + audited S38/39; today's upload contained only the protocol spec v5.0 (no LD6003 code) — nothing new to compare.
+
+## Session 46 (2026-12-27) — UBX-M10050-KB research wave (chip identified!)
+- Agent opened REAL u-blox M10 SPG 5.10/5.20/5.30 Interface Descriptions + MIA-M10Q IM/DS (same die) + QUESCAN listings. 4 CONFIRMED bugs fixed:
+  1. GPS UART2 9600->38400 (M10 CFG-UART1-BAUDRATE default 38400; MAX-M10S's 9600 is a module-level compat override — AN3126 is NOT that). 9600 = pure garbage on the wire.
+  2. SDMMC host.slot 1->0: WT9932P4-TINY TF = P4 fixed slot-0 pins (IO39-44, LDO_VO4); SDMMC_HOST_DEFAULT() = slot 1 (GPIO-matrix) — card would NEVER mount; history would silently live in RAM.
+  3. led_model = LED_MODEL_WS2812 explicit (was accidental 0-enum).
+  4. sensor_hal_ws2812_power hw impl (was sim-only — link/dead API on hw build).
+- VERIFIED-TRUE against official M10 docs: RMC/GGA field indices (time1/status2/date9; fix6/sats7/hdop8), 1Hz default, PPS = 1Hz rising edge at top of UTC second / 100ms locked pulse / UTC timegrid, NMEA-after-PPS ordering (S45 boundary re-phase sign CORRECT), checksum mandatory, RMC=UTC with receiver-side leap-second handling (235960 normalizes through timegm).
+- CANNOT-VERIFY (honest): UBX-M10050-KB chip datasheet itself (NDA-gated; UBX-22014825), QUESCAN company docs (no website), full manuals.plus pages (Cloudflare-walled — facts from indexed snippets), M10 prose statement of NMEA-after-PPS (figure-only in 3 manuals, OCR'd), TP1_ENA default flip-flop across SPG versions (5.20 says off, 5.10/5.30 say on), PPS shared w/ SAFEBOOT_N via 1kΩ (u-blox warns about loads pulling TP low at startup — our ~45kΩ pulldown is weak but flagged for hw review), pread in fatfs VFS, FAT power-loss atomicity (no canonical source exists).
+- Gates after fixes: stress 11/11, gps_nmea PASS, pps_pi 7/7, goldens 19/19, faults 14/14, hw+ld6003 syntax OK, history selftest PASS. Pushed + WORKLOG.
