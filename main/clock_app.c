@@ -361,6 +361,52 @@ void clock_row_cache_todo_merge(const clock_todo_t *todo)
     xSemaphoreGive(g_app.row_cache_lock);
 }
 
+/* ---- §9a R2 alarm live-set bookkeeping (F3, v5.10) ----------------------
+ *
+ * ids of alarm rows DELIVERED since the last session marker. The
+ * engine's manifest walk re-delivers every live row each session (an
+ * unchanged row re-emits from the engine's delivered-row cache,
+ * net_rows.c), so "not re-delivered since the previous marker" means
+ * "absent from a complete manifest walk" = DELETEd server-side (§9a
+ * R2). The sweep happens at the NEXT marker, which is the start of
+ * the sync following the one that observed the deletion — §9a R2's
+ * "drop it from the cache on the NEXT successful full-sync".
+ *
+ * Why deferred-sweep instead of clearing the alarm cache at the marker
+ * like cal/todo: L4. A clear-then-repopulate cycle leaves the alarm
+ * cache EMPTY (or stale-partial) for however long the walk's fetches
+ * take — and if the network dies mid-walk, EMPTY until the next
+ * successful sync. The sweep never removes a row the engine has not
+ * first proven absent: alarms keep firing from cache through every
+ * degraded-window walk. last_fired bookkeeping is independent of row
+ * presence by construction (alarm_state.c NVS, §9a R2), and swept rows
+ * keep their NVS last_fired — harmless if the row ever returns. */
+static char s_alm_seen[CLOCK_ALARM_MAX][41];   /* "alm:"+uuid4 == 40+NUL */
+static size_t s_alm_seen_n;
+
+/* An alarm row was delivered this session (row_json.c, BEFORE the
+ * payload parse — a malformed delivery keeps the previous good cache
+ * entry and must keep it swept-alive too). Bus rx task + boot-time
+ * pre-seed, both under row_cache_lock. */
+void clock_row_cache_alarm_seen(const char *id)
+{
+    if (!id[0]) {
+        return;
+    }
+    xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
+    for (size_t i = 0; i < s_alm_seen_n; i++) {
+        if (strcmp(s_alm_seen[i], id) == 0) {
+            xSemaphoreGive(g_app.row_cache_lock);
+            return;
+        }
+    }
+    if (s_alm_seen_n < CLOCK_ALARM_MAX) {
+        strlcpy(s_alm_seen[s_alm_seen_n], id, sizeof(s_alm_seen[0]));
+        s_alm_seen_n++;
+    }
+    xSemaphoreGive(g_app.row_cache_lock);
+}
+
 /* §7 live-set reset: one COMPLETE manifest walk = one reader session.
  * Called by rows_batch_apply when the engine's session marker arrives
  * (a plain ROWS_BATCH with count == 0, emitted after the manifest
@@ -370,17 +416,41 @@ void clock_row_cache_todo_merge(const clock_todo_t *todo)
  * absent from the manifest and therefore STOPS RENDERING instead of
  * lingering until reboot (session-27 audit P0).
  *
- * The ALARM cache is deliberately NOT cleared: it is L4-critical
- * (§18.3 fires from the local plaintext cache with the engine dead or
- * unpowered; boot is instant from NVS) and its writer keeps it at cap
- * 12 by evicting the oldest disabled row (§11). Cal/todo are pure
- * read caches that re-fetch every session. */
+ * The ALARM cache is swept, not cleared (F3): only ids NOT re-delivered
+ * since the previous marker go — a phone-evicted alarm (§11 cap-12
+ * eviction) now stops ringing on the sync after its disappearance
+ * instead of forever. */
 void clock_row_cache_session_begin(void)
 {
+    bool swept = false;
     xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
+    size_t w = 0;
+    for (size_t i = 0; i < g_app.row_cache.alarm_count; i++) {
+        bool live = false;
+        for (size_t k = 0; k < s_alm_seen_n; k++) {
+            if (strcmp(s_alm_seen[k], g_app.row_cache.alarms[i].id) == 0) {
+                live = true;
+                break;
+            }
+        }
+        if (live) {
+            g_app.row_cache.alarms[w++] = g_app.row_cache.alarms[i];
+        } else {
+            ESP_LOGI(TAG, "alarm %s swept (§9a R2: absent from the live set)",
+                     g_app.row_cache.alarms[i].id);
+        }
+    }
+    if (g_app.row_cache.alarm_count != w) {
+        g_app.row_cache.alarm_count = w;
+        swept = true;
+    }
+    s_alm_seen_n = 0;   /* next session re-establishes the live set */
     g_app.row_cache.cal_bucket_count = 0;
     g_app.row_cache.todo_count = 0;
     xSemaphoreGive(g_app.row_cache_lock);
+    if (swept) {
+        clock_row_cache_save_nvs();   /* a reboot must not resurrect it */
+    }
 }
 
 void clock_settings_load(clock_settings_t *out)
@@ -444,6 +514,14 @@ esp_err_t clock_row_cache_restore_nvs(void)
         err = nvs_get_blob(h, "cache", alarms, &n);
         if (err == ESP_OK) {
             clock_row_cache_replace(alarms, n / sizeof(clock_alarm_t));
+            /* §9a R2 pre-seed (F3): rows restored from NVS survived the
+             * PREVIOUS session's sweep, i.e. a complete manifest walk
+             * delivered them — treat them as seen so the FIRST marker
+             * after boot does not sweep the whole cache before the
+             * walk re-establishes the live set. */
+            for (size_t i = 0; i < n / sizeof(clock_alarm_t); i++) {
+                clock_row_cache_alarm_seen(alarms[i].id);
+            }
             ESP_LOGI(TAG, "restored %u alarms from NVS",
                      (unsigned)(n / sizeof(clock_alarm_t)));
         }

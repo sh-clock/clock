@@ -639,6 +639,58 @@ static bool parse_todo(scan_t *sc, clock_todo_t *t)
 
 /* ---- ROWS_BATCH apply (P4 ingest; moved from bus_client.c) --------------- */
 
+/* §9a R1 P4-side ver floor (v5.10, F1 — defense in depth: the engine
+ * already floors envelopes in net_rows.c before anything reaches the
+ * bus; this table is the apply path's own guard, so a stale row can
+ * never replace newer cache even if the engine guard were bypassed).
+ * The ROWS_BATCH header has carried each row's ver since v5.4 — this
+ * is the "extend the apply path" the §9a amendment obliges. A row at
+ * ver <= the ver already applied for its id is dropped, cache kept.
+ * Cleared at every session marker (a new session re-establishes floors
+ * from what it delivers). Table-full is an accept: the floor is
+ * bookkeeping, never a reason to drop a fresh row. */
+#define ROW_VER_MAX 128   /* §7 working set ~100 rows + margin */
+static struct {
+    char     id[65];
+    uint32_t ver;
+} s_rowver[ROW_VER_MAX];
+
+static bool row_ver_admit(const char *id, uint32_t ver)
+{
+    for (int i = 0; i < ROW_VER_MAX; i++) {
+        if (s_rowver[i].id[0] && strcmp(s_rowver[i].id, id) == 0) {
+            if (ver <= s_rowver[i].ver) {
+                ESP_LOGW(TAG, "row %s v%u dropped (§9a R1: ver <= applied %u)",
+                         id, (unsigned)ver, (unsigned)s_rowver[i].ver);
+                return false;
+            }
+            s_rowver[i].ver = ver;
+            return true;
+        }
+    }
+    for (int i = 0; i < ROW_VER_MAX; i++) {
+        if (!s_rowver[i].id[0]) {
+            strlcpy(s_rowver[i].id, id, sizeof(s_rowver[i].id));
+            s_rowver[i].ver = ver;
+            return true;
+        }
+    }
+    return true;
+}
+
+static void row_ver_session_clear(void)
+{
+    memset(s_rowver, 0, sizeof(s_rowver));
+}
+
+/* Public wrapper: test/hygiene hook (the session marker calls this
+ * internally; scripts/net_selftest also needs it when simulating a
+ * fresh P4 mid-scenario, where no marker frame is on the wire). */
+void row_json_floor_reset(void)
+{
+    row_ver_session_clear();
+}
+
 /* One pending chunked row (v5.7 chunked ROWS_BATCH, bus_proto.h):
  * a chunk at off==0 (re)starts the row; a chunk for a different id or
  * at a non-contiguous offset drops the PENDING row (incomplete —
@@ -708,7 +760,11 @@ static bool rows_chunk_apply(const uint8_t *body, uint16_t len)
     if (s_reasm.have < s_reasm.blob_len) {
         return false;   /* waiting for the next chunk */
     }
-    /* complete: exactly like a plain row from here on */
+    /* complete: §9a R1 floor, then exactly like a plain row from here */
+    if (!row_ver_admit(s_reasm.id, s_reasm.ver)) {
+        s_reasm.active = false;
+        return false;
+    }
     row_parse_blob(s_reasm.id, (const char *)s_reasm.buf, s_reasm.blob_len);
     s_reasm.active = false;
     return true;
@@ -742,6 +798,7 @@ bool rows_batch_apply(const uint8_t *body, uint16_t len)
     }
     if (count == 0) {
         if (len == 2) {
+            row_ver_session_clear();
             clock_row_cache_session_begin();
             /* a reassembly left pending by the PREVIOUS session is
              * void: its remaining chunks never arrive (the engine
@@ -765,6 +822,10 @@ bool rows_batch_apply(const uint8_t *body, uint16_t len)
         memcpy(id, body + off, h->id_len);
         id[h->id_len] = 0;
         off += h->id_len;
+        if (!row_ver_admit(id, h->ver)) {
+            off += h->blob_len;   /* floor-rejected: skip, cache kept */
+            continue;
+        }
         row_parse_blob(id, (const char *)(body + off), h->blob_len);
         off += h->blob_len;
         applied = true;
@@ -779,17 +840,28 @@ void row_parse_blob(const char *id, const char *json, size_t len)
     scan_t sc = { .s = json, .n = len, .i = 0 };
 
     if (strncmp(id, "alm:", 4) == 0) {
+        /* §11 id format is exactly "alm:{uuid4}" = 40 chars. A longer
+         * id in this namespace is not a conformant alarm row (the old
+         * code SILENTLY TRUNCATED it to 40, letting two distinct ids
+         * alias onto one cache entry — F6: drop + log instead). */
+        if (strlen(id) > 40) {
+            ESP_LOGW(TAG, "alm id %s longer than §11's \"alm:{uuid4}\" — "
+                     "dropped (no truncation)", id);
+            return;
+        }
+        /* record the id as LIVE for the §9a R2 alarm sweep BEFORE the
+         * parse: a malformed blob keeps the previous good cache entry
+         * (T13 semantics), and that entry must survive the next
+         * session's sweep — the row is live, only this delivery was
+         * bad. */
+        clock_row_cache_alarm_seen(id);
         clock_alarm_t a;
         if (!parse_alarm(&sc, &a)) {
             ESP_LOGW(TAG, "bad alm blob for %s", id);
             return;
         }
-        size_t idn = strlen(id);
-        if (idn >= sizeof(a.id)) {
-            idn = sizeof(a.id) - 1;
-        }
-        memcpy(a.id, id, idn);
-        a.id[idn] = 0;
+        memcpy(a.id, id, strlen(id));
+        a.id[strlen(id)] = 0;
         /* merge into cache, replace-or-append by id */
         clock_alarm_t all[CLOCK_ALARM_MAX];
         size_t n = clock_row_cache_alarms(all, CLOCK_ALARM_MAX);
@@ -830,17 +902,20 @@ void row_parse_blob(const char *id, const char *json, size_t len)
          * in place under the cache lock — clock_app.c) */
         clock_row_cache_cal_merge(&bk);
     } else if (strncmp(id, "todo:", 5) == 0) {
+        /* §13 id format is exactly "todo:{uuid4}" = 41 chars — see the
+         * alm branch: longer ids are dropped, never truncated (F6). */
+        if (strlen(id) > 41) {
+            ESP_LOGW(TAG, "todo id %s longer than §13's \"todo:{uuid4}\" — "
+                     "dropped (no truncation)", id);
+            return;
+        }
         clock_todo_t t;
         if (!parse_todo(&sc, &t)) {
             ESP_LOGW(TAG, "bad todo blob for %s", id);
             return;
         }
-        size_t idn = strlen(id);
-        if (idn >= sizeof(t.id)) {
-            idn = sizeof(t.id) - 1;
-        }
-        memcpy(t.id, id, idn);
-        t.id[idn] = 0;
+        memcpy(t.id, id, strlen(id));
+        t.id[strlen(id)] = 0;
         clock_row_cache_todo_merge(&t);
     } else {
         ESP_LOGD(TAG, "namespace not cached locally: %s", id);

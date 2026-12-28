@@ -83,11 +83,19 @@
  *       ws_send_event stale-drop now uses (audit P2-3); a real sealed
  *       frame with a future in-window ts round-trips through the
  *       actual crypto pipeline.
- *   T23 PENDING deviation documentation (audit P2-2): a §6-legal
- *       64-char row id is still refused at the manifest walk — the
- *       63 cap spans net_rows.c/bus_proto.h/P4 id buffers (fix out of
- *       this session's file set). Executable tripwire: flip when the
- *       chain is widened.
+ *   T23 §6 64-char ids (F6, was the audit P2-2 pending deviation): the
+ *       whole chain (manifest walk -> envelope -> bus -> P4 apply) now
+ *       accepts §6-legal 64-char ids; ids longer than a namespace's own
+ *       format (§11 "alm:{uuid4}" = 40, §13 "todo:{uuid4}" = 41) are
+ *       dropped at the namespace gate with a log — never truncated.
+ *   T24 §9a R1 ver floor (F1): a stale envelope replay (ver <= cached)
+ *       is dropped, re-fetched once, and the cache keeps the newer row;
+ *       the P4-side floor rejects a stale bus row directly.
+ *   T25 §9a R2 alarm delete propagation (F3): a phone-evicted alarm
+ *       stays cached through the session that observed the deletion
+ *       (L4: no transient gap) and is swept at the NEXT session marker.
+ *   T26 §9a R1 manifest rollback: a manifest ver below the delivered
+ *       ver is fetched once; the floor keeps the newer cache.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -311,6 +319,11 @@ static void rows_reset(void)
 {
     s_rown = 0;
     fake_http_clear();
+    /* v5.10/F1: the fixture world changed — the engine's delivered-row
+     * cache must not leak vers from the previous fixture into this one
+     * (a ver match would skip a GET the scenario expects). Scenarios
+     * that re-sync the SAME fixture (T3) never cross a rows_reset. */
+    net_rows_cache_reset();
 }
 
 /* "/rows/{id}" — the registered row's envelope path. Built with a
@@ -321,8 +334,8 @@ static void rows_reset(void)
  * chars, asserted here. */
 static void row_path(char *out, size_t cap, const char *id)
 {
-    size_t n = strlen(id);           /* §6 row ids: 1..63 chars */
-    assert(n > 0 && n <= 63);
+    size_t n = strlen(id);           /* §6 row ids: 1..64 chars (F6) */
+    assert(n > 0 && n <= 64);
     assert(cap >= 6 + n + 1);
     memcpy(out, "/rows/", 6);
     memcpy(out + 6, id, n);
@@ -394,6 +407,7 @@ static void caches_reset(void)
     clock_row_cache_replace(a, 0);
     clock_row_cache_cal_replace(b, 0);
     clock_row_cache_todo_replace(t, 0);
+    row_json_floor_reset();   /* a simulated fresh P4 has no ver floors */
 }
 
 static size_t alarm_count(void)
@@ -441,6 +455,20 @@ static bool todo_find_text(const char *text, clock_todo_t *out)
     for (size_t i = 0; i < n; i++) {
         if (strcmp(t[i].text, text) == 0) {
             *out = t[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+/* find an alarm copy by label (T25 sweep assertions) */
+static bool alarm_find_label(const char *label, clock_alarm_t *out)
+{
+    static clock_alarm_t a[CLOCK_ALARM_MAX];
+    size_t n = clock_row_cache_alarms(a, CLOCK_ALARM_MAX);
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(a[i].label, label) == 0) {
+            *out = a[i];
             return true;
         }
     }
@@ -734,15 +762,28 @@ int main(void)
         }
         fake_http_serve("/rows", 200, s_manifest, s_manifest_len);
         size_t got = sync_rows();
-        check(got == 99, "T3 re-sync walks all rows again");
+        /* v5.10/F1 (§9a R1): the manifest vers are UNCHANGED since T1,
+         * so the engine re-emits every cacheable row from its
+         * delivered-row cache with NO GET — only the two ~2.4 KB
+         * buckets (over NET_ROW_PT_MAX) re-fetch. */
+        check(got == 2,
+              "T3 re-sync skips unchanged rows (§9a R1): only the 2 "
+              "over-cache-cap buckets re-fetch; the other 97 re-emit "
+              "from the engine's delivered-row cache (0 GETs)");
+        char p0[96];
+        row_path(p0, sizeof(p0), s_rows[0].id);
+        check(fake_http_get_count(p0) == 0,
+              "T3 an unchanged cacheable row is NOT re-fetched");
         /* frame math: 97 plain rows + 3 + 2 chunk frames for the two
          * oversized buckets + 1 session marker (count==0, §7 live-set
-         * reset — every complete manifest walk leads with one) */
+         * reset — every complete manifest walk leads with one) — the
+         * re-emitted rows ride the SAME frames a fetch would */
         check(s_wire_frames == 97 + 3 + 2 + 1,
               "T9 oversized rows chunked (3+2 frames), all others plain "
               "+ 1 session marker (efficiency law)");
         wire_drain(-1);
-        check(s_applied_rows == 99, "T3 re-sync applies 99 rows again");
+        check(s_applied_rows == 99, "T3 re-sync applies 99 rows again "
+              "(re-emitted rows still land on the P4)");
         check(alarm_count() == 12 && bucket_count() == 23 &&
               todo_count() == 64,
               "T3 idempotent re-sync: cache counts unchanged (replace-by-id)");
@@ -825,6 +866,7 @@ int main(void)
         banner("T7 reordered manifest keys");
         caches_reset();
         s_applied_rows = 0;
+        net_rows_cache_reset();   /* cold engine: the WALK is under test */
         manifest_build(1);   /* {"ep":N,"ver":N,"id":"..."} entries */
         size_t got = run_sync_working_set();
         check(got == 99, "T7 reordered manifest keys still walk (99 rows)");
@@ -1767,9 +1809,9 @@ int main(void)
         }
     }
 
-    /* ============ T23: PENDING deviation doc (audit P2-2) ============= */
+    /* ============ T23: §6 64-char ids ride the whole chain (F6) ======== */
     {
-        banner("T23 pending: §6 64-char ids still refused (cap 63)");
+        banner("T23: §6-legal 64-char id accepted end-to-end");
         rows_reset();
         caches_reset();
         s_applied_rows = 0;
@@ -1782,29 +1824,205 @@ int main(void)
         memset(id64 + 5, 'b', 64 - 5);
         id64[64] = 0;
         assert(strlen(id64) == 64);
-        /* hand-serve: the manifest lists BOTH rows; the 64-char
-         * envelope is served at its own path so a fetch would succeed
-         * if it were attempted — proving the walk SKIPS it. */
+        row_add(id64, 1, 1, "{\"text\":\"Long id\",\"done\":false}");
+        manifest_build(0);
+        size_t got = run_sync_working_set();
+        wire_drain(-1);
+        char p64[96];
+        snprintf(p64, sizeof(p64), "/rows/%s", id64);
+        check(got == 2 && fake_http_get_count(p64) == 1,
+              "T23 the 64-char id is fetched (F6: walk + envelope + bus "
+              "chain widened to §6's 64)");
+        check(todo_find_text("Legal", &(clock_todo_t){0}) &&
+              todo_count() == 1,
+              "T23 the §13-shaped row caches; the 64-char id (longer "
+              "than §13's \"todo:{uuid4}\" = 41) is dropped at the "
+              "namespace gate with a log — never silently truncated");
+    }
+
+    /* ============ T24: §9a R1 ver floor — stale replay ================ */
+    {
+        banner("T24 §9a R1 ver floor (stale envelope replay)");
+        rows_reset();
+        caches_reset();
+        s_applied_rows = 0;
+        row_add("todo:77777777-0000-4000-8000-000000000001", 2, 1,
+                "{\"text\":\"Fresh v2\",\"done\":false}");
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(todo_find_text("Fresh v2", &(clock_todo_t){0}),
+              "T24 fixture: v2 row cached");
+        /* the server re-serves the OLD v1 envelope under a manifest
+         * claiming v3 (fresher): fetch -> STALE -> one re-fetch ->
+         * still stale -> cache keeps v2 (§9a R1 read-replay hole) */
+        char env_v1[2048];
+        {
+            const char *id = s_rows[0].id;
+            const char *pt = "{\"text\":\"Stale v1\",\"done\":false}";
+            uint8_t aad[1 + 64 + 8];
+            size_t idn = strlen(id);
+            aad[0] = (uint8_t)idn;
+            memcpy(aad + 1, id, idn);
+            aad[1 + idn] = 0; aad[2 + idn] = 0; aad[3 + idn] = 0; aad[4 + idn] = 1;
+            aad[5 + idn] = 0; aad[6 + idn] = 0; aad[7 + idn] = 0; aad[8 + idn] = 1;
+            uint8_t nonce[12] = { 9 };
+            uint8_t ct[256];
+            size_t ct_len = aead_seal(nonce, aad, 9 + idn,
+                                      (const uint8_t *)pt, strlen(pt), ct);
+            char nb64[32], cb64[512];
+            b64_encode(nonce, 12, nb64);
+            b64_encode(ct, ct_len, cb64);
+            snprintf(env_v1, sizeof(env_v1),
+                     "{\"id\":\"%s\",\"ver\":1,\"ep\":1,\"nonce\":\"%s\","
+                     "\"ct\":\"%s\"}", id, nb64, cb64);
+        }
         char mf[512];
         int m = snprintf(mf, sizeof(mf),
-                         "{\"rows\":[{\"id\":\"%s\",\"ver\":1,\"ep\":1},"
-                         "{\"id\":\"%s\",\"ver\":1,\"ep\":1}]}",
-                         s_rows[0].id, id64);
+                         "{\"rows\":[{\"id\":\"%s\",\"ver\":3,\"ep\":1}]}",
+                         s_rows[0].id);
         fake_http_clear();
         char p0[96];
         row_path(p0, sizeof(p0), s_rows[0].id);
-        fake_http_serve(p0, 200, s_rows[0].env, strlen(s_rows[0].env));
-        char p64[96];
-        snprintf(p64, sizeof(p64), "/rows/%s", id64);
-        fake_http_serve(p64, 200, "{\"never\":\"fetched\"}", 18);
+        fake_http_serve(p0, 200, env_v1, strlen(env_v1));
         fake_http_serve("/rows", 200, mf, (size_t)m);
         size_t got = sync_rows();
         wire_drain(-1);
-        check(got == 1 && fake_http_get_count(p64) == 0 && todo_count() == 1,
-              "T23 PENDING (audit P2-2, documented): a §6-legal 64-char "
-              "id is still skipped at the manifest walk — the 63 cap "
-              "spans manifest_id_ok/row_id_ok/BUS_ROW_ID_MAX and the P4 "
-              "id buffers; flip this check when that chain is fixed");
+        check(got == 2,
+              "T24 a stale envelope is fetched, dropped by the floor, "
+              "re-fetched ONCE (§9a R1: two GETs dispatched)");
+        check(todo_find_text("Fresh v2", &(clock_todo_t){0}) &&
+              !todo_find_text("Stale v1", &(clock_todo_t){0}),
+              "T24 the read-replay is rejected: the cache keeps the "
+              "newer v2 row (§9a R1)");
+        /* P4-side floor (defense in depth): the re-emitted v2 row set
+         * this session's floor — a direct bus frame at a LOWER ver
+         * never replaces the cache */
+        {
+            const char *id = s_rows[0].id;
+            const char *pt = "{\"text\":\"Bus replay\",\"done\":false}";
+            uint8_t body[2 + sizeof(bus_row_hdr_t) + 64 + 256];
+            size_t o = 0;
+            uint16_t one = 1;
+            body[o++] = one & 0xFF; body[o++] = one >> 8;
+            bus_row_hdr_t h = { .id_len = (uint16_t)strlen(id),
+                                .blob_len = (uint16_t)strlen(pt), .ver = 1 };
+            memcpy(body + o, &h, sizeof(h)); o += sizeof(h);
+            memcpy(body + o, id, h.id_len); o += h.id_len;
+            memcpy(body + o, pt, h.blob_len); o += h.blob_len;
+            check(!rows_batch_apply(body, (uint16_t)o) &&
+                  !todo_find_text("Bus replay", &(clock_todo_t){0}) &&
+                  todo_find_text("Fresh v2", &(clock_todo_t){0}),
+                  "T24 P4-side floor: a bus row at ver < applied is "
+                  "dropped, cache kept (defense in depth)");
+        }
+    }
+
+    /* ============ T25: §9a R2 alarm delete propagation (F3) ========== */
+    {
+        banner("T25 alarm deletion propagates via the live set (§9a R2)");
+        rows_reset();
+        caches_reset();
+        s_applied_rows = 0;
+        row_add("alm:88888888-0000-4000-8000-000000000001", 1, 1,
+                "{\"kind\":\"weekly\",\"days\":127,\"hh\":7,\"mm\":0,"
+                "\"label\":\"Evicted\",\"enabled\":true,"
+                "\"require_exit\":false}");
+        row_add("alm:88888888-0000-4000-8000-000000000002", 1, 1,
+                "{\"kind\":\"weekly\",\"days\":127,\"hh\":8,\"mm\":30,"
+                "\"label\":\"Kept\",\"enabled\":true,"
+                "\"require_exit\":false}");
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(alarm_count() == 2, "T25 fixture: 2 alarms cached");
+        clock_row_cache_set_last_fired(
+            "alm:88888888-0000-4000-8000-000000000001", "2026-12-20");
+        /* the phone EVICTS alarm 1 (cap-12 eviction, §11): absent from
+         * the next manifest. Session 2 delivers only alarm 2 — alarm 1
+         * stays cached (L4: never transiently missing), and the marker
+         * of session 3 sweeps it. */
+        rows_reset();
+        row_add("alm:88888888-0000-4000-8000-000000000002", 1, 1,
+                "{\"kind\":\"weekly\",\"days\":127,\"hh\":8,\"mm\":30,"
+                "\"label\":\"Kept\",\"enabled\":true,"
+                "\"require_exit\":false}");
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(alarm_count() == 2,
+              "T25 the deleted alarm stays cached through the session "
+              "that observed the deletion (L4: no transient gap)");
+        rows_reset();
+        row_add("alm:88888888-0000-4000-8000-000000000002", 1, 1,
+                "{\"kind\":\"weekly\",\"days\":127,\"hh\":8,\"mm\":30,"
+                "\"label\":\"Kept\",\"enabled\":true,"
+                "\"require_exit\":false}");
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(alarm_count() == 1 &&
+              !alarm_find_label("Evicted", &(clock_alarm_t){0}) &&
+              alarm_find_label("Kept", &(clock_alarm_t){0}),
+              "T25 the phone-evicted alarm is swept at the NEXT session "
+              "marker (§9a R2) — it no longer rings forever");
+    }
+
+    /* ============ T26: §9a R1 manifest rollback = ===================== */
+    {
+        banner("T26 manifest ver < cached (server inconsistency)");
+        rows_reset();
+        caches_reset();
+        s_applied_rows = 0;
+        row_add("todo:99999999-0000-4000-8000-000000000001", 5, 1,
+                "{\"text\":\"v5 live\",\"done\":false}");
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(todo_find_text("v5 live", &(clock_todo_t){0}),
+              "T26 fixture: v5 cached");
+        /* the manifest rolls BACK to ver 2 (restore drill / rollback):
+         * log + fetch ONCE; the envelope (also v2) hits the floor and
+         * the cache keeps v5 — a stale server never wins. */
+        char mf[512];
+        int m = snprintf(mf, sizeof(mf),
+                         "{\"rows\":[{\"id\":\"%s\",\"ver\":2,\"ep\":1}]}",
+                         s_rows[0].id);
+        fake_http_clear();
+        char p0[96];
+        row_path(p0, sizeof(p0), s_rows[0].id);
+        /* the served envelope is a genuine v2 seal (floor rejects it) */
+        {
+            row_rec_t *r = &s_rows[0];
+            const char *pt = "{\"text\":\"v2 rollback\",\"done\":false}";
+            uint8_t aad[1 + 64 + 8];
+            size_t idn = strlen(r->id);
+            aad[0] = (uint8_t)idn;
+            memcpy(aad + 1, r->id, idn);
+            aad[1 + idn] = 0; aad[2 + idn] = 0; aad[3 + idn] = 0; aad[4 + idn] = 2;
+            aad[5 + idn] = 0; aad[6 + idn] = 0; aad[7 + idn] = 0; aad[8 + idn] = 1;
+            uint8_t nonce[12] = { 7 };
+            uint8_t ct[256];
+            size_t ct_len = aead_seal(nonce, aad, 9 + idn,
+                                      (const uint8_t *)pt, strlen(pt), ct);
+            char nb64[32], cb64[512];
+            b64_encode(nonce, 12, nb64);
+            b64_encode(ct, ct_len, cb64);
+            snprintf(r->env, sizeof(r->env),
+                     "{\"id\":\"%s\",\"ver\":2,\"ep\":1,\"nonce\":\"%s\","
+                     "\"ct\":\"%s\"}", r->id, nb64, cb64);
+        }
+        fake_http_serve(p0, 200, s_rows[0].env, strlen(s_rows[0].env));
+        fake_http_serve("/rows", 200, mf, (size_t)m);
+        size_t got = sync_rows();
+        wire_drain(-1);
+        check(got == 2,
+              "T26 a manifest ver BELOW the delivered ver is fetched "
+              "once, re-fetched once after the floor drop (§9a R1)");
+        check(todo_find_text("v5 live", &(clock_todo_t){0}) &&
+              !todo_find_text("v2 rollback", &(clock_todo_t){0}),
+              "T26 the rollback never replaces the cache (§9a R1: the "
+              "reader keeps its newer state)");
     }
 
     printf("\n%d checks, %d failures\n", s_checks, s_fails);

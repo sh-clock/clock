@@ -70,8 +70,14 @@ void clock_row_cache_todo_merge(const clock_todo_t *todo);
 /* §7 live-set reset for ONE sync session (rows_batch_apply calls it on
  * the engine's session marker): cal/todo caches start the session empty
  * and re-populate from the walk's rows, so rows absent from the
- * complete manifest stop rendering. Alarms are NOT cleared (L4/NVS). */
+ * complete manifest stop rendering. Alarms are SWEPT, not cleared
+ * (§9a R2 / F3): only ids not re-delivered since the previous marker
+ * go — see the block comment in clock_app.c. */
 void clock_row_cache_session_begin(void);
+
+/* Record an alarm row id as delivered-this-session (row_json.c, before
+ * the payload parse). Feeds the §9a R2 sweep above. */
+void clock_row_cache_alarm_seen(const char *id);
 
 void clock_settings_load(clock_settings_t *out);
 void clock_settings_store(const clock_settings_t *in);

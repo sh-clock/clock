@@ -598,6 +598,39 @@ static bool sealed_install(const char *js, size_t len)
     if (ssid[0]) {
         wifi_store(ssid, pass);
     }
+    /* v5.10 (F4): pairing completion is the ONLY moment the OTA bus
+     * MAC key can be enrolled (the P4 is a §8.5 courier — it can
+     * derive nothing from this session). The ENGINE generates
+     * K_ota_bus, keeps it in its own NVS under the exact key
+     * ota_engine.c load_k_ota_bus() reads ("ota_bus" in namespace
+     * "clock"), and exports the raw bytes to the P4 over the trusted
+     * on-board bus (§18.5) — the one bus-scoped secret the P4 itself
+     * needs (OTA handshake integrity, never a content key). Order
+     * matters: persist FIRST, export only what persisted, so a lost
+     * bus frame cannot desync the two stores; re-pairing rotates both
+     * sides wholesale. */
+    {
+        uint8_t kbus[32];
+        esp_fill_random(kbus, sizeof(kbus));
+        nvs_handle_t hk;
+        esp_err_t ke = nvs_open(NVS_NS, NVS_READWRITE, &hk);
+        if (ke == ESP_OK) {
+            ke = nvs_set_blob(hk, "ota_bus", kbus, 32);
+            if (ke == ESP_OK) {
+                ke = nvs_commit(hk);
+            }
+            nvs_close(hk);
+        }
+        if (ke == ESP_OK) {
+            bus_server_ota_bus_key(kbus);
+            ESP_LOGI(TAG, "K_ota_bus generated + persisted + exported "
+                     "(v5.10 §18.5) — OTA control frames enroll-able");
+        } else {
+            ESP_LOGE(TAG, "K_ota_bus NVS write failed: %d — NOT exported "
+                     "(OTA control frames stay fail-closed)", ke);
+        }
+        memset(kbus, 0, sizeof(kbus));
+    }
     return true;
 }
 

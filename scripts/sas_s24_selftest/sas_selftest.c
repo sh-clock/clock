@@ -102,6 +102,19 @@ void bus_server_sas_show(const char digits[7])
     log_tx(BUS_T_SAS_SHOW, digits, 7);
 }
 
+/* v5.10 (F4): the engine exports the freshly generated K_ota_bus at
+ * pairing completion — captured like the announce/SAS frames. */
+static uint8_t g_ota_bus[32];
+static int g_ota_bus_cnt;
+void bus_server_ota_bus_key(const uint8_t k_ota_bus[32])
+{
+    pthread_mutex_lock(&g_cap);
+    memcpy(g_ota_bus, k_ota_bus, 32);
+    g_ota_bus_cnt++;
+    pthread_mutex_unlock(&g_cap);
+    log_tx(BUS_T_OTA_BUS_KEY, k_ota_bus, 32);
+}
+
 esp_err_t net_client_start(void) { g_net_starts++; return ESP_OK; }
 esp_err_t ws_client_start(void) { g_ws_starts++; return ESP_OK; }
 
@@ -451,6 +464,27 @@ int main(void)
         check(fake_nvs_read("clock", "wifi_pass", s, sizeof(s), &l) == 0 &&
                   strcmp(s, "s3cret-pass") == 0,
               "T9 wifi_pass extra stored");
+        /* v5.10 (F4): the OTA bus MAC key — the one bus-scoped secret
+         * allowed to cross — generated at pairing, persisted engine-
+         * side, exported to the P4 over the trusted bus (§18.5). */
+        uint8_t kb[32];
+        uint8_t kb_wire[32];
+        int kb_cnt;
+        pthread_mutex_lock(&g_cap);
+        kb_cnt = g_ota_bus_cnt;
+        memcpy(kb_wire, g_ota_bus, 32);
+        pthread_mutex_unlock(&g_cap);
+        l = sizeof(kb);
+        check(kb_cnt == 1 &&
+                  fake_nvs_read("clock", "ota_bus", kb, sizeof(kb), &l) == 0 &&
+                  l == 32 && memcmp(kb, kb_wire, 32) == 0,
+              "T9 v5.10: K_ota_bus generated at pairing, persisted AND "
+              "exported (engine store == exported bytes)");
+        int nz = 0;
+        for (int i = 0; i < 32; i++) {
+            nz |= kb[i];
+        }
+        check(nz != 0, "T9 K_ota_bus is random, not a zero constant");
     }
     usleep(300000);   /* let the announce task notice + start duties */
     check(g_net_starts == 1, "T9 network duties started once after pairing");

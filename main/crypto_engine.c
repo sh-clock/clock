@@ -82,6 +82,20 @@ esp_err_t crypto_engine_init(void)
     nvs_get_u32(h, NVS_EP, &s_ep);
     nvs_close(h);
     if (s_provisioned) {
+        if (s_ep == 0) {
+            /* §9a R4 / F8: ep=0 is not a valid epoch (§2 "first value
+             * 1"). A provisioned device with no stored ep predates ep
+             * tracking or was provisioned before /config ever answered:
+             * default to the spec's first value and persist it, so the
+             * local epoch is never a bogus 0. */
+            s_ep = 1;
+            if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+                nvs_set_u32(h, NVS_EP, s_ep);
+                nvs_commit(h);
+                nvs_close(h);
+            }
+            ESP_LOGI(TAG, "ep missing in NVS — defaulted to 1 (§2/§9a R4)");
+        }
         derive_subkeys();
         ESP_LOGI(TAG, "provisioned, ep=%u", s_ep);
     }
@@ -100,6 +114,13 @@ uint32_t crypto_engine_epoch(void)
 
 void crypto_engine_set_epoch(uint32_t ep)
 {
+    if (ep == 0) {
+        /* §9a R4: "MUST NOT treat ep=0 as valid" — refuse the write
+         * entirely (net_config_ingest already filters, this is the
+         * engine-wide guard). */
+        ESP_LOGW(TAG, "set_epoch(0) refused (§9a R4)");
+        return;
+    }
     if (ep == s_ep) {
         return;
     }

@@ -34,6 +34,12 @@ void bus_server_sas_show(const char digits[7]);
  * bodies are pre-sealed by ota_engine.c under K_ota_bus; the sender
  * just frames them (the v5.5 offer body is bus_ota_avail_t: ver + MAC). */
 void bus_server_ota_key(const bus_ota_key_t *k);
+
+/* v5.10 (F4): export the engine-generated K_ota_bus (32 raw bytes) to
+ * the P4 at pairing completion — the one bus-scoped secret the P4
+ * needs (OTA handshake MAC key), sent over the trusted on-board bus
+ * (§18.5). See the v5.10 note in bus_proto.h. */
+void bus_server_ota_bus_key(const uint8_t k_ota_bus[32]);
 void bus_server_ota_avail(const bus_ota_avail_t *a);
 /* v5.5 §18.4 bus-streaming OTA, engine -> P4. BEGIN/COMMIT bodies are
  * pre-sealed by ota_engine.c under K_ota_bus; block packs
