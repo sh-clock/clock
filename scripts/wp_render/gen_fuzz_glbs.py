@@ -763,16 +763,19 @@ def build_l4():  # COLOR_0 type VEC2
 
 def build_v1():  # COLOR_0 type VEC4 (glTF default encoding, Blender)
     # Per-vertex VEC4 colors (alpha varies and must be IGNORED by the
-    # wallpaper path): v0/v3 red, v1 green, v2/v4 blue, v5 white. The
-    # material's baseColorFactor is magenta so a renderer that drops
-    # VEC4 (reads it with element_size 3 -> cgltf returns 0 -> flat
-    # fallback) paints the whole quad magenta; a correct one shows
-    # red/green/blue/white regions. run_fuzz.py asserts the hue mix.
+    # wallpaper path). The rasterizer is FLAT-SHADED: each triangle
+    # takes its FIRST vertex's color (gltf_wallpaper.c "flat-shaded
+    # triangles", col[i0*3..]), so both triangles of QUAD_TRI paint
+    # v0/v3's color. v0/v3 = GREEN, the material baseColorFactor is
+    # MAGENTA: a renderer that drops VEC4 (reads the accessor with
+    # element_size 3 -> cgltf returns 0 -> flat fallback) paints the
+    # quad magenta x shade (zero green); a correct one paints GREEN x
+    # shade. run_fuzz.py asserts green presence + magenta absence.
     cols = f32([
-        1.0, 0.0, 0.0, 0.5,   # v0 red,  alpha 0.5
-        0.0, 1.0, 0.0, 1.0,   # v1 green
+        0.0, 1.0, 0.0, 0.5,   # v0 GREEN, alpha 0.5 (must be ignored)
+        1.0, 0.0, 0.0, 1.0,   # v1 red
         0.0, 0.0, 1.0, 0.25,  # v2 blue, alpha 0.25
-        1.0, 0.0, 0.0, 0.5,   # v3 = v0
+        0.0, 1.0, 0.0, 0.5,   # v3 = v0 GREEN
         0.0, 0.0, 1.0, 0.25,  # v4 = v2
         1.0, 1.0, 1.0, 0.9,   # v5 white
     ])

@@ -681,7 +681,15 @@ static bool wp_bake_scene(void)
                  * the rasterizer samples per-pixel texels and this
                  * chain only provides the fallback flat color. */
                 float base[3] = {1.0f, 1.0f, 1.0f};
-                if (!ca && pr->material) {
+                /* Documented color-source order: per-vertex COLOR_0,
+                 * then the material's baseColorFactor, then white. The
+                 * factor must therefore seed the fallback WHETEHR OR
+                 * NOT a COLOR_0 accessor exists — an accessor that is
+                 * present-but-unreadable (old VEC4 read bug; corrupt
+                 * data) must fall to baseColorFactor, not jump straight
+                 * to white (the mutation test caught the pre-fix code
+                 * painting gray, silently skipping the material). */
+                if (pr->material) {
                     base[0] = pr->material->pbr_metallic_roughness.base_color_factor[0];
                     base[1] = pr->material->pbr_metallic_roughness.base_color_factor[1];
                     base[2] = pr->material->pbr_metallic_roughness.base_color_factor[2];

@@ -840,15 +840,14 @@ def transform_check(case, out_dir):
 
 def v1_vec4_check(case, out_dir):
     """VEC4 COLOR_0 positive render check (glTF default encoding).
-    The asset paints v0/v3 red, v1 green, v2/v4 blue, v5 white and sets
-    the material baseColorFactor to MAGENTA. A renderer that drops VEC4
-    colors (reads the accessor with element_size 3 — cgltf returns 0 —
-    and falls into the flat baseColorFactor branch) paints the quad a
-    uniform magenta x shade: ZERO green-dominant pixels. The correct
-    render interpolates the vertex colors, producing a solid
-    green-dominant region near v1. Green presence is therefore the
-    exact discriminator; red+blue presence guards against a
-    monochrome-green regression on the other side."""
+    The asset paints v0/v3 (the first vertex of each of the quad's two
+    triangles) GREEN and sets the material baseColorFactor to MAGENTA.
+    The rasterizer is flat-shaded (first-vertex color per triangle),
+    so: a renderer that drops VEC4 colors (reads the accessor with
+    element_size 3 — cgltf returns 0 — and falls into the flat
+    baseColorFactor branch) paints the quad uniform magenta x shade
+    (zero green-dominant pixels); a correct one paints GREEN x shade.
+    Green presence + magenta absence is the exact discriminator."""
     ppm = os.path.join(out_dir, "frame_0000.ppm")
     if not os.path.exists(ppm):
         return False, "no frame_0000.ppm (nothing rendered?)"
@@ -861,18 +860,18 @@ def v1_vec4_check(case, out_dir):
         return False, "quad not visible in frame_0000 (%d px)" % covered
     green = sum(1 for i in range(len(px))
                 if g5[i] > 60 and g5[i] > r5[i] + 30 and g5[i] > b5[i] + 30)
-    red = sum(1 for i in range(len(px))
-              if r5[i] > 60 and r5[i] > g5[i] + 30 and r5[i] > b5[i] + 30)
-    blue = sum(1 for i in range(len(px))
-               if b5[i] > 60 and b5[i] > r5[i] + 30 and b5[i] > g5[i] + 30)
+    magenta = sum(1 for i in range(len(px))
+                  if r5[i] > 60 and b5[i] > 60 and g5[i] < r5[i] - 30
+                  and g5[i] < b5[i] - 30)
     if green < 40:
-        return False, ("VEC4 dropped? only %d green-dominant px "
-                       "(flat magenta fallback paints 0)" % green)
-    if red < 20 or blue < 20:
-        return False, ("degenerate mix r=%d g=%d b=%d — expected all "
-                       "three hue regions" % (red, green, blue))
-    return True, ("green region %d px (VEC4 RGB live), red %d, blue %d"
-                  % (green, red, blue))
+        return False, ("VEC4 dropped? only %d green-dominant px, %d "
+                       "magenta-dominant (fallback paints the quad "
+                       "magenta)" % (green, magenta))
+    if magenta > 10:
+        return False, ("%d magenta-dominant px leaked through (fallback "
+                       "mixed with vertex colors?)" % magenta)
+    return True, ("flat-green quad %d px (VEC4 RGB live, alpha ignored), "
+                  "0 magenta" % green)
 
 
 def run_matrix(args):
