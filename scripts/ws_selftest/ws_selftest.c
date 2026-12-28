@@ -398,6 +398,13 @@ static bool c_connected(void) { return g_acc_fd >= 0; }
 
 int main(void)
 {
+    /* Pin the C library to UTC — same rationale as p4_selftest.c /
+     * stress_driver.c / ui_visual_harness.c (commit 4dccc5c): the
+     * product treats localtime_r(epoch + tz_offset) as local wall time
+     * and the target never sets TZ; a host glibc honoring $TZ
+     * double-shifts alarm dates / occurrence windows. */
+    setenv("TZ", "UTC", 1);
+    tzset();
     fs_init();
     fs_poll_hook(srv_poll);
     xhkdf(K_data, "clock-v5/K_data");

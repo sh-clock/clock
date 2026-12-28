@@ -360,6 +360,15 @@ static void seed_alarm(const char *id, uint8_t hh, uint8_t mm)
 
 int main(void)
 {
+    /* Pin the C library to UTC (same rationale as stress_driver.c /
+     * ui_visual_harness.c, commit 4dccc5c): the product computes local
+     * wall time as epoch + tz_offset and localtime_r's the sum — on the
+     * ESP32 target TZ is never set, so localtime_r is UTC. A host glibc
+     * honors $TZ (e.g. this HKT sandbox = UTC+8), double-shifting every
+     * alarm date / occurrence window and failing the suite on non-UTC
+     * hosts even though CI (UTC) is green. */
+    setenv("TZ", "UTC", 1);
+    tzset();
     fs_init();
     printf("== (0) boot: cache + alarm engine + bus client (REAL sources) ==\n");
     CHECK(clock_app_init() == ESP_OK, "clock_app_init");
