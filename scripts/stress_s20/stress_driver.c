@@ -2982,6 +2982,15 @@ int main(int argc, char **argv)
     const char *scn = argc > 1 ? argv[1] : "timeline";
     g_out = argc > 2 ? argv[2] : "/tmp/stress20/run";
     mkdir(g_out, 0755);    /* captures write PPMs there */
+    /* Pin the C library to UTC: the product computes local wall time as
+     * epoch + tz_offset and then localtime_r's it — on the ESP32 target
+     * TZ is never set, so localtime_r is UTC and the sum is local. A
+     * host glibc honors $TZ (e.g. Asia/Hong_Kong = UTC+8), which would
+     * double-shift every night/day boundary and alarm date and fail
+     * 8/11 scenarios. UTC here reproduces the target environment
+     * deterministically regardless of the host's zone. */
+    setenv("TZ", "UTC", 1);
+    tzset();
     signal(SIGSEGV, crash_dump_pool);
     signal(SIGABRT, crash_dump_pool);
     seed_wall0();

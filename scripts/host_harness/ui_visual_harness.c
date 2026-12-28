@@ -626,6 +626,15 @@ int main(int argc, char **argv)
     const char *prefix = argc > 1 ? argv[1] : "snap";
     char path[256];
 
+    /* Pin the C library to UTC (same rationale as stress_driver.c):
+     * the product computes local wall time as epoch + tz_offset and
+     * localtime_r's the sum — on the ESP32 target TZ is never set, so
+     * localtime_r is UTC. A host glibc honors $TZ, which double-shifts
+     * every night/day-dependent page (active/alarm/night) and drifts
+     * the goldens on non-UTC hosts even though CI (UTC) is green. */
+    setenv("TZ", "UTC", 1);
+    tzset();
+
     /* argv[2] (optional) "WxH": logical canvas (default 800x480). */
     if (argc > 2) {
         int w = 0, h = 0;

@@ -658,6 +658,15 @@ static bool wp_bake_scene(void)
                     ca->type != cgltf_type_vec4) {
                     ca = NULL;
                 }
+                /* VEC4 COLOR_0 (the glTF 2.0 default encoding —
+                 * Blender exports it) must be read with
+                 * element_size 4: cgltf_accessor_read_float returns
+                 * 0 when element_size < component count, so a vec4
+                 * accessor read with 3 would silently fall into the
+                 * flat baseColorFactor branch and drop per-vertex
+                 * colors entirely. Read into a 4-wide temp and keep
+                 * RGB (alpha is not used by the wallpaper path). */
+                bool ca_vec4 = ca && ca->type == cgltf_type_vec4;
                 if (ua && ua->type != cgltf_type_vec2) {
                     ua = NULL;
                 }
@@ -712,8 +721,25 @@ static bool wp_bake_scene(void)
                 pos[vi * 3 + 0] = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
                 pos[vi * 3 + 1] = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
                 pos[vi * 3 + 2] = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
-                if (ca && cgltf_accessor_read_float(ca, v, &col[vi * 3], 3)) {
-                    /* got per-vertex color */
+                if (ca) {
+                    if (ca_vec4) {
+                        cgltf_float c4[4];
+                        if (cgltf_accessor_read_float(ca, v, c4, 4)) {
+                            col[vi * 3 + 0] = c4[0];
+                            col[vi * 3 + 1] = c4[1];
+                            col[vi * 3 + 2] = c4[2];
+                        } else {
+                            col[vi * 3 + 0] = base[0];
+                            col[vi * 3 + 1] = base[1];
+                            col[vi * 3 + 2] = base[2];
+                        }
+                    } else if (cgltf_accessor_read_float(ca, v, &col[vi * 3], 3)) {
+                        /* got per-vertex color */
+                    } else {
+                        col[vi * 3 + 0] = base[0];
+                        col[vi * 3 + 1] = base[1];
+                        col[vi * 3 + 2] = base[2];
+                    }
                 } else {
                     col[vi * 3 + 0] = base[0];
                     col[vi * 3 + 1] = base[1];

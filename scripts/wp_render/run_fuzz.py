@@ -88,6 +88,8 @@ EXPECTED = {
     "l2_uv_ubyte": ("ok", "ubyte UVs: defined sampling, no crash"),
     "l3_uv_scalar": ("ok", "scalar UVs: defined fallback, no crash"),
     "l4_color_vec2": ("ok", "VEC2 COLOR_0: defined fallback, no crash"),
+    "v1_vec4_color": ("ok", "VEC4 COLOR_0: per-vertex RGB used, "
+                            "alpha ignored (green region present)"),
     "l5_pos_vec2": ("either", "VEC2 POSITION: skipped/refused"),
     "m1_garbage": ("refused", "garbage bytes refused"),
     "m2_trunc_glb": ("refused", "truncated GLB refused"),
@@ -836,6 +838,43 @@ def transform_check(case, out_dir):
                       "7-26 px)"
 
 
+def v1_vec4_check(case, out_dir):
+    """VEC4 COLOR_0 positive render check (glTF default encoding).
+    The asset paints v0/v3 red, v1 green, v2/v4 blue, v5 white and sets
+    the material baseColorFactor to MAGENTA. A renderer that drops VEC4
+    colors (reads the accessor with element_size 3 — cgltf returns 0 —
+    and falls into the flat baseColorFactor branch) paints the quad a
+    uniform magenta x shade: ZERO green-dominant pixels. The correct
+    render interpolates the vertex colors, producing a solid
+    green-dominant region near v1. Green presence is therefore the
+    exact discriminator; red+blue presence guards against a
+    monochrome-green regression on the other side."""
+    ppm = os.path.join(out_dir, "frame_0000.ppm")
+    if not os.path.exists(ppm):
+        return False, "no frame_0000.ppm (nothing rendered?)"
+    px = read_ppm(ppm)
+    r5 = [((c >> 11) & 0x1F) << 3 for c in px]
+    g5 = [((c >> 5) & 0x3F) << 2 for c in px]
+    b5 = [(c & 0x1F) << 3 for c in px]
+    covered = sum(1 for i in range(len(px)) if px[i] != 0)
+    if covered < 100:
+        return False, "quad not visible in frame_0000 (%d px)" % covered
+    green = sum(1 for i in range(len(px))
+                if g5[i] > 60 and g5[i] > r5[i] + 30 and g5[i] > b5[i] + 30)
+    red = sum(1 for i in range(len(px))
+              if r5[i] > 60 and r5[i] > g5[i] + 30 and r5[i] > b5[i] + 30)
+    blue = sum(1 for i in range(len(px))
+               if b5[i] > 60 and b5[i] > r5[i] + 30 and b5[i] > g5[i] + 30)
+    if green < 40:
+        return False, ("VEC4 dropped? only %d green-dominant px "
+                       "(flat magenta fallback paints 0)" % green)
+    if red < 20 or blue < 20:
+        return False, ("degenerate mix r=%d g=%d b=%d — expected all "
+                       "three hue regions" % (red, green, blue))
+    return True, ("green region %d px (VEC4 RGB live), red %d, blue %d"
+                  % (green, red, blue))
+
+
 def run_matrix(args):
     rows = []
     for case in sorted(EXPECTED):
@@ -875,6 +914,13 @@ def run_matrix(args):
         if case == "e1_no_texcoord" and verdict == "PASS":
             if "flat color fallback" not in out and "unsupported" not in out:
                 verdict, detail = "MISMATCH", "no fallback logged for e1"
+        # VEC4 COLOR_0 must actually paint per-vertex RGB (the old bug
+        # silently dropped VEC4 to the flat magenta fallback)
+        if case == "v1_vec4_color" and verdict == "PASS":
+            ok, vdetail = v1_vec4_check(case, frames)
+            if not ok:
+                verdict = "VEC4-FAIL"
+            detail += "; vec4: " + vdetail
         # D1 probes: the >2MB-RGBA cap must log the exact reduction and
         # SERVE the texture (predicted texel x shade color everywhere)
         if case in D1_LOG:

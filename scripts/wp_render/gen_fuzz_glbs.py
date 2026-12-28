@@ -761,6 +761,38 @@ def build_l4():  # COLOR_0 type VEC2
                                        f32([0.9, 0.1] * 6))])
 
 
+def build_v1():  # COLOR_0 type VEC4 (glTF default encoding, Blender)
+    # Per-vertex VEC4 colors (alpha varies and must be IGNORED by the
+    # wallpaper path): v0/v3 red, v1 green, v2/v4 blue, v5 white. The
+    # material's baseColorFactor is magenta so a renderer that drops
+    # VEC4 (reads it with element_size 3 -> cgltf returns 0 -> flat
+    # fallback) paints the whole quad magenta; a correct one shows
+    # red/green/blue/white regions. run_fuzz.py asserts the hue mix.
+    cols = f32([
+        1.0, 0.0, 0.0, 0.5,   # v0 red,  alpha 0.5
+        0.0, 1.0, 0.0, 1.0,   # v1 green
+        0.0, 0.0, 1.0, 0.25,  # v2 blue, alpha 0.25
+        1.0, 0.0, 0.0, 0.5,   # v3 = v0
+        0.0, 0.0, 1.0, 0.25,  # v4 = v2
+        1.0, 1.0, 1.0, 0.9,   # v5 white
+    ])
+    b = B()
+    doc = base_doc()
+    pa = acc(b, QUAD_POS, 5126, 6, "VEC3")
+    ca = acc(b, cols, 5126, 6, "VEC4")
+    doc.update({
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": 0, "COLOR_0": 1},
+            "material": 0,
+        }]}],
+        "accessors": [pa, ca],
+        "materials": [{"pbrMetallicRoughness": {
+            "baseColorFactor": [1.0, 0.0, 1.0, 1.0]}}],
+        "nodes": [{"mesh": 0}],
+    })
+    return assemble(b, doc)
+
+
 def build_l5():  # POSITION type VEC2
     b = B()
     doc = base_doc()
@@ -968,6 +1000,7 @@ CASES = {
     "l2_uv_ubyte": build_l2,
     "l3_uv_scalar": build_l3,
     "l4_color_vec2": build_l4,
+    "v1_vec4_color": build_v1,
     "l5_pos_vec2": build_l5,
     "m1_garbage": build_m1,
     "m2_trunc_glb": build_m2,
