@@ -323,6 +323,17 @@ void bus_server_ota_key(const bus_ota_key_t *k)
     send_frame(BUS_T_OTA_KEY, (const uint8_t *)k, sizeof(*k));
 }
 
+/* v5.10 (F4): the pairing path (setup_channel.c sealed_install) hands
+ * the freshly generated K_ota_bus to the P4. Raw 32 bytes on the wire:
+ * the bus is on-board and unauthenticated — physical, out of scope
+ * (§18.5) — the same trust the plaintext ROWS_BATCH rows already ride
+ * on. Persisted engine-side BEFORE this is called, so a lost frame
+ * cannot desync the two stores (the next pairing re-exports). */
+void bus_server_ota_bus_key(const uint8_t k_ota_bus[32])
+{
+    send_frame(BUS_T_OTA_BUS_KEY, k_ota_bus, 32);
+}
+
 /* v5.5: the offer body is ver + HMAC under K_ota_bus (bus_ota_avail_t,
  * sealed by ota_engine.c) — the sender stays crypto-free, mirroring
  * bus_server_ota_key. */

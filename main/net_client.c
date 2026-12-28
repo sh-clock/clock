@@ -231,16 +231,20 @@ static size_t json_container_end(const char *s, size_t end, size_t open)
     return (size_t)-1;   /* ran off the end: unterminated */
 }
 
-/* Extract the "id" value from ONE bounded row object
- * s[open..close) (open at '{', close at its '}'): a proper key/value
- * walk, immune to field order and to "id"-shaped text inside other
- * values (the value of a string field cannot contain an unescaped
- * quote, so a key token can only be a key). Returns false if the
- * object has no well-formed id. */
-static bool manifest_row_id(const char *s, size_t open, size_t close,
-                            char *id_out /* 64 bytes */)
+/* Extract the "id" (required) and "ver" (optional, §9 manifest) values
+ * from ONE bounded row object s[open..close) (open at '{', close at
+ * its '}'): a proper key/value walk, immune to field order and to
+ * "id"-shaped text inside other values (the value of a string field
+ * cannot contain an unescaped quote, so a key token can only be a
+ * key). Returns false if the object has no well-formed id; *ver_out /
+ * *have_ver report the manifest ver when present (F1/§9a R1: it feeds
+ * the skip-if-unchanged check; a row without a ver is simply fetched). */
+static bool manifest_row_parse(const char *s, size_t open, size_t close,
+                               char *id_out /* 65 bytes */,
+                               uint32_t *ver_out, bool *have_ver)
 {
     size_t i = open + 1;
+    bool have_id = false;
     while (i < close) {
         /* key */
         while (i < close && is_ws(s[i])) {
@@ -287,12 +291,22 @@ static bool manifest_row_id(const char *s, size_t open, size_t close,
                 return false;
             }
             size_t vn = i - vs;
-            if (vn < 1 || vn > 63) {
+            if (vn < 1 || vn > 64) {   /* §6: 1..64 (F6) */
                 return false;
             }
             memcpy(id_out, s + vs, vn);
             id_out[vn] = 0;
-            return true;   /* first id key wins; done */
+            have_id = true;
+            i++;   /* past the closing quote: the value-skip below must
+                    * not mistake it for an opening one */
+        } else if (strcmp(key, "ver") == 0 && s[i] >= '0' && s[i] <= '9') {
+            uint32_t v = 0;
+            while (i < close && s[i] >= '0' && s[i] <= '9') {
+                v = v * 10u + (uint32_t)(s[i] - '0');
+                i++;
+            }
+            *ver_out = v;
+            *have_ver = true;
         }
         /* skip this key's value: string / container / number-literal */
         if (s[i] == '"') {
@@ -328,15 +342,15 @@ static bool manifest_row_id(const char *s, size_t open, size_t close,
         }
         break;
     }
-    return false;
+    return have_id;
 }
 
-/* §6 id charset: [a-z0-9:-], 1..63 chars — the id is spliced into a
- * URL; anything else is refused (audit P2 #14). */
+/* §6 id charset: [a-z0-9:-], 1..64 chars — the id is spliced into a
+ * URL; anything else is refused (audit P2 #14; F6: 64, not 63). */
 static bool manifest_id_ok(const char *id)
 {
     size_t n = strlen(id);
-    if (n < 1 || n > 63) {
+    if (n < 1 || n > 64) {
         return false;
     }
     for (size_t i = 0; i < n; i++) {
@@ -397,9 +411,19 @@ static size_t sync_rows(void)
         bus_server_rows_batch(marker, sizeof(marker));
     }
 
-    /* PASS 2 — walk the row objects and fetch each one's envelope. */
+    /* PASS 2 — walk the row objects and fetch each one's envelope.
+     * §9a R1 (F1): the manifest's ver is consulted BEFORE the GET —
+     * a row whose ver equals the ver already delivered is re-EMITTED
+     * from the engine's delivered-row cache (net_rows_row_live) with
+     * no network round trip; a manifest ver BELOW the delivered one is
+     * a server inconsistency (log + fetch once — the envelope floor in
+     * net_rows_ingest then keeps the cache if the envelope is stale
+     * too); above it (or unknown) the envelope is fetched. A fetched
+     * envelope that arrives STALE (ver <= delivered) is re-fetched
+     * ONCE (R1: "drop + re-fetch once"), and a second stale serving is
+     * logged as the detectable inconsistency it is — cache kept. */
     size_t p = lb_i + 1;
-    size_t fetched = 0, skipped = 0;
+    size_t fetched = 0, skipped = 0, reemitted = 0;
     while (1) {
         while (p < arr_end && is_ws(manifest[p])) {
             p++;
@@ -416,27 +440,52 @@ static size_t sync_rows(void)
             /* cannot happen after PASS 1 (array validated); defensive */
             break;
         }
-        char id[64];
-        if (!manifest_row_id(manifest, p, row_end, id) ||
+        char id[65];
+        uint32_t mver = 0;
+        bool have_ver = false;
+        if (!manifest_row_parse(manifest, p, row_end, id, &mver, &have_ver) ||
             !manifest_id_ok(id)) {
             ESP_LOGW(TAG, "manifest: bad row id (row %u) - skipped",
                      (unsigned)fetched);
             skipped++;
         } else {
-            static char env[8192];
-            char path[80];
-            snprintf(path, sizeof(path), "/rows/%s", id);
-            size_t elen = 0;
-            if (net_get(path, env, sizeof(env) - 1, &elen) == ESP_OK) {
-                /* envelope: {"id","ver","ep","nonce"<b64>,"ct"<b64>} —
-                 * id/ver/ep/nonce/ct are parsed in net_rows.c (the
-                 * envelope's OWN fields are the AAD authority, §6/§9). */
-                extern void net_rows_ingest(const char *env, size_t len);
-                net_rows_ingest(env, elen);
-                fetched++;
-            } else {
-                ESP_LOGW(TAG, "row %s fetch failed - will retry next sync", id);
-                skipped++;
+            bool need_get = true;
+            if (have_ver &&
+                net_rows_row_live(id, mver) == NET_ROW_EMIT) {
+                need_get = false;   /* unchanged: re-emitted from cache */
+                reemitted++;
+            }
+            if (need_get) {
+                static char env[8192];
+                char path[80];
+                snprintf(path, sizeof(path), "/rows/%s", id);
+                int tries = 2;   /* R1: one re-fetch after a stale drop */
+                while (tries-- > 0) {
+                    size_t elen = 0;
+                    if (net_get(path, env, sizeof(env) - 1, &elen) != ESP_OK) {
+                        ESP_LOGW(TAG, "row %s fetch failed - will retry next sync", id);
+                        skipped++;
+                        /* the P4's session-cleared caches still get our
+                         * best known content (§9a R1/R3), never nothing */
+                        (void)net_rows_reemit_cached(id);
+                        break;
+                    }
+                    fetched++;   /* a GET was dispatched and served */
+                    int st = net_rows_ingest(env, elen);
+                    if (st == NET_INGEST_STALE && tries > 0) {
+                        ESP_LOGW(TAG, "row %s served stale (§9a R1) - one re-fetch",
+                                 id);
+                        continue;
+                    }
+                    if (st == NET_INGEST_STALE) {
+                        ESP_LOGW(TAG, "row %s still stale - server inconsistent, "
+                                 "cache kept (§9a R1)", id);
+                        /* same: keep the P4's copy alive across the
+                         * session marker that already cleared it */
+                        (void)net_rows_reemit_cached(id);
+                    }
+                    break;
+                }
             }
         }
         p = row_end + 1;
@@ -449,8 +498,8 @@ static size_t sync_rows(void)
         }
         break;   /* ']' or garbage — either way the loop top decides */
     }
-    ESP_LOGI(TAG, "rows sync: %u fetched, %u skipped",
-             (unsigned)fetched, (unsigned)skipped);
+    ESP_LOGI(TAG, "rows sync: %u fetched, %u re-emitted unchanged, %u skipped",
+             (unsigned)fetched, (unsigned)reemitted, (unsigned)skipped);
     return fetched;
 }
 

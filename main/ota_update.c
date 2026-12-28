@@ -52,9 +52,10 @@
  * Crypto policy (no custom math):
  *   - HMAC-SHA256 under K_ota_bus via PSA (psa_import_key +
  *     psa_mac_compute/verify — setup_channel.c style). K_ota_bus is
- *     enrolled at pairing (setup_channel_on_announce ->
- *     ota_update_enroll_bus_mac, NVS "otakey"/"busmac") and is the
- *     ONE secret the P4 keeps.
+ *     enrolled at pairing (v5.10/F4: the engine generates it in
+ *     sealed_install and exports it as BUS_T_OTA_BUS_KEY; this
+ *     ota_update_enroll_bus_mac stores it, NVS "otakey"/"busmac") and
+ *     is the ONE secret the P4 keeps.
  *   - Ed25519 verify via the vendored orlp/ed25519 ref10 subset
  *     (third_party/ed25519, zlib license). mbedTLS 4.1.1 PSA has no
  *     EdDSA driver, so this is the native path for verification.

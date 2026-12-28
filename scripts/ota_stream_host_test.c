@@ -111,7 +111,7 @@ static void layout_tests(void)
      * s31: this pin went stale (still 0x0508) when session 30 bumped
      * the product to 0x0509 — nothing ran this suite, so it broke
      * silently; it is now in the CI host-test job. */
-    check(BUS_PROTO_VER == 0x0509, "BUS_PROTO_VER is v5.9 (0x0509)");
+    check(BUS_PROTO_VER == 0x050A, "BUS_PROTO_VER is v5.10 (0x050A)");
     check(sizeof(bus_ota_begin_t) == 104 &&
           offsetof(bus_ota_begin_t, sig) == 8 &&
           offsetof(bus_ota_begin_t, hmac) == 72,

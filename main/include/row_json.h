@@ -32,6 +32,11 @@ void row_parse_blob(const char *id, const char *json, size_t len);
  * once per row, not once per chunk). */
 bool rows_batch_apply(const uint8_t *body, uint16_t len);
 
+/* Drop the §9a R1 per-row ver floor table (v5.10). The session marker
+ * does this internally; exposed for host-test hygiene (a simulated
+ * fresh P4 mid-scenario, where no marker frame is on the wire). */
+void row_json_floor_reset(void);
+
 #ifdef __cplusplus
 }
 #endif

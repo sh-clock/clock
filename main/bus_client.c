@@ -72,7 +72,10 @@ static void handle_frame(const bus_frame_t *f)
         uint32_t ep = f->body[0] | ((uint32_t)f->body[1] << 8) |
                       ((uint32_t)f->body[2] << 16) |
                       ((uint32_t)f->body[3] << 24);
-        app->status.engine_ep = (uint16_t)ep;
+        /* F7: the bus frame carries the full §2 u32 epoch (bus_server_
+         * bus_server_config_ver) — the old (uint16_t) cast here
+         * silently truncated ep > 65535 on the P4 status copy. */
+        app->status.engine_ep = ep;
         break;
     }
     case BUS_T_TIME: {
@@ -298,6 +301,21 @@ static void handle_frame(const bus_frame_t *f)
          * (single-slot mailbox; the engine is strictly stop-and-wait)
          * and ACKs there — this task never touches flash. */
         ota_update_on_stream_frame(f->type, f->body, f->len);
+        break;
+    case BUS_T_OTA_BUS_KEY:
+        /* v5.10 (F4): the engine generated K_ota_bus at pairing
+         * completion and exports the raw 32 bytes over the trusted
+         * on-board bus (§18.5) — the ONE bus-scoped secret the P4
+         * needs (its own MAC key for OTA handshake integrity, never a
+         * content key). Enroll it into the store the pre-v5.8 pairing
+         * used to fill (NVS "otakey"/"busmac"); OTA_KEY/OTA_AVAIL/
+         * BEGIN/COMMIT/START MACs verify from now on. Exact-size
+         * admission like the other §18.4 control frames. */
+        if (f->len == 32) {
+            ota_update_enroll_bus_mac(f->body);
+        } else {
+            ESP_LOGW(TAG, "OTA_BUS_KEY wrong size (%u) — dropped", f->len);
+        }
         break;
     default:
         break;

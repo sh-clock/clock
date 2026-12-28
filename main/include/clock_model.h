@@ -171,7 +171,11 @@ typedef struct {
     uint32_t next_alarm_ts;         // unix seconds of next firing, 0 if none
     uint8_t  gps_signal;
     uint32_t gps_uncertainty;
-    uint16_t engine_ep;              // C61-reported key epoch
+    uint32_t engine_ep;              // C61-reported key epoch (§2: EPOCH_
+                                     // WIDTH u32 — F7: was uint16_t, which
+                                     // truncated ep > 65535 on the P4 even
+                                     // though the CONFIG_VER bus frame
+                                     // carries the full u32)
 } clock_status_t;
 
 /* ------------------------------------------------------------------ */
