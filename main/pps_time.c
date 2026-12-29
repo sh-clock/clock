@@ -4,13 +4,20 @@
  * MCPWM captures the 1PPS edge on IO20 (GPS AN3126 1PPS out). NMEA
  * UART2 (IO45/46) sets the initial epoch. A software PI disciplines the
  * internal quartz between PPS edges: each second, second_pump_task
- * measures the edge phase in esp_timer space, integrates the quartz
- * rate estimate s_drift_usps (Ki = 0.02, clamped ±200 us/s) and slews
- * the virtual second boundary toward the edge (Kp = 0.1, slew capped
- * at ±5 ms/s — it never steps; absolute steps come from NMEA via
+ * measures the edge phase and integrates the quartz rate estimate
+ * s_drift_usps (Ki = 0.02, clamped ±200 us/s) and slews the virtual
+ * second boundary toward the edge (Kp = 0.1, slew capped at ±5 ms/s —
+ * it never steps; absolute steps come from NMEA via
  * clock_time_set_epoch). The UI tick is issued
  * CLOCK_1PPS_TICK_LEAD_MS before the true edge so the rendered second
  * lands on the real one.
+ *
+ * S50: the phase/rate fed to the PI is HARDWARE-LATCHED. The capture
+ * ISR derives both from wrap-safe DELTAS of consecutive
+ * edata->cap_value readings (the counter the MCPWM latches at the
+ * edge itself), so ISR latency never enters the discipline; see the
+ * measurement model above pps_cap_isr. esp_timer survives only as the
+ * chain's one-time anchor and a coarse cross-check.
  *
  * This file is the P4-side authority. In sim builds, the same code
  * runs against a simulated PPS (esp_timer based) — see sensors_sim.c.
@@ -107,20 +114,106 @@ static volatile uint32_t s_cap_count;
 /* 1 MHz resolution => cap_value counts == microseconds directly. */
 #define PPS_CAP_RESOLUTION_HZ 1000000
 
+/* --- hardware-latched edge measurement (S50) ---------------------------
+ * The wave-1 audit vs real GPSDO projects: the old ISR timestamped
+ * each edge with esp_timer_get_time() at ISR ENTRY, so every phase
+ * sample carried the ISR latency (µs .. ms under load) straight into
+ * the PI. edata->cap_value is the one timestamp on this path with no
+ * latency in it — the MCPWM latches the counter AT the edge.
+ *
+ * Measurement model (origin-free — only DELTAS are used, so the
+ * capture counter's arbitrary origin cancels):
+ *   delta_k    = (cap_k - cap_{k-1}) mod 2^32   [wrap-safe u32 sub;
+ *                the 1 MHz counter wraps every ~71.6 min]
+ *   edge_est_k = edge_est_{k-1} + delta_k      [esp_timer-space chain]
+ * A valid PPS edge sits within ±PPS_CAP_TOL_US of a whole-second
+ * multiple of the last VALID edge (GPS 1PPS jitter is ns..µs and the
+ * quartz error is clamped at ±200 us/s, so genuine deltas are four
+ * orders inside the window; anything else is EMI, a fix-search
+ * squarwave, or a partial glitch). k up to PPS_CAP_MAX_GAP_S keeps
+ * the measurement exact across short GPS dropouts.
+ *
+ * The phase the PI disciplines on is the FRACTIONAL part of the
+ * accumulated delta chain: the pump wraps (edge_est - boundary) into
+ * [-500 ms, +500 ms), and the whole-second parts cancel against the
+ * chained boundary — so the discipline input is hardware-latched end
+ * to end. esp_timer_get_time() at ISR entry survives ONLY as (a) the
+ * chain's one-time anchor (first edge / re-anchor) and (b) a coarse
+ * cross-check: if the reconstruction disagrees with wall time by more
+ * than PPS_CAP_TRUST_US, the capture clock is distrusted and the edge
+ * falls back to the legacy esp_timer timestamp. The trust bound also
+ * disambiguates u32 wrap aliasing for gaps beyond 2^32 µs. */
+#define PPS_CAP_TOL_US    50000LL   /* ±50 ms validity window around k s */
+#define PPS_CAP_MAX_GAP_S 60        /* longest dropout still measured exactly */
+#define PPS_CAP_GLITCH_US 500000LL  /* sub-half-second delta = glitch, keep frame */
+#define PPS_CAP_TRUST_US  250000LL  /* wall-vs-chain cross-check bound (¼ wrap) */
+
+/* ISR-private capture frame (single writer: the ISR). */
+static uint32_t s_cap_prev;         /* cap_value of the last VALID edge */
+static uint8_t  s_cap_have_prev;    /* 0 until the first valid edge */
+static int64_t  s_edge_est_us;      /* edge time chain, esp_timer space */
+static atomic_int_fast32_t s_cap_distrust;   /* re-anchor events (pump logs) */
+
 static bool IRAM_ATTR pps_cap_isr(mcpwm_cap_channel_handle_t ch,
                                    const mcpwm_capture_event_data_t *edata,
                                    void *arg)
 {
-    /* cap_value ticks at 1MHz == us; keep the last phase offset for the
-     * drift estimator. The discipline itself runs on the esp_timer
-     * timestamp of the edge (cap_value's timer origin is unrelated to
-     * esp_timer, so phase is measured in esp_timer space). */
-    atomic_store(&s_last_edge_us, esp_timer_get_time());
-    /* esp_timer phase of the edge. The capture counter's origin is
-     * unrelated to esp_timer, so the old cap_value % 1e6 was a value
-     * in a meaningless time frame (nothing consumed it; keep the
-     * statusbar accessor honest). */
-    atomic_store(&s_last_offset_us, esp_timer_get_time() % 1000000LL);
+    (void)ch; (void)arg;
+    const uint32_t cap = edata->cap_value;          /* latched AT the edge */
+    const int64_t wall_us = esp_timer_get_time();   /* edge + ISR latency */
+
+    if (s_cap_have_prev) {
+        /* wrap-safe delta: plain u32 subtraction is mod 2^32; valid
+         * gaps are < 60 s, far inside the 71.6 min wrap period. */
+        const int64_t delta_us = (int64_t)(uint32_t)(cap - s_cap_prev);
+        int gap_s = 0;
+        for (int k = 1; k <= PPS_CAP_MAX_GAP_S; k++) {
+            const int64_t center = (int64_t)k * 1000000LL;
+            if (delta_us >= center - PPS_CAP_TOL_US &&
+                delta_us <= center + PPS_CAP_TOL_US) {
+                gap_s = k;
+                break;
+            }
+        }
+        if (gap_s == 0) {
+            /* Not a whole-second multiple of the last VALID edge.
+             * Sub-half-second deltas are mid-stream glitches: drop
+             * this sample, KEEP the frame — the next real edge still
+             * measures a whole second from the last valid one.
+             * Anything longer is a dropout we cannot measure exactly
+             * (or the anchor itself was a glitch, or the u32 counter
+             * wrapped ambiguously): drop the frame; the next edge
+             * re-anchors. */
+            if (delta_us >= PPS_CAP_GLITCH_US) {
+                s_cap_have_prev = 0;
+            }
+            return false;   /* rejected: no count, no phase update */
+        }
+        s_cap_prev = cap;
+        s_edge_est_us += delta_us;   /* hardware-latched chain step */
+        /* Coarse cross-check vs wall time: ISR latency plus cap/esp
+         * clock skew stay orders below this bound in a sane system;
+         * a breach means the deltas are wildly inconsistent with
+         * esp_timer — distrust the capture clock and fall back to the
+         * legacy ISR timestamp for this edge. */
+        if (wall_us - s_edge_est_us > PPS_CAP_TRUST_US ||
+            s_edge_est_us - wall_us > PPS_CAP_TRUST_US) {
+            s_edge_est_us = wall_us;
+            atomic_fetch_add(&s_cap_distrust, 1);
+        }
+    } else {
+        /* First edge after boot / frame drop: anchor the chain's
+         * origin coarsely (a one-time latency error; every later edge
+         * is pure cap-delta math). */
+        s_cap_have_prev = 1;
+        s_cap_prev = cap;
+        s_edge_est_us = wall_us;
+    }
+    /* Commit the edge: the pump pairs this with the boundary it just
+     * crossed — (edge_est - boundary) mod 1 s is the fractional part
+     * of the accumulated cap deltas, i.e. the hardware-latched phase. */
+    atomic_store(&s_last_edge_us, s_edge_est_us);
+    atomic_store(&s_last_offset_us, s_edge_est_us % 1000000LL);
     atomic_fetch_add(&s_pps_count, 1);
     atomic_store(&s_pps_seen, 1);
     return false;   // no wake from ISR; the pump polls
@@ -183,6 +276,17 @@ static void second_pump_task(void *arg)
     while (1) {
         int64_t now_us = esp_timer_get_time();
         int64_t next_boundary_us = prev_boundary_us + 1000000LL;
+
+        /* Surface capture-clock distrust events here (never from the
+         * ISR): each one means an edge fell back to the legacy
+         * esp_timer timestamp — worth a log line in the field. */
+        static int32_t s_logged_distrust;
+        int32_t distrust = (int32_t)atomic_load(&s_cap_distrust);
+        if (distrust != s_logged_distrust) {
+            s_logged_distrust = distrust;
+            ESP_LOGW(TAG, "cap deltas vs esp_timer inconsistent: re-anchored (total %ld)",
+                     (long)distrust);
+        }
 
         /* Epoch was set (first fix / resync): adopt the re-phased
          * boundary exactly once — step, not slew (absolute steps are
@@ -322,9 +426,14 @@ esp_err_t pps_time_init(void)
 }
 
 /* Sim-build hook: the fake GPS task calls this once per second; it
- * mirrors what the MCPWM ISR records on real hardware. */
+ * mirrors what the MCPWM ISR records on real hardware — except the
+ * timestamp: sim edges are BORN in esp_timer space (the virtual clock
+ * drives them), so there is no ISR latency to cancel and no cap-delta
+ * chain to maintain. Invalidate any capture frame so a stray hardware
+ * capture re-anchors instead of mixing frames. */
 void pps_sim_mark_edge(void)
 {
+    s_cap_have_prev = 0;
     atomic_store(&s_pps_seen, 1);
     atomic_fetch_add(&s_pps_count, 1);
     atomic_store(&s_last_edge_us, esp_timer_get_time());

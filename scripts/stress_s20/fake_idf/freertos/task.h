@@ -35,6 +35,14 @@ void vTaskDelay(TickType_t ticks);
  * blocking points (vTaskDelay/clock_time_wait_second calls). */
 int stress_run_task(const char *name, int ticks);
 
+/* S50: pps_time.c (compiled on host by pps_cap_test) also references
+ * the task-notify API (the pump wakes tick waiters; wait_second
+ * registers). Declarations only — the pps host test provides the
+ * no-op bodies (the pump task is recorded, never run, there). */
+void xTaskNotifyGive(TaskHandle_t t);
+uint32_t ulTaskNotifyTake(BaseType_t clear_on_exit, TickType_t ticks);
+TaskHandle_t xTaskGetCurrentTaskHandle(void);
+
 #ifdef __cplusplus
 }
 #endif

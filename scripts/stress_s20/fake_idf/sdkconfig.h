@@ -16,6 +16,10 @@
 /* v5.2 setup channel ON (settings panel pairing row) — as the UI
  * visual harness builds it. */
 #define CONFIG_CLOCK_SETUP_CHANNEL 1
+/* S50: pps_time.c's pump reads the tick lead (P4 sdkconfig default is
+ * 15 ms; C61 is 0). The pps host test never runs the pump — the
+ * symbol only needs to exist for main/pps_time.c to compile. */
+#define CONFIG_CLOCK_1PPS_TICK_LEAD_MS 15
 
 /* S24 host-build note: main/alarm_engine.c (43252af) calls
  * ring_date_of() at :186/:214 before its static definition at :353.
