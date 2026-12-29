@@ -188,6 +188,7 @@ void fs_mutex_give(fs_mutex_t *m) { pthread_mutex_unlock(&m->m); }
 /* ---- deterministic rand -------------------------------------------------- */
 static uint32_t g_seed = 0xC0FFEE;
 uint32_t fs_rand(void) { fs_lock(); g_seed ^= g_seed << 13; g_seed ^= g_seed >> 17; g_seed ^= g_seed << 5; uint32_t r = g_seed; fs_unlock(); return r; }
+void fs_rand_seed(uint32_t seed) { fs_lock(); g_seed = seed; fs_unlock(); }
 uint32_t esp_random(void) { return fs_rand(); }
 void esp_fill_random(void *buf, size_t len) { for (size_t i = 0; i < len; i++) ((uint8_t *)buf)[i] = (uint8_t)fs_rand(); }
 

@@ -29,6 +29,13 @@ void fs_mutex_take(fs_mutex_t *m);
 void fs_mutex_give(fs_mutex_t *m);
 /* deterministic rand (jitter windows, not values, are asserted) */
 uint32_t fs_rand(void);
+/* reseed the deterministic rand with real entropy: the LIVE e2e
+ * harness (scripts/live_e2e) uses fs_rand for GCM nonces and WS
+ * frame masks — the fixed 0xC0FFEE seed would repeat nonces under
+ * the same key on every run. Pure shim convenience; the virtual-
+ * time selftests keep the fixed seed (their reproducibility
+ * depends on it). */
+void fs_rand_seed(uint32_t seed);
 /* poll hooks run inside fs_pump between virtual advances */
 void fs_poll_hook(void (*fn)(void *));
 /* in-memory NVS */

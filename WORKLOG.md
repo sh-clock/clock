@@ -123,6 +123,18 @@ single core RISC-V + WiFi/BLE. Chip revision min 0x0014 (v6.1.1 Kconfig).
 
 YYYY-MM-DD HH:MM — event — author
 
+## Session log 2026-12-29 (wave 4, agent I) — LIVE E2E: C61 protocol stack vs production worker
+
+### DONE (all live, against https://api.sh-clock.workers.dev, proto v5.1)
+- scripts/live_e2e/ — NEW host harness: the REAL main/ sources (ws_frame.c, ws_client.c, crypto_engine.c, bus_proto.c, net_rows.c, net_client.c single-TU like net_selftest) compiled against the ws_selftest fake_idf core + NEW live transport shims: real TLS (OpenSSL, SNI + hostname verify + system CAs) with a real RFC 6455 websocket client (masked client frames, fragmentation, ping/pong, Sec-WebSocket-Accept verified) and a real HTTPS client. NO product source changed; the only shared-shim change is an additive `fs_rand_seed()` (real entropy for live nonces — the fixed 0xC0FFEE seed would repeat GCM nonces across runs under the same key).
+- Credentials: §8.6 invite + test password read at RUNTIME from the owner's download dir / env (nothing secret committed; harness dir grepped clean). Keys derived the phone way in C (argon2id via system libargon2 -> GCM unwrap AAD "boot" -> HKDF subkeys), AUTH_UI cross-checked against invite.auth_ui, then installed through the PRODUCT entry point crypto_engine_setup_install (the §8.5 path) — engine derives its own subkeys via the PSA shim.
+- Scenario verified LIVE, 45/45 checks PASS, plain + ASan/UBSan, zero sanitizer findings: no-auth /version silent 404; /config via product net_get (AUTH_CLOCK class, ep=1, kdf+salt match invite, CONFIG_VER on the bus); UI-class PUT (harness GCM, §6 AAD, AUTH_UI bearer); product sync_rows manifest walk -> GET -> crypto_engine_row_decrypt -> ROWS_BATCH decoded by the product bus_proto codec, payload match; §9a R1 bandwidth skip on the second sync (no re-GET, cache re-emit); product ws_client over real wss (Authorization bearer, engine class) vs a Node UI counterparty running the deployed client repo's crypto: engine status + ring frames decrypt under K_c2u JS-side, ring occ engine-HMAC == JS deriveOcc, ui status(away) -> PRESENCE(0) bus relay, ui exit_proof -> validated (occ + outstanding) -> EXIT_PROOF_SEALED, stale-ts frame rejected (DO window first, engine's own §10 window proven directly with ws_frame_build + ws_replay_ok); UI-class DELETE + idempotent re-DELETE + engine GET -> silent 404.
+- Server behavior learned (not a bug, §9 semantics): DELETE leaves a per-id tombstone VER FLOOR — a later PUT at the same ver is a silent rebase that STAYS deleted ("deleted":true in the response). The harness therefore uses a unique row id per run (LIVE_E2E_ALM passed to the Node side).
+- Product bugs found: NONE. One harness-side red herring during bring-up: CF rejects SNI-less TLS handshakes (alert 40) — fixed by SSL_set_tlsext_host_name alongside SSL_set1_host in the shims.
+- Regressions after the shim change: ws_selftest PASSED (engine + P4 hop, plain + ASan/UBSan), net_selftest 116/116 PASSED.
+- Note: worked in a private clone (repos/clock-live) — a sibling agent was concurrently in repos/clock on branch dsi-timing-alt; no file mixing occurred (their modified files were main/Kconfig.projbuild, main/gt911_touch.c, main/include/gt911.h, main/private/display_p4.inc — untouched here).
+
+
 ## Session log 2026-12-11 (build session 1)
 
 ### DONE (verified by real compiles with the official ESP-IDF v6.1.1 toolchain)
