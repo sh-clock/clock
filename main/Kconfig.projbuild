@@ -100,6 +100,40 @@ menu "Clock configuration"
     endchoice
     endif
 
+    choice CLOCK_DSI_TIMING
+        prompt "DSI panel timing profile (Waveshare 4.3-DSI-TOUCH-A)"
+        default CLOCK_DSI_TIMING_PORTRAIT_FAST
+        help
+            Which MIPI-DPI video timing the P4 app drives the ST7701S
+            panel with (main/private/display_p4.inc).
+
+            portrait_fast (default) is the hand-rolled 480x800 portrait
+            bring-up timing this repo has always shipped: 2 lanes @
+            480 Mbps, DPI clock 24 MHz, all porches 8, ~57.8 Hz; LVGL
+            is created at the native 480x800 scan and rotated 90 deg to
+            the 800x480 app canvas.
+
+            landscape_doc switches to the panel's DOCUMENTED native
+            timing from the Raspberry Pi overlay
+            vc4-kms-dsi-waveshare-800x480-overlay.dts: 800x480
+            landscape scan, hfp 59 / hsync 2 / hbp 45, vfp 7 / vsync 2
+            / vbp 22, 27.778 MHz pixel clock = exactly 60.0 Hz, 2 lanes
+            @ 500 Mbps (esp_lcd_st7701's 2-lane default), no LVGL
+            rotation (the app canvas is the native scan).
+
+            Select landscape_doc if the default build shows DSI sync
+            artifacts on hardware (white screen / rolling image / blank
+            with backlight on); the GT911 touch transform follows this
+            choice automatically (gt911_touch.c), so touch keeps
+            matching the driven orientation. The app always sees the
+            same 800x480 logical canvas either way.
+
+        config CLOCK_DSI_TIMING_PORTRAIT_FAST
+            bool "portrait_fast (480x800 scan, 24 MHz, bring-up default)"
+        config CLOCK_DSI_TIMING_LANDSCAPE_DOC
+            bool "landscape_doc (documented 800x480 scan, 60 Hz)"
+    endchoice
+
     config CLOCK_SETUP_CHANNEL
         bool "§8.5 setup channel (bootstrap pairing + QR + SAS)"
         default y

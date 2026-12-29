@@ -15,9 +15,13 @@
  *   - the host ACKs a read by writing 0 back to 0x814E
  *   - I2C addr 0x5D (INT low at reset) or 0x14 (INT high)
  *
- * The raw points are in NATIVE portrait space (max ~480 x ~800); the
- * transform to the 800x480 landscape logical canvas is documented in
- * gt911.h and implemented once in gt911_touch_map().
+ * The raw points are in NATIVE scan space (max ~480 x ~800 portrait;
+ * with the landscape_doc timing profile, CONFIG_CLOCK_DSI_TIMING_
+ * LANDSCAPE_DOC, the panel is driven in its native 800x480 landscape
+ * scan instead and the raw space is ~800 x ~480). The transform to
+ * the 800x480 landscape logical canvas is documented in gt911.h and
+ * implemented once in gt911_touch_map() — it follows the same
+ * CLOCK_DSI_TIMING choice as the display timing in display_p4.inc.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -57,6 +61,14 @@ static int64_t s_err_log_us;
 void gt911_touch_map(int32_t raw_x, int32_t raw_y,
                      int32_t *logical_x, int32_t *logical_y)
 {
+#if CONFIG_CLOCK_DSI_TIMING_LANDSCAPE_DOC
+    /* landscape_doc: the panel is driven in its NATIVE 800x480
+     * landscape scan with NO LVGL rotation (display_p4.inc), so the
+     * logical canvas IS the native scan and raw points map 1:1
+     * (derivation + RPi-overlay evidence in gt911.h). */
+    int32_t lx = raw_x;
+    int32_t ly = raw_y;
+#else
     /* Native portrait (raw_x in 0..479, raw_y in 0..799) -> logical
      * landscape. Derived in gt911.h from the display rotation
      * (LVGL ROTATION_90 == swap_xy+mirror_y intent in display_p4.inc):
@@ -65,6 +77,7 @@ void gt911_touch_map(int32_t raw_x, int32_t raw_y,
      * (X,Y) gives y = X and x = 799 - Y: */
     int32_t lx = (GT911_LOGICAL_W - 1) - raw_y;
     int32_t ly = raw_x;
+#endif
     if (lx < 0) { lx = 0; }
     if (lx > GT911_LOGICAL_W - 1) { lx = GT911_LOGICAL_W - 1; }
     if (ly < 0) { ly = 0; }
@@ -289,12 +302,21 @@ static bool gt911_self_check(void)
         {0, 0}, {GT911_NATIVE_W - 1, 0}, {0, GT911_NATIVE_H - 1},
         {GT911_NATIVE_W - 1, GT911_NATIVE_H - 1},
     };
+#if CONFIG_CLOCK_DSI_TIMING_LANDSCAPE_DOC
+    /* landscape_doc: identity — every native corner maps onto itself
+     * (native scan == logical canvas; derivation in gt911.h). */
+    static const int32_t want[4][2] = {
+        {0, 0}, {GT911_LOGICAL_W - 1, 0}, {0, GT911_LOGICAL_H - 1},
+        {GT911_LOGICAL_W - 1, GT911_LOGICAL_H - 1},
+    };
+#else
     /* map: lx = (W-1)-raw_y, ly = raw_x — want-table must MATCH the map
      * (the old one contradicted it; init always failed on hw). */
     static const int32_t want[4][2] = {
         {GT911_LOGICAL_W - 1, 0}, {GT911_LOGICAL_W - 1, GT911_LOGICAL_H - 1},
         {0, 0}, {0, GT911_LOGICAL_H - 1},
     };
+#endif
     for (int i = 0; i < 4; i++) {
         int32_t lx, ly;
         gt911_touch_map(nat[i][0], nat[i][1], &lx, &ly);
@@ -383,10 +405,16 @@ esp_err_t gt911_init(void *bus)
 void gt911_touch_map(int32_t raw_x, int32_t raw_y,
                      int32_t *logical_x, int32_t *logical_y)
 {
-    /* Same transform as the hw branch (see above) — ONE mapping is
-     * shared by hw indev, sim indev and host tests. */
+    /* Same transform as the hw branch (see above) — ONE mapping per
+     * CLOCK_DSI_TIMING profile is shared by hw indev, sim indev and
+     * host tests. */
+#if CONFIG_CLOCK_DSI_TIMING_LANDSCAPE_DOC
+    int32_t lx = raw_x;
+    int32_t ly = raw_y;
+#else
     int32_t lx = (GT911_LOGICAL_W - 1) - raw_y;
     int32_t ly = raw_x;
+#endif
     if (lx < 0) { lx = 0; }
     if (lx > GT911_LOGICAL_W - 1) { lx = GT911_LOGICAL_W - 1; }
     if (ly < 0) { ly = 0; }

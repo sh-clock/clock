@@ -49,6 +49,24 @@
  * native(479,799)->logical(0,479) — a mismatch aborts init so a
  * mis-mapping can never ship silently.
  *
+ * LANDSCAPE_DOC VARIANT (CONFIG_CLOCK_DSI_TIMING_LANDSCAPE_DOC, see
+ * display_p4.inc): the documented Waveshare timing drives the panel
+ * in its native LANDSCAPE 800x480 scan with NO LVGL rotation — the
+ * display_p4.inc path creates the LVGL display directly at 800x480,
+ * rotation 0. The logical canvas IS the native scan, and the GT911
+ * raw points are already in that space (Raspberry Pi evidence: the
+ * vc4-kms-dsi-waveshare-800x480 overlay drives exactly this timing
+ * and its touch works 1:1 in the panel's native orientation) — so
+ * the mapping is the IDENTITY:
+ *
+ *   logical_x = raw_x        (0..799, clamped)
+ *   logical_y = raw_y        (0..479, clamped)
+ *
+ * and the runtime self-check pairs every native corner 1:1
+ * (native(0,0)->logical(0,0) ... native(799,479)->logical(799,479)).
+ * The two variants share ONE mapping per build (the same transform is
+ * compiled into the hw poll path and the sim path of gt911_touch.c).
+ *
  * SPDX-License-Identifier: GPL-3.0
  */
 
@@ -82,8 +100,13 @@ extern "C" {
 /* Raw -> logical transform constants (see the derivation above). */
 #define GT911_LOGICAL_W         800     /* landscape app canvas */
 #define GT911_LOGICAL_H         480
+#if CONFIG_CLOCK_DSI_TIMING_LANDSCAPE_DOC
+#define GT911_NATIVE_W          800     /* native landscape glass scan */
+#define GT911_NATIVE_H          480
+#else
 #define GT911_NATIVE_W          480     /* portrait glass scan */
 #define GT911_NATIVE_H          800
+#endif
 
 /* One touch sample in LOGICAL coordinates (what the indev consumes). */
 typedef struct {

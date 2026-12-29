@@ -1,7 +1,6 @@
 /*
  * display_p4.inc — real ST7701S 4.3" DSI panel bring-up (Waveshare
- * 4.3inch-DSI-Touch-A: 480x800 RGB888 portrait-native scan, 2 data lanes,
- * GT911 touch on
+ * 4.3inch-DSI-Touch-A: RGB888, 2 data lanes, GT911 touch on
  * I2C through the FPC). Included from display.c only on the real-hw
  * P4 build (not the sim path).
  *
@@ -11,10 +10,60 @@
  *   io:   esp_lcd_dbi_io_config_t {virtual_channel, lcd_cmd_bits,
  *          lcd_param_bits}
  *   dpi:  esp_lcd_dpi_panel_config_t {virtual_channel, dpi_clk_src,
- *          dpi_clock_freq_mhz, in/out_color_format, num_fbs,
- *          video_burst_type, video_timing, flags}
+ *          dpi_clock_freq_mhz (FLOAT in v6.1.1 — fractional MHz ok),
+ *          in/out_color_format, num_fbs, video_burst_type,
+ *          video_timing, flags}
  *   st7701: vendor_config->mipi_config {dsi_bus, dpi_config}, flags.
  *          use_mipi_interface = 1
+ *   (Component verified: it takes the panel geometry ENTIRELY from the
+ *   caller's dpi_config — its default init table has no
+ *   resolution-specific commands, and ST7701_PANEL_BUS_DSI_2CH_CONFIG()
+ *   defaults to 2 lanes @ 500 Mbps. So any h/v size + porch shape is
+ *   expressible; no portrait assumption in the component.)
+ *
+ * TIMING PROFILES — compile-time choice CLOCK_DSI_TIMING (Kconfig,
+ * menu "Clock configuration"):
+ *
+ *   portrait_fast (DEFAULT) — 480x800 PORTRAIT scan, 2 lanes @
+ *     480 Mbps, DPI clock 24 MHz, all porches 8,
+ *     NON_BURST_WITH_SYNC_EVENTS => 504*824 total = ~57.8 Hz. This is
+ *     the hand-rolled bring-up timing this repo has always shipped;
+ *     the ST7701S is porch-tolerant so it is expected to sync, but it
+ *     is NOT the panel's characterized timing. LVGL is created at the
+ *     native 480x800 scan and rotated 90 deg (lv_display_set_rotation)
+ *     to the 800x480 landscape app canvas; the GT911 transform
+ *     (gt911.h) is derived from that rotation.
+ *
+ *   landscape_doc — the panel's DOCUMENTED native timing, from the
+ *     Raspberry Pi overlay vc4-kms-dsi-waveshare-800x480-overlay.dts:
+ *     https://github.com/raspberrypi/linux/blob/rpi-6.6.y/arch/arm/
+ *     boot/dts/overlays/vc4-kms-dsi-waveshare-800x480-overlay.dts
+ *     (verified in-tree: clock-frequency 27777000, hactive 800,
+ *     hfront-porch 59, hsync-len 2, hback-porch 45, vactive 480,
+ *     vfront-porch 7, vsync-len 2, vback-porch 22, RGB888,
+ *     MODE_VIDEO). We request 27.778 MHz (float) so the refresh is
+ *     906*511 total @ exactly 60.0 Hz; 2 lanes @ 500 Mbps (the
+ *     component's 2-lane default; payload need is only 24 bpp *
+ *     27.778 MHz / 2 lanes = 333 Mbps). NO LVGL rotation: the app
+ *     canvas is the native 800x480 scan directly, and the GT911
+ *     transform becomes the identity (see gt911.h).
+ *
+ *   BRING-UP PROCEDURE (hardware fallback): if the DEFAULT build shows
+ *   DSI sync artifacts on the panel (white screen, rolling/shifted
+ *   image, or blank with backlight on), switch to the characterized
+ *   timing and reflash:
+ *     1. idf.py menuconfig
+ *          -> "Clock configuration"
+ *          -> "DSI panel timing profile (Waveshare 4.3-DSI-TOUCH-A)"
+ *          -> "landscape_doc (documented 800x480 scan, 60 Hz)"
+ *        (or append CONFIG_CLOCK_DSI_TIMING_LANDSCAPE_DOC=y to
+ *        sdkconfig.p4)
+ *     2. idf.py -B build-esp32p4-p4 -DSDKCONFIG=sdkconfig.p4 \
+ *          -DSDKCONFIG_DEFAULTS="sdkconfig.p4;sdkconfig.sim" build
+ *     3. idf.py -B build-esp32p4-p4 -p <PORT> flash monitor
+ *   The GT911 touch transform follows the same Kconfig choice
+ *   automatically (gt911_touch.c) — no other file differs between the
+ *   two profiles; the app always sees the same 800x480 logical canvas.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -25,11 +74,23 @@
 #include <esp_lvgl_port.h>
 #include "sensor_hal.h"
 
+/* Lane count is 2 in BOTH timing profiles (see the TIMING PROFILES
+ * block at the top of this file). */
+#define P4_LCD_MIPI_LANE_NUM 2
+
+#if CONFIG_CLOCK_DSI_TIMING_LANDSCAPE_DOC
+/* landscape_doc: documented Waveshare 800x480 landscape scan @ 60 Hz. */
+#define P4_LCD_H_RES 800
+#define P4_LCD_V_RES 480
+#define P4_LCD_LANE_BIT_RATE_MBPS 500
+#define P4_LCD_DPI_CLK_MBPS 27.778f
+#else
+/* portrait_fast (default): hand-rolled 480x800 portrait scan. */
 #define P4_LCD_H_RES 480
 #define P4_LCD_V_RES 800
-#define P4_LCD_MIPI_LANE_NUM 2
 #define P4_LCD_LANE_BIT_RATE_MBPS 480
 #define P4_LCD_DPI_CLK_MBPS 24
+#endif
 
 static esp_lcd_panel_handle_t s_p4_panel;
 static bool s_p4_inited;
@@ -60,8 +121,38 @@ esp_err_t display_p4_init(void)
         return err;
     }
 
-    /* DPI timing: 480x800 panel (ST7701S datasheet typical for 4.3"
-     * portrait panels; porch values are conservative panel-safe). */
+#if CONFIG_CLOCK_DSI_TIMING_LANDSCAPE_DOC
+    /* DPI timing (landscape_doc): the DOCUMENTED Waveshare timing
+     * (RPi overlay vc4-kms-dsi-waveshare-800x480-overlay.dts — see
+     * the TIMING PROFILES block at the top of this file): 800x480
+     * landscape scan, hfp 59 / hsync 2 / hbp 45, vfp 7 / vsync 2 /
+     * vbp 22, pixel clock 27.778 MHz (the overlay says 27777000 Hz =
+     * 59.999 Hz; 27.778 MHz gives exactly 60.000 Hz) =>
+     * 906*511 total, 60.0 Hz. */
+    static const esp_lcd_dpi_panel_config_t dpi = {
+        .virtual_channel = 0,
+        .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_PLL_F240M,
+        .dpi_clock_freq_mhz = P4_LCD_DPI_CLK_MBPS,
+        .in_color_format = LCD_COLOR_FMT_RGB888,
+        .out_color_format = LCD_COLOR_FMT_RGB888,
+        .num_fbs = 1,
+        .video_burst_type = MIPI_DSI_VIDEO_NON_BURST_WITH_SYNC_EVENTS,
+        .video_timing = {
+            .h_size = P4_LCD_H_RES,
+            .v_size = P4_LCD_V_RES,
+            .hsync_pulse_width = 2,
+            .hsync_back_porch = 45,
+            .hsync_front_porch = 59,
+            .vsync_pulse_width = 2,
+            .vsync_back_porch = 22,
+            .vsync_front_porch = 7,
+        },
+        .flags = { .disable_lp = 0, .disable_frame_ack = 0 },
+    };
+#else
+    /* DPI timing (portrait_fast, default): 480x800 panel (ST7701S
+     * datasheet typical for 4.3" portrait panels; porch values are
+     * conservative panel-safe). */
     static const esp_lcd_dpi_panel_config_t dpi = {
         .virtual_channel = 0,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_PLL_F240M,
@@ -82,6 +173,7 @@ esp_err_t display_p4_init(void)
         },
         .flags = { .disable_lp = 0, .disable_frame_ack = 0 },
     };
+#endif
     static st7701_vendor_config_t vendor = { 0 };
     vendor.mipi_config.dsi_bus = bus;
     vendor.mipi_config.dpi_config = &dpi;
@@ -155,14 +247,21 @@ esp_err_t display_p4_init(void)
         .buffer_size = 0,          // 0: use internal DPI framebuffer
         .double_buffer = false,
         .trans_size = 0,
-        .hres = P4_LCD_H_RES,   /* panel native scan (portrait) */
+        .hres = P4_LCD_H_RES,   /* panel native scan */
         .vres = P4_LCD_V_RES,
         .monochrome = false,
+#if CONFIG_CLOCK_DSI_TIMING_LANDSCAPE_DOC
+        /* landscape_doc: the native scan IS the 800x480 landscape app
+         * canvas — no rotation flags, and NO lv_display_set_rotation
+         * below (the display stays at rotation 0). */
+        .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = false },
+#else
         /* Clock is mounted HORIZONTALLY on a portrait-native panel:
          * swap_xy + mirror_y => logical 800x480 landscape canvas.
          * This is the reference the GT911 touch coordinate transform
          * is derived from (gt911.h) — keep the two in sync. */
         .rotation = { .swap_xy = true, .mirror_x = false, .mirror_y = true },
+#endif
         .rounder_cb = NULL,
         .color_format = LV_COLOR_FORMAT_RGB888,
         .flags = {
@@ -181,7 +280,8 @@ esp_err_t display_p4_init(void)
     if (!d) {
         return ESP_FAIL;
     }
-    /* Actually apply the rotation: with flags.sw_rotate=1 the
+#if !CONFIG_CLOCK_DSI_TIMING_LANDSCAPE_DOC
+    /* Actually apply the rotation (portrait_fast only): with flags.sw_rotate=1 the
      * swap_xy/mirror_y flags in disp_cfg.rotation are NOT consumed by
      * esp_lvgl_port (verified against 2.9.3: lvgl_port_disp_rotation_
      * update returns early for sw_rotate and nothing calls
@@ -194,12 +294,16 @@ esp_err_t display_p4_init(void)
     display_lock();
     lv_display_set_rotation(d, LV_DISPLAY_ROTATION_90);
     display_unlock();
+#endif
     s_p4_inited = true;
 
     /* GT911 touch: same FPC, shared I2C0 bus (built by sensors_hw_init,
      * which runs before display_init in boot()). Touch coordinates are
-     * transformed from the panel's native portrait space to the logical
-     * landscape canvas inside gt911_touch.c (derivation in gt911.h).
+     * transformed from the panel's NATIVE scan space to the logical
+     * canvas inside gt911_touch.c (derivation in gt911.h): a 90-deg
+     * portrait->landscape rotation in portrait_fast, the identity in
+     * landscape_doc — the transform follows the same CLOCK_DSI_TIMING
+     * choice as the display timing.
      * Non-fatal: a missing touch controller must not kill the clock. */
     extern i2c_master_bus_handle_t sensors_i2c_bus(void);
     extern esp_err_t gt911_init(void *bus);
