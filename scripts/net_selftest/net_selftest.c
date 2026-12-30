@@ -1961,11 +1961,29 @@ int main(void)
         manifest_build(0);
         (void)run_sync_working_set();
         wire_drain(-1);
+        check(alarm_count() == 2,
+              "T25 one missed delivery KEEPS the alarm (S51 two-miss "
+              "rule: absence of delivery != proven absent)");
+        {
+            clock_alarm_t a = {0};
+            check(alarm_find_label("Evicted", &a) && a.last_fired_date[0],
+                  "T25 last_fired bookkeeping survives the miss "
+                  "(§9a R2 — pinned per the S51 audit test-gap list)");
+        }
+        rows_reset();
+        row_add("alm:88888888-0000-4000-8000-000000000002", 1, 1,
+                "{\"kind\":\"weekly\",\"days\":127,\"hh\":8,\"mm\":30,"
+                "\"label\":\"Kept\",\"enabled\":true,"
+                "\"require_exit\":false}");
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
         check(alarm_count() == 1 &&
               !alarm_find_label("Evicted", &(clock_alarm_t){0}) &&
               alarm_find_label("Kept", &(clock_alarm_t){0}),
-              "T25 the phone-evicted alarm is swept at the NEXT session "
-              "marker (§9a R2) — it no longer rings forever");
+              "T25 the phone-evicted alarm is swept after TWO "
+              "consecutive missed sessions (§9a R2 + two-miss rule) — "
+              "it no longer rings forever");
     }
 
     /* ============ T26: §9a R1 manifest rollback = ===================== */

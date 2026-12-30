@@ -300,12 +300,23 @@ static bool manifest_row_parse(const char *s, size_t open, size_t close,
             i++;   /* past the closing quote: the value-skip below must
                     * not mistake it for an opening one */
         } else if (strcmp(key, "ver") == 0 && s[i] >= '0' && s[i] <= '9') {
-            uint32_t v = 0;
+            /* strict u32 (S51 audit P2): a manifest ver that overflows
+             * u32 must be REJECTED, not silently wrapped — a wrapped
+             * value could equal the cached ver and pin stale content
+             * forever (same law as extract_u32_field, net_rows.c).
+             * A fractional tail ("ver":1.5) is likewise malformed. */
+            uint64_t v = 0;
             while (i < close && s[i] >= '0' && s[i] <= '9') {
-                v = v * 10u + (uint32_t)(s[i] - '0');
+                v = v * 10u + (uint64_t)(s[i] - '0');
+                if (v > 0xFFFFFFFFull) {
+                    return false;
+                }
                 i++;
             }
-            *ver_out = v;
+            if (i < close && s[i] == '.') {
+                return false;   /* fractional ver: not a u32 */
+            }
+            *ver_out = (uint32_t)v;
             *have_ver = true;
         }
         /* skip this key's value: string / container / number-literal */

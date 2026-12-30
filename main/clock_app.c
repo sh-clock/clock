@@ -383,6 +383,19 @@ void clock_row_cache_todo_merge(const clock_todo_t *todo)
  * keep their NVS last_fired — harmless if the row ever returns. */
 static char s_alm_seen[CLOCK_ALARM_MAX][41];   /* "alm:"+uuid4 == 40+NUL */
 static size_t s_alm_seen_n;
+/* Two-miss rule (S51 audit P1): an alarm id is swept only when it was
+ * NOT delivered in TWO consecutive complete sessions. One missed
+ * delivery — a transient GET failure plus an engine cache miss (row
+ * >1 KiB, pool wrap, or the RAM cache is cold after an engine
+ * reboot) — must never erase a live alarm: absence of DELIVERY is not
+ * proof of absence from the MANIFEST. First miss goes here; the next
+ * marker sweeps only ids that missed again. */
+static char s_alm_missed[CLOCK_ALARM_MAX][41];
+static size_t s_alm_missed_n;
+/* Seen-set overflow (contrived >12-alarm manifest, §11 cap-12):
+ * fail-safe — a session whose live set we could not fully record
+ * must not sweep anything. */
+static bool s_alm_seen_overflow;
 
 /* An alarm row was delivered this session (row_json.c, BEFORE the
  * payload parse — a malformed delivery keeps the previous good cache
@@ -403,6 +416,10 @@ void clock_row_cache_alarm_seen(const char *id)
     if (s_alm_seen_n < CLOCK_ALARM_MAX) {
         strlcpy(s_alm_seen[s_alm_seen_n], id, sizeof(s_alm_seen[0]));
         s_alm_seen_n++;
+    } else {
+        /* live set larger than the seen-set: record that this session
+         * is not fully knowable — the sweep must fail-safe to keep. */
+        s_alm_seen_overflow = true;
     }
     xSemaphoreGive(g_app.row_cache_lock);
 }
@@ -424,27 +441,89 @@ void clock_row_cache_session_begin(void)
 {
     bool swept = false;
     xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
-    size_t w = 0;
-    for (size_t i = 0; i < g_app.row_cache.alarm_count; i++) {
-        bool live = false;
-        for (size_t k = 0; k < s_alm_seen_n; k++) {
-            if (strcmp(s_alm_seen[k], g_app.row_cache.alarms[i].id) == 0) {
-                live = true;
-                break;
+    if (s_alm_seen_overflow) {
+        /* could not record the full live set: sweep NOTHING this
+         * session (fail-safe keep). cal/todo still clear — their
+         * content is re-delivered wholesale every session. */
+        ESP_LOGW(TAG, "alarm live set overflowed the seen-set - "
+                 "sweep deferred (fail-safe keep)");
+    } else {
+        size_t w = 0;
+        size_t missed_w = 0;
+        for (size_t i = 0; i < g_app.row_cache.alarm_count; i++) {
+            const char *id = g_app.row_cache.alarms[i].id;
+            bool live = false;
+            for (size_t k = 0; k < s_alm_seen_n; k++) {
+                if (strcmp(s_alm_seen[k], id) == 0) {
+                    live = true;
+                    break;
+                }
+            }
+            if (live) {
+                g_app.row_cache.alarms[w++] = g_app.row_cache.alarms[i];
+                continue;
+            }
+            /* first miss: carry to the next session (two-miss rule) */
+            bool second_miss = false;
+            for (size_t k = 0; k < s_alm_missed_n; k++) {
+                if (strcmp(s_alm_missed[k], id) == 0) {
+                    second_miss = true;
+                    break;
+                }
+            }
+            if (!second_miss) {
+                if (s_alm_missed_n < CLOCK_ALARM_MAX) {
+                    strlcpy(s_alm_missed[s_alm_missed_n], id,
+                            sizeof(s_alm_missed[0]));
+                    s_alm_missed_n++;
+                }
+                ESP_LOGW(TAG, "alarm %s not delivered this session - "
+                         "kept (two-miss rule; sweep on the next miss)",
+                         id);
+                g_app.row_cache.alarms[w++] = g_app.row_cache.alarms[i];
+            } else {
+                ESP_LOGI(TAG, "alarm %s swept (§9a R2: absent two "
+                         "consecutive sessions)",
+                         id);
             }
         }
-        if (live) {
-            g_app.row_cache.alarms[w++] = g_app.row_cache.alarms[i];
-        } else {
-            ESP_LOGI(TAG, "alarm %s swept (§9a R2: absent from the live set)",
-                     g_app.row_cache.alarms[i].id);
+        /* compact the missed set: keep ONLY ids that missed THIS
+         * session (still cached but not delivered). A delivered id
+         * starts its count over (delivered-then-missed = first miss);
+         * a swept id leaves with its cache entry. */
+        for (size_t k = 0; k < s_alm_missed_n; k++) {
+            bool delivered = false;
+            for (size_t j = 0; j < s_alm_seen_n; j++) {
+                if (strcmp(s_alm_missed[k], s_alm_seen[j]) == 0) {
+                    delivered = true;
+                    break;
+                }
+            }
+            if (delivered) {
+                continue;
+            }
+            bool still = false;
+            for (size_t j = 0; j < w; j++) {
+                if (strcmp(s_alm_missed[k],
+                           g_app.row_cache.alarms[j].id) == 0) {
+                    still = true;
+                    break;
+                }
+            }
+            if (still) {
+                memcpy(s_alm_missed[missed_w], s_alm_missed[k],
+                       sizeof(s_alm_missed[0]));
+                missed_w++;
+            }
+        }
+        s_alm_missed_n = missed_w;
+        if (g_app.row_cache.alarm_count != w) {
+            g_app.row_cache.alarm_count = w;
+            swept = true;
         }
     }
-    if (g_app.row_cache.alarm_count != w) {
-        g_app.row_cache.alarm_count = w;
-        swept = true;
-    }
-    s_alm_seen_n = 0;   /* next session re-establishes the live set */
+    s_alm_seen_n = 0;
+    s_alm_seen_overflow = false;
     g_app.row_cache.cal_bucket_count = 0;
     g_app.row_cache.todo_count = 0;
     xSemaphoreGive(g_app.row_cache_lock);
