@@ -279,6 +279,15 @@ esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len)
     if (!e) {
         return ESP_ERR_NVS_NOT_FOUND;
     }
+    if (out == NULL) {
+        /* real IDF (nvs_api.cpp nvs_get_str_or_blob): a NULL out is a
+         * SIZE PROBE — writes the required size and returns ESP_OK.
+         * The old fake returned ESP_ERR_INVALID_SIZE here, so
+         * clock_row_cache_restore_nvs's two-step read never restored
+         * anything under the harness (S52 T27 models the boot path). */
+        *len = e->len;
+        return ESP_OK;
+    }
     if (*len < e->len) {
         *len = e->len;
         return ESP_ERR_INVALID_SIZE;

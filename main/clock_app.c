@@ -532,6 +532,21 @@ void clock_row_cache_session_begin(void)
     }
 }
 
+/* Host-test reboot seam (same pattern as net_rows_cache_reset /
+ * row_json_floor_reset): a real P4 reboot zeroes this file's §9a
+ * bookkeeping statics (fresh process) while NVS survives; the host
+ * selftest runs one process and must reset them explicitly to model
+ * the boot sequence honestly before clock_row_cache_restore_nvs()
+ * re-seeds the seen-set. NOT called anywhere in production. */
+void clock_row_cache_seen_reset(void)
+{
+    xSemaphoreTake(g_app.row_cache_lock, portMAX_DELAY);
+    s_alm_seen_n = 0;
+    s_alm_missed_n = 0;
+    s_alm_seen_overflow = false;
+    xSemaphoreGive(g_app.row_cache_lock);
+}
+
 void clock_settings_load(clock_settings_t *out)
 {
     xSemaphoreTake(g_app.settings_lock, portMAX_DELAY);
