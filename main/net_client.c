@@ -239,7 +239,7 @@ static size_t json_container_end(const char *s, size_t end, size_t open)
  * key). MANIFEST_NO_ID: no well-formed id (skip the row).
  * MANIFEST_BAD_VER: the id is usable but the ver is malformed — the
  * caller MUST fetch the row and let the strict envelope ver decide
- * (never a miss, S52 F1.2). MANIFEST_OK: *ver_out/*have_ver report
+ * (never a miss, S52 F1.2). MANIFEST_OK: *ver_out and *have_ver report
  * the manifest ver when present (F1/§9a R1: it feeds the
  * skip-if-unchanged check; a row without a ver is simply fetched). */
 typedef enum {
