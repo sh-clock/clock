@@ -2125,6 +2125,53 @@ int main(void)
               "previously over-cap 13th alarm");
     }
 
+    /* ============ T30: S52 compaction (miss->deliver->miss) ======== */
+    {
+        banner("T30 a delivered id restarts its miss count");
+        rows_reset();
+        caches_reset();
+        row_add("alm:66666666-0000-4000-8000-00000000000b", 1, 1,
+                "{\"kind\":\"weekly\",\"days\":127,\"hh\":6,\"mm\":45,"
+                "\"label\":\"Flap\",\"enabled\":true,"
+                "\"require_exit\":false}");
+        row_add("alm:66666666-0000-4000-8000-00000000000c", 1, 1,
+                "{\"kind\":\"weekly\",\"days\":127,\"hh\":9,\"mm\":0,"
+                "\"label\":\"Anchor\",\"enabled\":true,"
+                "\"require_exit\":false}");
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        /* S1: both delivered (marker sees nothing cached yet). S2:
+         * Flap absent (first miss recorded). S3: Flap DELIVERED again
+         * — compaction must drop its missed entry. S4+S5: Flap absent
+         * twice — the count must have RESTARTED: swept only at S5. */
+        s_manifest_len = (size_t)snprintf(s_manifest, sizeof(s_manifest),
+            "{\"rows\":[{\"id\":\"alm:66666666-0000-4000-8000-00000000000c\",\"ver\":1}]}");
+        (void)run_sync_working_set();
+        wire_drain(-1);   /* S2: Flap first miss */
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);   /* S3: Flap re-delivered -> compaction drops the miss */
+        s_manifest_len = (size_t)snprintf(s_manifest, sizeof(s_manifest),
+            "{\"rows\":[{\"id\":\"alm:66666666-0000-4000-8000-00000000000c\",\"ver\":1}]}");
+        (void)run_sync_working_set();
+        wire_drain(-1);   /* S4: Flap miss #1 (restarted) */
+        check(alarm_count() == 2,
+              "T30 after miss->deliver->ONE miss the alarm is KEPT "
+              "(compaction restarted the count — a stale missed entry "
+              "would have swept it here)");
+        (void)run_sync_working_set();
+        wire_drain(-1);   /* S5: marker sees S4's set -> miss #1 kept */
+        check(alarm_count() == 2,
+              "T30 one post-delivery miss KEEPS (count restarted at S5)");
+        (void)run_sync_working_set();
+        wire_drain(-1);   /* S6: marker sees S5's set -> miss #2 swept */
+        check(alarm_count() == 1 &&
+              !alarm_find_label("Flap", &(clock_alarm_t){0}) &&
+              alarm_find_label("Anchor", &(clock_alarm_t){0}),
+              "T30 the alarm sweeps only after TWO misses POST-delivery");
+    }
+
     printf("\n%d checks, %d failures\n", s_checks, s_fails);
     if (s_fails == 0) {
         printf("NET INGEST SELFTEST PASSED\n");
