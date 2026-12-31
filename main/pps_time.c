@@ -425,6 +425,18 @@ esp_err_t pps_time_init(void)
     return ESP_OK;
 }
 
+/* Test/diagnostics seam (same pattern as pps_sim_mark_edge below:
+ * declared extern by the consumer, not in pps_time.h). Number of
+ * capture-distrust events so far — edges whose cap-delta chain
+ * disagreed with wall time by more than PPS_CAP_TRUST_US and fell
+ * back to the legacy esp_timer ISR timestamp. The pump only LOGS
+ * these; the S52 host test asserts the counter itself, because the
+ * pump task never runs there. */
+int32_t pps_cap_distrust_count(void)
+{
+    return (int32_t)atomic_load(&s_cap_distrust);
+}
+
 /* Sim-build hook: the fake GPS task calls this once per second; it
  * mirrors what the MCPWM ISR records on real hardware — except the
  * timestamp: sim edges are BORN in esp_timer space (the virtual clock

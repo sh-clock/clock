@@ -79,6 +79,12 @@ void clock_row_cache_session_begin(void);
  * the payload parse). Feeds the §9a R2 sweep above. */
 void clock_row_cache_alarm_seen(const char *id);
 
+/* Host-test reboot seam: zero the §9a live-set bookkeeping exactly as
+ * a fresh boot does (the file statics die with the process; NVS does
+ * not). The net_selftest uses this to model a P4 reboot before
+ * clock_row_cache_restore_nvs() re-seeds. Never called in production. */
+void clock_row_cache_seen_reset(void);
+
 void clock_settings_load(clock_settings_t *out);
 void clock_settings_store(const clock_settings_t *in);
 

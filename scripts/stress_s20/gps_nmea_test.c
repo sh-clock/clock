@@ -41,8 +41,8 @@ static bool digits_only(const char *s, size_t n)
 }
 /* ---------------------------------------------------------------------- */
 
-static int fails = 0;
-#define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL: %s\n", msg); fails++; } } while (0)
+static int fails = 0, passes = 0;
+#define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL: %s\n", msg); fails++; } else { passes++; } } while (0)
 
 int main(void)
 {
@@ -98,6 +98,7 @@ int main(void)
     long long next = prev + 1000000LL;
     CHECK(next == reset, "adoption anchors next boundary to reset");
 
-    printf(fails ? "FAILURES: %d\n" : "gps_nmea_test: ALL PASS (%d checks)\n", fails ? fails : 0);
+    printf(fails ? "FAILURES: %d\n" : "gps_nmea_test: ALL PASS (%d checks)\n",
+           fails ? fails : passes);   /* S52: was printing 0 */
     return fails ? 1 : 0;
 }

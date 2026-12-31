@@ -101,6 +101,11 @@
  *       pool's dead bytes instead of wrapping it — zero wholesale
  *       resets, the static set survives, the grown row's ver floor
  *       holds (wrap/compact counters asserted as deltas).
+ *   T31 boot pre-seed (S52 audit test-gap, from branch s52-test-gaps):
+ *       after a modeled P4 reboot (statics zeroed, NVS intact) the
+ *       restore pre-seeds the seen-set so the FIRST post-boot marker
+ *       sweeps nothing; the two-miss rule still sweeps on subsequent
+ *       empty sessions and the sweep persists across a second reboot.
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -2282,6 +2287,79 @@ int main(void)
               !alarm_find_label("Flap", &(clock_alarm_t){0}) &&
               alarm_find_label("Anchor", &(clock_alarm_t){0}),
               "T30 the alarm sweeps only after TWO misses POST-delivery");
+    }
+
+    /* ============ T31: boot pre-seed of the alarm live set ========= */
+    {
+        banner("T31 boot pre-seed: first post-boot marker keeps the cache");
+        /* fixture: a session delivering 2 alarms (NVS "cache" blob now
+         * holds them — clock_row_cache_replace saves on every ingest) */
+        rows_reset();
+        caches_reset();
+        s_applied_rows = 0;
+        row_add("alm:bbbbbbbb-0000-4000-8000-000000000001", 1, 1,
+                "{\"kind\":\"weekly\",\"days\":127,\"hh\":6,\"mm\":0,"
+                "\"label\":\"BootA\",\"enabled\":true,"
+                "\"require_exit\":false}");
+        row_add("alm:bbbbbbbb-0000-4000-8000-000000000002", 1, 1,
+                "{\"kind\":\"weekly\",\"days\":127,\"hh\":9,\"mm\":15,"
+                "\"label\":\"BootB\",\"enabled\":true,"
+                "\"require_exit\":false}");
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(alarm_count() == 2, "T31 fixture: 2 alarms cached");
+
+        /* model the P4 REBOOT: the §9a bookkeeping statics die with
+         * the process (clock_row_cache_seen_reset), NVS survives, and
+         * boot runs the SAME restore path app_main calls — which
+         * re-populates the cache AND pre-seeds the seen-set from the
+         * restored rows, so the first post-boot marker cannot sweep
+         * the whole cache before the walk re-establishes the live
+         * set. caches_reset() is deliberately NOT used here: it would
+         * save the emptied cache back to NVS, which a real reboot
+         * (RAM lost, NVS intact) never does. */
+        clock_row_cache_seen_reset();
+        check(clock_row_cache_restore_nvs() == ESP_OK &&
+              alarm_count() == 2,
+              "T31 reboot: the NVS mirror restores the alarm cache");
+
+        /* session 1 delivers NOTHING (empty manifest): with the
+         * pre-seed every restored row counts as seen, so the marker
+         * sweeps NOTHING (without the pre-seed this session would be
+         * the first miss and the NEXT would already sweep). */
+        rows_reset();
+        manifest_build(0);   /* {"rows":[]} */
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(alarm_count() == 2,
+              "T31 first post-boot marker sweeps NOTHING (pre-seed: "
+              "restored rows were seen at boot)");
+
+        /* session 2 still delivers nothing: FIRST miss — keep (S51
+         * two-miss rule; this is the check the pre-seed deletion
+         * fails, because session 1 would already have been the first
+         * miss and this marker the sweeping second). */
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(alarm_count() == 2,
+              "T31 second empty session: first miss KEEPS both (the "
+              "pre-seed made session 1 a seen-session, not a miss)");
+
+        /* session 3: SECOND miss — sweep (the honest S51 semantics;
+         * the pre-seed defers, never prevents, a proven deletion). */
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(alarm_count() == 0,
+              "T31 third empty session: second miss sweeps both");
+
+        /* the sweep was persisted: a second reboot must not resurrect
+         * them (session_begin saves the cache when it sweeps) */
+        clock_row_cache_seen_reset();
+        check(clock_row_cache_restore_nvs() == ESP_OK &&
+              alarm_count() == 0,
+              "T31 swept alarms stay swept across a second reboot "
+              "(sweep persisted to NVS)");
     }
 
     printf("\n%d checks, %d failures\n", s_checks, s_fails);
