@@ -54,6 +54,28 @@ void setup_channel_on_confirm(bool ok);
  * Anything failing auth is dropped silently (T2/L3). */
 void setup_channel_on_sealed(const uint8_t *body, uint16_t len);
 
+/* v5.11 (wave-7 F4), engine: where the K_ota_bus export dance stands.
+ * WAITING = exported, the P4's proof-of-hold ack has not verified yet;
+ * CONFIRMED = ack verified (the P4 demonstrably holds the key);
+ * FAILED = export + the single re-export both went un-acked (or the
+ * ack mismatched) — OTA control frames will not authenticate on the
+ * P4 until the next re-pair; IDLE = no export armed this boot. */
+typedef enum {
+    SETUP_OTA_BUS_IDLE = 0,
+    SETUP_OTA_BUS_WAITING,
+    SETUP_OTA_BUS_CONFIRMED,
+    SETUP_OTA_BUS_FAILED,
+} setup_ota_bus_export_state_t;
+
+setup_ota_bus_export_state_t setup_channel_ota_bus_export_state(void);
+
+/* bus_server RX (BUS_T_OTA_BUS_KEY_ACK, 0x8D): the P4's proof it holds
+ * K_ota_bus — first BUS_OTA_BUS_ACK_LEN bytes of
+ * HMAC-SHA256(K_ota_bus, "ota-bus-ack"). A mismatching or
+ * out-of-window ack is logged and ignored (the ack-timeout re-export
+ * is the recovery path, never the ack itself). Engine personality. */
+void setup_channel_on_ota_bus_ack(const uint8_t *body, uint16_t len);
+
 /* --- P4 / S3 tester personality ----------------------------------------- */
 
 /* bus_client_start: spawn the setup watcher (logs + continues when no
@@ -73,6 +95,14 @@ void setup_channel_on_heartbeat(bool provisioned);
 /* bus_client RX (BUS_T_SAS_SHOW): show the engine's 6 SAS digits on
  * the pairing panel for the user to compare with the CLI's. */
 void setup_channel_on_sas(const char digits[7]);
+
+/* ota_update.c (P4 ota task), v5.11 wave-7 F4: the result of THIS
+ * side's K_ota_bus enroll (NVS "otakey"/"busmac"), reported after the
+ * ack was sent. ok=false surfaces on the pairing panel (state 3) —
+ * the clock is paired but OTA control frames will not authenticate
+ * until a re-pair; a later ok=true restores the paired state. P4
+ * personality. */
+void setup_channel_ota_enroll_result(bool ok);
 
 #ifdef __cplusplus
 }

@@ -552,6 +552,157 @@ static void wifi_store(const char *ssid, const char *pass)
     }
 }
 
+/* --- v5.11 (wave-7 F4): the acked K_ota_bus export ------------------------
+ *
+ * The v5.10 export was fire-and-forget: ota_update_enroll_bus_mac()
+ * returns void, so a lost bus frame or a failed P4 NVS write left
+ * engine=NEW key / P4=OLD (or no) key — a one-sided desync invisible
+ * until the first OTA_AVAIL silently failed to authenticate, and then
+ * only fixable by a full re-pair. The export is now a two-step dance:
+ *
+ *   engine: persist K_ota_bus (NVS) -> BUS_T_OTA_BUS_KEY(32 raw bytes)
+ *   P4    : (ota task, off the bus rx path) enroll to NVS
+ *           "otakey"/"busmac" -> BUS_T_OTA_BUS_KEY_ACK(8) = the first
+ *           8 bytes of HMAC-SHA256(K_ota_bus, "ota-bus-ack") — a proof
+ *           the P4 HOLDS the key, not merely that a frame arrived
+ *   engine: verify the ack against its own stored key; on timeout or
+ *           mismatch, re-export ONCE, then report the desync honestly.
+ *
+ * Contexts: sealed_install arms the dance from the bus rx task (with
+ * s_lock held); the ack lands in the same bus rx task; a small watcher
+ * task owns the timeout + the single re-export. The bus rx task must
+ * NOT block on the ack — it is the thread that would receive it.
+ * s_lock guards every s_kbus access; nobody holds it across a
+ * blocking call (the watcher polls with vTaskDelay between takes), so
+ * there is no deadlock. */
+#define OTA_BUS_ACK_TIMEOUT_MS 2000   /* 20 x 100 ms polls; the P4's
+                                       * enroll+ack is an NVS write away
+                                       * (ms) — 2 s covers a busy ota
+                                       * task with orders of margin */
+
+static struct {
+    uint8_t  key[32];       /* the exported K_ota_bus (RAM copy for the
+                             * re-export; wiped when the dance settles) */
+    uint8_t  expect[8];     /* HMAC(key, "ota-bus-ack")[0..8) — what a
+                             * correct P4 ack must equal */
+    volatile bool armed;    /* dance in flight (armed until settled) */
+    volatile bool acked;    /* a VERIFYING ack was seen */
+    volatile bool failed;   /* both exports went un-acked */
+    volatile uint32_t gen;  /* arm counter: a watcher spawned for an
+                             * earlier dance must neither re-export nor
+                             * settle a newer one (re-pairing inside the
+                             * previous dance's 2 x 2 s window — possible
+                             * in-process, e.g. an NVS-erase + re-pair
+                             * without reboot) */
+} s_kbus;
+
+setup_ota_bus_export_state_t setup_channel_ota_bus_export_state(void)
+{
+    if (s_kbus.acked) {
+        return SETUP_OTA_BUS_CONFIRMED;
+    }
+    if (s_kbus.failed) {
+        return SETUP_OTA_BUS_FAILED;
+    }
+    return s_kbus.armed ? SETUP_OTA_BUS_WAITING : SETUP_OTA_BUS_IDLE;
+}
+
+/* expect[8] = first 8 bytes of HMAC-SHA256(key, "ota-bus-ack") — the
+ * same PSA one-shot idiom as sas_digits(). */
+static bool ota_bus_ack_expect(const uint8_t key[32], uint8_t expect[8])
+{
+    uint8_t msg[11];
+    size_t mlen = bus_ota_bus_ack_mac_msg(msg);
+    uint8_t mac[32] = { 0 };
+    psa_key_attributes_t a = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&a, PSA_KEY_TYPE_HMAC);
+    psa_set_key_usage_flags(&a, PSA_KEY_USAGE_SIGN_MESSAGE);
+    psa_set_key_algorithm(&a, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+    psa_key_id_t id = 0;
+    psa_status_t st = psa_import_key(&a, key, 32, &id);
+    if (st == PSA_SUCCESS) {
+        size_t ml = 0;
+        st = psa_mac_compute(id, PSA_ALG_HMAC(PSA_ALG_SHA_256),
+                             msg, mlen, mac, sizeof(mac), &ml);
+        psa_destroy_key(id);
+    }
+    if (st != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "K_ota_bus ack HMAC failed: %ld", (long)st);
+        return false;
+    }
+    memcpy(expect, mac, 8);
+    return true;
+}
+
+/* Watcher: owns the ack timeout and the single re-export. Spawned per
+ * pairing with its GENERATION as the argument — if a new pairing arms
+ * while an older dance is still waiting (possible in-process: NVS
+ * erase + re-pair without a reboot), the older watcher must neither
+ * re-export the new key nor settle/clobber the new dance's state: it
+ * exits silently as soon as it sees a generation other than its own. */
+static void ota_bus_ack_task(void *arg)
+{
+    const uint32_t my_gen = (uint32_t)(uintptr_t)arg;
+    for (int attempt = 2; attempt >= 1; attempt--) {
+        /* attempt 1 was the inline export from sealed_install; this
+         * loop re-exports only for the retry. */
+        if (attempt == 1) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            uint8_t key[32];
+            memcpy(key, s_kbus.key, 32);
+            bool mine = s_kbus.armed && !s_kbus.acked &&
+                        s_kbus.gen == my_gen;
+            xSemaphoreGive(s_lock);
+            if (mine) {
+                ESP_LOGW(TAG, "K_ota_bus ack timeout — re-exporting once "
+                         "(wave-7 F4)");
+                bus_server_ota_bus_key(key);
+            }
+            memset(key, 0, sizeof(key));
+        }
+        for (int i = 0; i < OTA_BUS_ACK_TIMEOUT_MS / 100; i++) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            bool done = s_kbus.acked || s_kbus.failed ||
+                        s_kbus.gen != my_gen;
+            xSemaphoreGive(s_lock);
+            if (done) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        bool superseded = s_kbus.gen != my_gen;
+        bool ok = s_kbus.acked;
+        bool dead = s_kbus.failed;
+        xSemaphoreGive(s_lock);
+        if (superseded) {
+            vTaskDelete(NULL);   /* the newer watcher owns the dance */
+        }
+        if (ok || dead) {
+            break;
+        }
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_kbus.gen != my_gen) {
+        xSemaphoreGive(s_lock);
+        vTaskDelete(NULL);   /* superseded between the check and here */
+    }
+    if (s_kbus.acked) {
+        ESP_LOGI(TAG, "K_ota_bus enrollment CONFIRMED by the P4's ack "
+                 "(proof-of-hold verified)");
+    } else {
+        s_kbus.failed = true;
+        ESP_LOGE(TAG, "K_ota_bus export un-acked after retry — P4 "
+                 "enrollment NOT proven; OTA control frames will not "
+                 "authenticate until the next re-pair (wave-7 F4)");
+    }
+    s_kbus.armed = false;
+    memset(s_kbus.key, 0, sizeof(s_kbus.key));
+    memset(s_kbus.expect, 0, sizeof(s_kbus.expect));
+    xSemaphoreGive(s_lock);
+    vTaskDelete(NULL);
+}
+
 /* Validate + install a GCM-opened sealed payload. Returns true only
  * when AES1 + AUTH_CLOCK landed in NVS; on ANY failure the caller
  * keeps the session armed (silent drop, no ack — a CLI retries). */
@@ -598,17 +749,20 @@ static bool sealed_install(const char *js, size_t len)
     if (ssid[0]) {
         wifi_store(ssid, pass);
     }
-    /* v5.10 (F4): pairing completion is the ONLY moment the OTA bus
-     * MAC key can be enrolled (the P4 is a §8.5 courier — it can
-     * derive nothing from this session). The ENGINE generates
-     * K_ota_bus, keeps it in its own NVS under the exact key
+    /* v5.10 (F4) / v5.11 (wave-7 F4): pairing completion is the ONLY
+     * moment the OTA bus MAC key can be enrolled (the P4 is a §8.5
+     * courier — it can derive nothing from this session). The ENGINE
+     * generates K_ota_bus, keeps it in its own NVS under the exact key
      * ota_engine.c load_k_ota_bus() reads ("ota_bus" in namespace
      * "clock"), and exports the raw bytes to the P4 over the trusted
      * on-board bus (§18.5) — the one bus-scoped secret the P4 itself
      * needs (OTA handshake integrity, never a content key). Order
-     * matters: persist FIRST, export only what persisted, so a lost
-     * bus frame cannot desync the two stores; re-pairing rotates both
-     * sides wholesale. */
+     * matters: persist FIRST, export only what persisted. Since v5.11
+     * the export is ACKED (see the s_kbus block above): the P4 answers
+     * with a proof-of-hold HMAC once its NVS write committed, and this
+     * side re-exports once on timeout before reporting a desync — a
+     * lost frame or failed P4 write can no longer leave the two stores
+     * silently one-sided until the next re-pair. */
     {
         uint8_t kbus[32];
         esp_fill_random(kbus, sizeof(kbus));
@@ -622,9 +776,38 @@ static bool sealed_install(const char *js, size_t len)
             nvs_close(hk);
         }
         if (ke == ESP_OK) {
+            bool ack_armed = false;
+            if (ota_bus_ack_expect(kbus, s_kbus.expect)) {
+                memcpy(s_kbus.key, kbus, 32);
+                s_kbus.acked = false;
+                s_kbus.failed = false;
+                s_kbus.armed = true;
+                s_kbus.gen++;
+                ack_armed = true;
+            } else {
+                /* HMAC failure: export anyway (the P4 enroll is better
+                 * than nothing) but do not arm a dance that can never
+                 * verify — logged honestly, state stays IDLE. */
+                ESP_LOGW(TAG, "K_ota_bus exported WITHOUT ack verification "
+                         "(ack HMAC unavailable)");
+            }
             bus_server_ota_bus_key(kbus);
             ESP_LOGI(TAG, "K_ota_bus generated + persisted + exported "
-                     "(v5.10 §18.5) — OTA control frames enroll-able");
+                     "(v5.10 §18.5)%s", ack_armed ? " — awaiting P4 ack" : "");
+            if (ack_armed) {
+                /* the watcher owns the 2 s timeout + the single
+                 * re-export; its argument pins THIS dance's generation
+                 * (see ota_bus_ack_task). */
+                if (xTaskCreate(ota_bus_ack_task, "otabusack", 4096,
+                                (void *)(uintptr_t)s_kbus.gen,
+                                4, NULL) != pdPASS) {
+                    s_kbus.armed = false;
+                    s_kbus.failed = true;
+                    memset(s_kbus.key, 0, sizeof(s_kbus.key));
+                    ESP_LOGE(TAG, "K_ota_bus ack watcher alloc failed — "
+                             "enrollment not proven (key was exported)");
+                }
+            }
         } else {
             ESP_LOGE(TAG, "K_ota_bus NVS write failed: %d — NOT exported "
                      "(OTA control frames stay fail-closed)", ke);
@@ -837,6 +1020,34 @@ void setup_channel_on_sealed(const uint8_t *body, uint16_t len)
     xSemaphoreGive(s_lock);
 }
 
+/* bus_server RX (BUS_T_OTA_BUS_KEY_ACK, v5.11 wave-7 F4): the P4's
+ * proof it holds K_ota_bus. Exactly BUS_OTA_BUS_ACK_LEN bytes and a
+ * byte-exact HMAC match count as the enrollment confirmation; a wrong
+ * size or mismatch is logged and DROPPED — the recovery path is the
+ * watcher's timeout re-export, never anything an unverified ack could
+ * trigger (a wrong-key ack means the P4 enrolled an older key: the
+ * re-export overwrites it with the current one). */
+void setup_channel_on_ota_bus_ack(const uint8_t *body, uint16_t len)
+{
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    do {
+        if (!s_kbus.armed || s_kbus.acked || s_kbus.failed) {
+            break;   /* late/duplicate ack after the dance settled */
+        }
+        if (len != BUS_OTA_BUS_ACK_LEN ||
+            memcmp(body, s_kbus.expect, BUS_OTA_BUS_ACK_LEN) != 0) {
+            ESP_LOGW(TAG, "K_ota_bus ack mismatch (len %u) — ignored, "
+                     "retry budget owns the recovery", (unsigned)len);
+            break;
+        }
+        s_kbus.acked = true;
+    } while (0);
+    xSemaphoreGive(s_lock);
+}
+
 #else  /* ==== P4 / S3 tester personality ================================== */
 
 #include "bus_client.h"
@@ -853,10 +1064,19 @@ void setup_channel_on_sealed(const uint8_t *body, uint16_t len)
 
 static bool s_p4_paired;
 static bool s_announce_seen;
+static bool s_ota_enroll_fail;   /* v5.11 wave-7 F4: this side's
+                                  * K_ota_bus enroll failed (the ack we
+                                  * sent was under a key that did NOT
+                                  * land in NVS — or the enroll never
+                                  * ran); OTA control frames will not
+                                  * authenticate until a re-pair */
 static char s_qr[128];     /* "shclock1|<pass32>|<pub64hex>" + NUL */
 static char s_pass_ui[33];
 
-/* state: 1 = QR active (unpaired), 2 = paired. Called from the bus rx
+/* state: 1 = QR active (unpaired), 2 = paired,
+ * 3 = paired but the K_ota_bus enroll failed (v5.11 wave-7 F4 — the
+ * engine's re-pair is the fix; surfaced so a "paired" clock does not
+ * hide a dead OTA path). Called from the bus rx task and the P4 ota
  * task — LVGL needs display_lock (same pattern as ROWS_BATCH in
  * bus_client.c). */
 static void ui_notify(int state)
@@ -865,6 +1085,18 @@ static void ui_notify(int state)
     ui_settings_setup_update(state, s_qr[0] ? s_qr : NULL,
                              s_pass_ui[0] ? s_pass_ui : NULL);
     display_unlock();
+}
+
+/* The pairing panel state implied by what we know right now. The
+ * enroll result can land before the first provisioned heartbeat (the
+ * export+ack round trip is ms, the heartbeat cadence 2 s), so the
+ * heartbeat path must not blanket-overwrite a standing error. */
+static int ui_pair_state(void)
+{
+    if (!s_p4_paired) {
+        return 1;
+    }
+    return s_ota_enroll_fail ? 3 : 2;
 }
 
 /* bus_client RX (BUS_T_SAS_SHOW, §8.5 step 3): show the engine's 6 SAS
@@ -912,13 +1144,43 @@ void setup_channel_on_heartbeat(bool provisioned)
         if (!s_p4_paired) {
             s_p4_paired = true;
             ESP_LOGI(TAG, "engine provisioned — pairing complete");
-            ui_notify(2);
+            ui_notify(ui_pair_state());
         }
     } else if (s_p4_paired) {
         /* Engine lost its keys (NVS erase / re-pair): re-arm. */
         s_p4_paired = false;
+        s_ota_enroll_fail = false;   /* fresh dance, fresh enroll */
         ESP_LOGW(TAG, "engine un-provisioned — re-arming pairing");
     }
+}
+
+/* ota_update.c (P4 ota task), v5.11 wave-7 F4: the result of THIS
+ * side's K_ota_bus enroll, reported per attempt (the engine re-exports
+ * once on ack timeout, so a transient NVS failure may recover on the
+ * second frame). ok=false surfaces on the pairing panel as state 3;
+ * a later ok=true restores the paired panel. */
+void setup_channel_ota_enroll_result(bool ok)
+{
+    if (ok) {
+        if (!s_ota_enroll_fail) {
+            return;
+        }
+        s_ota_enroll_fail = false;
+        ESP_LOGI(TAG, "K_ota_bus enrollment recovered — pairing panel "
+                 "restored");
+    } else {
+        if (s_ota_enroll_fail) {
+            return;
+        }
+        s_ota_enroll_fail = true;
+        ESP_LOGW(TAG, "K_ota_bus enroll FAILED — OTA control frames will "
+                 "not authenticate until a re-pair");
+    }
+    if (s_p4_paired) {
+        ui_notify(ui_pair_state());
+    }
+    /* not paired yet: the QR is still up; the standing error surfaces
+     * when the provisioned heartbeat lands (ui_pair_state above). */
 }
 
 /* Graceful degradation on the tester (no C61): If no SETUP_ANNOUNCE
@@ -950,6 +1212,13 @@ esp_err_t setup_channel_p4_start(void)
 void setup_channel_start(void)
 {
     ESP_LOGW(TAG, "setup channel disabled (CLOCK_SETUP_CHANNEL=n)");
+}
+
+/* ota_update.c references these behind the same feature guard; the
+ * no-op keeps the link whole when the channel is compiled out. */
+void setup_channel_ota_enroll_result(bool ok)
+{
+    (void)ok;
 }
 
 #endif /* CONFIG_CLOCK_SETUP_CHANNEL */

@@ -116,9 +116,11 @@ void ota_update_on_stream_frame(uint8_t type, const uint8_t *body, uint16_t len)
 { (void)type; (void)body; (void)len; }
 void ota_update_on_key_frame(const bus_ota_key_t *k) { (void)k; }
 void ota_update_on_avail(const bus_ota_avail_t *a) { (void)a; }
-/* v5.10 (F4): the pairing-time K_ota_bus export (bus_client.c's new
- * BUS_T_OTA_BUS_KEY case enrolls it on the real P4). */
-void ota_update_enroll_bus_mac(const uint8_t k_ota_bus[32]) { (void)k_ota_bus; }
+/* v5.10 (F4) / v5.11 (wave-7): the pairing-time K_ota_bus export —
+ * bus_client.c defers it to the real P4's ota task (NVS enroll +
+ * proof-of-hold ACK off the rx hot path); here it is a capture no-op. */
+void ota_update_on_bus_key_frame(const uint8_t *body, uint16_t len)
+{ (void)body; (void)len; }
 void ui_calendar_refresh(void) {}
 void ui_settings_alarms_refresh(void) {}
 void display_lock(void) {}

@@ -180,6 +180,18 @@ static void handle_frame(const bus_frame_t *f)
         ESP_LOGW(TAG, "SETUP_REQUEST ignored (CLOCK_SETUP_CHANNEL off)");
 #endif
         break;
+    case BUS_T_OTA_BUS_KEY_ACK:
+        /* v5.11 (wave-7 F4): the P4's proof-of-hold for the K_ota_bus
+         * export — first 8 bytes of HMAC-SHA256(K_ota_bus,
+         * "ota-bus-ack"). setup_channel.c verifies it against the key
+         * it persisted at pairing; the ack-timeout watcher there owns
+         * the single re-export. */
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+        setup_channel_on_ota_bus_ack(f->body, f->len);
+#else
+        ESP_LOGW(TAG, "OTA_BUS_KEY_ACK ignored (CLOCK_SETUP_CHANNEL off)");
+#endif
+        break;
     default:
         break;
     }
@@ -323,12 +335,15 @@ void bus_server_ota_key(const bus_ota_key_t *k)
     send_frame(BUS_T_OTA_KEY, (const uint8_t *)k, sizeof(*k));
 }
 
-/* v5.10 (F4): the pairing path (setup_channel.c sealed_install) hands
- * the freshly generated K_ota_bus to the P4. Raw 32 bytes on the wire:
- * the bus is on-board and unauthenticated — physical, out of scope
- * (§18.5) — the same trust the plaintext ROWS_BATCH rows already ride
- * on. Persisted engine-side BEFORE this is called, so a lost frame
- * cannot desync the two stores (the next pairing re-exports). */
+/* v5.10 (F4) / v5.11 (wave-7 F4): the pairing path (setup_channel.c
+ * sealed_install) hands the freshly generated K_ota_bus to the P4.
+ * Raw 32 bytes on the wire: the bus is on-board and unauthenticated —
+ * physical, out of scope (§18.5) — the same trust the plaintext
+ * ROWS_BATCH rows already ride on. Persisted engine-side BEFORE this
+ * is called. Since v5.11 the P4 answers with BUS_T_OTA_BUS_KEY_ACK
+ * (proof-of-hold HMAC) and setup_channel.c's watcher re-exports once
+ * on timeout before reporting a desync — a lost frame no longer
+ * silently splits the two stores until the next re-pair. */
 void bus_server_ota_bus_key(const uint8_t k_ota_bus[32])
 {
     send_frame(BUS_T_OTA_BUS_KEY, k_ota_bus, 32);

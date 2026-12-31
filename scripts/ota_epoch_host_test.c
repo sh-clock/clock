@@ -8,7 +8,7 @@
  *
  * Covered:
  *   1. layout: bus_ota_key_t 96 -> 100 bytes (epoch appended at offset
- *      96), bus_ota_avail_t 36 bytes, BUS_PROTO_VER 0x050A (v5.10 §9a/K_ota_bus).
+ *      96), bus_ota_avail_t 36 bytes, BUS_PROTO_VER 0x050B (v5.11 §9a/K_ota_bus + ack).
  *   2. bus_ota_key_mac_msg / bus_ota_avail_mac_msg byte layouts.
  *   3. bus_ota_epoch_ok matrix (strictly greater; fresh device >= 1).
  *   4. end-to-end D2 replay scenario with real HMACs (OpenSSL stands in
@@ -64,7 +64,7 @@ static void layout_tests(void)
      * additive WS-radar/chunked-ROWS/§8.5-setup/v5.9-PRESENCE changes,
      * OTA bodies unchanged — see bus_proto.h; s31: pin was stale at
      * 0x0508 after the session-30 bump, found by wiring CI coverage). */
-    check(BUS_PROTO_VER == 0x050A, "BUS_PROTO_VER is v5.10 (0x050A)");
+    check(BUS_PROTO_VER == 0x050B, "BUS_PROTO_VER is v5.11 (0x050B — the K_ota_bus ack bump)");
     check(sizeof(bus_ota_key_t) == 100,
           "sizeof(bus_ota_key_t) == 100 (was 96 in v5.4)");
     check(offsetof(bus_ota_key_t, epoch) == 96,

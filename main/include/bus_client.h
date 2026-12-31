@@ -43,6 +43,10 @@ void bus_client_send_sas_confirm(bool ok);
 void bus_client_ota_start(const bus_ota_start_t *s);
 /* Ack one streaming step (BUS_OTA_ACK_BLOCK/_BEGIN/_COMMIT + status). */
 void bus_client_ota_ack(const bus_ota_ack_t *a);
+/* v5.11 (wave-7 F4): K_ota_bus enrollment ACK — the first
+ * BUS_OTA_BUS_ACK_LEN bytes of HMAC-SHA256(K_ota_bus, "ota-bus-ack"),
+ * sent by the ota task after the NVS enroll commits (proof-of-hold). */
+void bus_client_ota_bus_key_ack(const uint8_t ack[BUS_OTA_BUS_ACK_LEN]);
 
 #ifdef __cplusplus
 }

@@ -96,6 +96,11 @@
  *       (L4: no transient gap) and is swept at the NEXT session marker.
  *   T26 §9a R1 manifest rollback: a manifest ver below the delivered
  *       ver is fetched once; the floor keeps the newer cache.
+ *   T27 delivered-row cache churn (wave-7 P2): a row that grows 24
+ *       versions straight against a filled working set compacts the
+ *       pool's dead bytes instead of wrapping it — zero wholesale
+ *       resets, the static set survives, the grown row's ver floor
+ *       holds (wrap/compact counters asserted as deltas).
  *
  * SPDX-License-Identifier: GPL-3.0
  */
@@ -324,6 +329,45 @@ static void rows_reset(void)
      * (a ver match would skip a GET the scenario expects). Scenarios
      * that re-sync the SAME fixture (T3) never cross a rows_reset. */
     net_rows_cache_reset();
+}
+
+/* Build a §9 envelope for (id, ver, ep) over arbitrary plaintext bytes
+ * (T27 drives net_rows_ingest directly with binary-ish payloads — the
+ * cache mechanics under test do not parse the row JSON). Same AAD law
+ * as row_add: u8(len(id)) || id || u32be(ver) || u32be(ep). */
+static void seal_env(const char *id, uint32_t ver, uint32_t ep,
+                     const uint8_t *pt, size_t pt_len, char *out, size_t cap)
+{
+    uint8_t aad[1 + 64 + 8];
+    size_t idn = strlen(id);
+    assert(idn > 0 && idn <= 64);
+    aad[0] = (uint8_t)idn;
+    memcpy(aad + 1, id, idn);
+    aad[1 + idn] = (uint8_t)(ver >> 24);
+    aad[2 + idn] = (uint8_t)(ver >> 16);
+    aad[3 + idn] = (uint8_t)(ver >> 8);
+    aad[4 + idn] = (uint8_t)ver;
+    aad[5 + idn] = (uint8_t)(ep >> 24);
+    aad[6 + idn] = (uint8_t)(ep >> 16);
+    aad[7 + idn] = (uint8_t)(ep >> 8);
+    aad[8 + idn] = (uint8_t)ep;
+    static uint8_t nonce_salt;
+    uint8_t nonce[12];
+    for (int i = 0; i < 12; i++) {
+        nonce[i] = (uint8_t)(nonce_salt * 13 + i * 5 + 1);
+    }
+    nonce_salt++;
+    uint8_t ct[1280];
+    assert(pt_len <= 1024);   /* NET_ROW_PT_MAX headroom: ct = pt + tag */
+    size_t ct_len = aead_seal(nonce, aad, 9 + idn, pt, pt_len, ct);
+    char nb64[32], cb64[2200];
+    b64_encode(nonce, 12, nb64);
+    b64_encode(ct, ct_len, cb64);
+    int wn = snprintf(out, cap,
+                      "{\"id\":\"%s\",\"ver\":%u,\"ep\":%u,"
+                      "\"nonce\":\"%s\",\"ct\":\"%s\"}",
+                      id, (unsigned)ver, (unsigned)ep, nb64, cb64);
+    assert(wn > 0 && (size_t)wn < cap);
 }
 
 /* "/rows/{id}" — the registered row's envelope path. Built with a
@@ -2041,6 +2085,74 @@ int main(void)
               !todo_find_text("v2 rollback", &(clock_todo_t){0}),
               "T26 the rollback never replaces the cache (§9a R1: the "
               "reader keeps its newer state)");
+    }
+
+    /* ============ T27: delivered-row cache churn (wave-7 P2) ========= */
+    {
+        banner("T27 growth churn compacts, never wraps (wave-7 P2)");
+        rows_reset();
+        uint32_t w0 = net_rows_cache_wrap_count();
+        uint32_t c0 = net_rows_cache_compact_count();
+        /* Drive the cache the way net_task does — direct envelope
+         * ingests (net_rows_ingest is the only rc_remember caller
+         * path). Static working set: 24 rows x 512 B = 12,288 B. */
+        char sid[80];
+        char senv[2048];
+        for (int i = 0; i < 24; i++) {
+            uint8_t pt[512];
+            for (int j = 0; j < 512; j++) {
+                pt[j] = (uint8_t)('a' + (i + j) % 26);
+            }
+            snprintf(sid, sizeof(sid), "todo:churn-static-%02d", i);
+            seal_env(sid, 1, 1, pt, 512, senv, sizeof(senv));
+            assert(net_rows_ingest(senv, strlen(senv)) == NET_INGEST_APPLIED);
+        }
+        /* One row grows 24 versions straight: sizes 100 + 40*v B
+         * (<= 1024 cache cap), each version a fresh append (growth
+         * never fits the old slot) leaving the old bytes dead. Total
+         * appended 13,440 B + the 12,288 B static set = 25,728 B
+         * against the 24,576 B pool: the pool MUST fill mid-sequence —
+         * the wave-6 bug reset it wholesale (burning the static set
+         * with it); the wave-7 compact must reclaim the dead bytes
+         * instead (live set peaks at 12,288 + 1,020 = 13,308 B). */
+        const char *gid = "todo:churn-grow";
+        for (int v = 0; v < 24; v++) {
+            size_t sz = 100 + 40 * (size_t)v;
+            uint8_t pt[1024];
+            for (size_t j = 0; j < sz; j++) {
+                pt[j] = (uint8_t)('A' + (v + j) % 26);
+            }
+            seal_env(gid, 1 + (uint32_t)v, 1, pt, sz, senv, sizeof(senv));
+            assert(net_rows_ingest(senv, strlen(senv)) == NET_INGEST_APPLIED);
+        }
+        uint32_t wraps = net_rows_cache_wrap_count() - w0;
+        uint32_t compacts = net_rows_cache_compact_count() - c0;
+        check(wraps == 0,
+              "T27 24 consecutive growth versions trigger ZERO pool "
+              "wraps (was: every ~24 versions before the wave-7 fix)");
+        check(compacts >= 1,
+              "T27 the pool pressure was absorbed by compaction "
+              "(dead bytes reclaimed)");
+        bool statics_live = true;
+        for (int i = 0; i < 24; i++) {
+            snprintf(sid, sizeof(sid), "todo:churn-static-%02d", i);
+            if (!net_rows_reemit_cached(sid)) {
+                statics_live = false;
+            }
+        }
+        check(statics_live,
+              "T27 the static working set SURVIVED the churn (a wrap "
+              "would have burned it into a full-refetch session)");
+        check(net_rows_reemit_cached(gid),
+              "T27 the growing row's final version is still cached");
+        /* ...and its ver floor holds: a replay of v1 is refused. */
+        {
+            uint8_t pt[100];
+            memset(pt, 'z', 100);
+            seal_env(gid, 1, 1, pt, 100, senv, sizeof(senv));
+            check(net_rows_ingest(senv, strlen(senv)) == NET_INGEST_STALE,
+                  "T27 the grown row's ver floor rejects a v1 replay");
+        }
     }
 
     /* ============ T28: S52 F1.2 malformed manifest ver ============== */

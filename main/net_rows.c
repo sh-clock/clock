@@ -234,10 +234,23 @@ static bool extract_u32_field(const char *env, const char *key, uint32_t *out)
  *
  * Bound: a pool of NET_ROW_POOL_SZ bytes + a fixed index. Rows whose
  * plaintext exceeds NET_ROW_PT_MAX (big §12 buckets) are simply not
- * cached (always fetched — honest degradation, logged once). When the
- * pool fills, the whole cache resets (one full-refetch session — a
- * rare, self-healing event, not worth a compactor at this working-set
- * size: ~100 rows, ~12 KB steady state). RAM-only: an engine reboot
+ * cached (always fetched — honest degradation, logged once).
+ *
+ * Fragmentation (wave-7 P2 fix): an in-place refresh only happens when
+ * the new plaintext FITS the old slot; a GROWING row is appended fresh
+ * and the old slot's bytes go dead. Left alone, a row that grows every
+ * version burns the whole pool in ~POOL/row-size versions and forced a
+ * wholesale reset (one full-refetch session — the wave-6 audit's
+ * churn finding). Since the wave-7 fix the dead bytes are reclaimed by
+ * rc_compact() at the moment the pool would otherwise wrap: live
+ * entries are rewritten to the pool start (indices fixed up), which
+ * runs at most once per ~POOL/row-size growth-versions and costs one
+ * bounded memmove pass inside net_task (rc_remember's only caller is
+ * the net_task ingest path — never the bus rx task, and nothing else
+ * touches the pool, so no locking is needed). Only when the LIVE
+ * working set itself no longer fits does the cache still reset
+ * wholesale (a genuinely over-cap working set: ~100 rows x ~1 KB —
+ * one full-refetch session, logged once). RAM-only: an engine reboot
  * starts cold and re-fetches everything. */
 #define NET_ROW_CACHE_ROWS 112   /* §7 working set ~100 + margin */
 #define NET_ROW_PT_MAX     1024  /* rows above this: not cacheable */
@@ -250,7 +263,27 @@ static struct {
 } s_rc[NET_ROW_CACHE_ROWS];
 static uint8_t s_rc_pool[NET_ROW_POOL_SZ];
 static size_t s_rc_used;
-static bool s_rc_full_logged;
+/* Two INDEPENDENT once-latches (wave-7): the over-cap notice (a row
+ * too big to cache — per-row degradation, DEBUG) and the pool-wrap
+ * reset notice (a full-refetch session — INFO). The old shared latch
+ * let whichever fired first silence the other. */
+static bool s_rc_oversize_logged;
+static bool s_rc_wrap_logged;
+/* Diagnostics/test counters (monotonic, NOT cleared by
+ * net_rows_cache_reset — tests read them as deltas): wholesale resets
+ * and compaction passes since boot. */
+static uint32_t s_rc_wraps;
+static uint32_t s_rc_compacts;
+
+uint32_t net_rows_cache_wrap_count(void)
+{
+    return s_rc_wraps;
+}
+
+uint32_t net_rows_cache_compact_count(void)
+{
+    return s_rc_compacts;
+}
 
 static int rc_find(const char *id)
 {
@@ -262,6 +295,29 @@ static int rc_find(const char *id)
     return -1;
 }
 
+/* Rewrite every live entry to the pool start, fixing indices; returns
+ * the live byte count (dead bytes — replaced-in-place tails and slots
+ * orphaned by growth-appends — are reclaimed). Runs in the net_task
+ * ingest path only, at most once per pool-wrap. */
+static size_t rc_compact(void)
+{
+    size_t w = 0;
+    for (int i = 0; i < NET_ROW_CACHE_ROWS; i++) {
+        if (!s_rc[i].id[0]) {
+            continue;
+        }
+        if (s_rc[i].off != w) {
+            memmove(s_rc_pool + w, s_rc_pool + s_rc[i].off, s_rc[i].len);
+            s_rc[i].off = (uint16_t)w;
+        }
+        w += s_rc[i].len;
+    }
+    s_rc_compacts++;
+    ESP_LOGD(TAG, "delivered-row cache compacted: %u live bytes",
+             (unsigned)w);
+    return w;
+}
+
 /* Remember/refresh id -> {ver, plaintext}. Idempotent per id; an
  * in-place refresh happens only when the new plaintext FITS the old
  * slot (a larger one is appended fresh — growing in place would
@@ -270,8 +326,8 @@ static void rc_remember(const char *id, uint32_t ver, const uint8_t *pt,
                         size_t len)
 {
     if (len > NET_ROW_PT_MAX) {
-        if (!s_rc_full_logged) {
-            s_rc_full_logged = true;
+        if (!s_rc_oversize_logged) {
+            s_rc_oversize_logged = true;
             ESP_LOGD(TAG, "row %s (%u B) over cache cap — always fetched",
                      id, (unsigned)len);
         }
@@ -285,15 +341,22 @@ static void rc_remember(const char *id, uint32_t ver, const uint8_t *pt,
         return;
     }
     if (s_rc_used + len > NET_ROW_POOL_SZ) {
-        /* pool exhausted: reset wholesale (block comment above) */
-        if (!s_rc_full_logged) {
-            ESP_LOGI(TAG, "delivered-row cache pool wrapped — next "
-                     "session re-fetches everything");
+        /* pool exhausted: FIRST compact the dead bytes away (growth
+         * churn is the normal cause); only a LIVE set that genuinely
+         * no longer fits forces the wholesale reset below. */
+        s_rc_used = rc_compact();
+        if (s_rc_used + len > NET_ROW_POOL_SZ) {
+            if (!s_rc_wrap_logged) {
+                ESP_LOGI(TAG, "delivered-row cache pool wrapped (live set "
+                         "over capacity) — next session re-fetches "
+                         "everything");
+            }
+            s_rc_wrap_logged = true;
+            s_rc_wraps++;
+            memset(s_rc, 0, sizeof(s_rc));
+            s_rc_used = 0;
+            old = -1;
         }
-        s_rc_full_logged = true;
-        memset(s_rc, 0, sizeof(s_rc));
-        s_rc_used = 0;
-        old = -1;
     }
     int slot = -1;
     for (int k = 0; k < NET_ROW_CACHE_ROWS; k++) {
@@ -353,12 +416,16 @@ net_row_live_t net_rows_row_live(const char *id, uint32_t mver)
     return NET_ROW_EMIT;
 }
 
-/* Test/hygiene hook: drop the delivered-row cache (cold engine). */
+/* Test/hygiene hook: drop the delivered-row cache (cold engine). The
+ * wrap/compact counters are deliberately NOT cleared: they are
+ * monotonic diagnostics, and the selftest reads them as deltas around
+ * a scenario. */
 void net_rows_cache_reset(void)
 {
     memset(s_rc, 0, sizeof(s_rc));
     s_rc_used = 0;
-    s_rc_full_logged = false;
+    s_rc_oversize_logged = false;
+    s_rc_wrap_logged = false;
 }
 
 /* Re-emit the engine's cached copy of a row (§9a R1 keep-the-cache

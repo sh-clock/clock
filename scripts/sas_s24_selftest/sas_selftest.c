@@ -115,6 +115,32 @@ void bus_server_ota_bus_key(const uint8_t k_ota_bus[32])
     log_tx(BUS_T_OTA_BUS_KEY, k_ota_bus, 32);
 }
 
+/* v5.11 (wave-7 F4): the previous pairing's exported key — T13 replays
+ * a stale-key ack (a P4 that still holds the OLD rotation). */
+static uint8_t g_prev_kbus[32];
+
+/* P4->engine OTA_BUS_KEY_ACK injection (mirrors rx_confirm: the
+ * firmware's bus_server.c dispatches the same entry point). */
+static void rx_ota_bus_ack(const uint8_t ack[8])
+{
+    log_tx(BUS_T_OTA_BUS_KEY_ACK, ack, BUS_OTA_BUS_ACK_LEN);
+    setup_channel_on_ota_bus_ack(ack, BUS_OTA_BUS_ACK_LEN);
+}
+
+/* Poll the export state machine (the ack watcher is a pthread on the
+ * virtual clock; settles in ~ms real time). */
+static setup_ota_bus_export_state_t wait_export_state(
+    setup_ota_bus_export_state_t want)
+{
+    for (int i = 0; i < 3000; i++) {
+        if (setup_channel_ota_bus_export_state() == want) {
+            return want;
+        }
+        usleep(1000);
+    }
+    return setup_channel_ota_bus_export_state();
+}
+
 esp_err_t net_client_start(void) { g_net_starts++; return ESP_OK; }
 esp_err_t ws_client_start(void) { g_ws_starts++; return ESP_OK; }
 
@@ -485,6 +511,25 @@ int main(void)
             nz |= kb[i];
         }
         check(nz != 0, "T9 K_ota_bus is random, not a zero constant");
+        /* v5.11 (wave-7 F4): the export is ACKED. The fake P4 answers
+         * with the first 8 bytes of HMAC-SHA256(K_ota_bus,
+         * "ota-bus-ack") — computed independently here (OpenSSL), the
+         * same formula bus_proto.h pins. Injected fast: the engine's
+         * 2 s ack window is virtual-clock time the watcher itself
+         * advances (~ms real), so the ack must land before it. */
+        uint8_t ack[32];
+        cli_hmac(kb_wire, "ota-bus-ack", 11, ack);
+        rx_ota_bus_ack(ack);
+        check(wait_export_state(SETUP_OTA_BUS_CONFIRMED) ==
+                  SETUP_OTA_BUS_CONFIRMED,
+              "T9 v5.11: the P4's proof-of-hold ack CONFIRMS the "
+              "enrollment");
+        pthread_mutex_lock(&g_cap);
+        int cnt_after_ack = g_ota_bus_cnt;
+        pthread_mutex_unlock(&g_cap);
+        check(cnt_after_ack == 1,
+              "T9 a confirmed enrollment needed no re-export");
+        memcpy(g_prev_kbus, kb_wire, 32);   /* T13's stale key */
     }
     usleep(300000);   /* let the announce task notice + start duties */
     check(g_net_starts == 1, "T9 network duties started once after pairing");
@@ -546,8 +591,117 @@ int main(void)
                              wire);
         ok &= bus_frame_parse(wire, n, &f) == (int)n && f.type ==
                BUS_T_SETUP_SEALED && f.len == blob_len;
+        /* v5.10/v5.11 K_ota_bus export + ack shapes */
+        _Static_assert(BUS_OTA_BUS_ACK_LEN == 8, "ack body is an 8B prefix");
+        n = bus_frame_encode(BUS_T_OTA_BUS_KEY, g_prev_kbus, 32, wire);
+        ok &= bus_frame_parse(wire, n, &f) == (int)n && f.type ==
+               BUS_T_OTA_BUS_KEY && f.len == 32;
+        uint8_t ack8[BUS_OTA_BUS_ACK_LEN] = { 0x11, 0x22, 0x33, 0x44,
+                                              0x55, 0x66, 0x77, 0x88 };
+        n = bus_frame_encode(BUS_T_OTA_BUS_KEY_ACK, ack8,
+                             BUS_OTA_BUS_ACK_LEN, wire);
+        ok &= bus_frame_parse(wire, n, &f) == (int)n && f.type ==
+               BUS_T_OTA_BUS_KEY_ACK && f.len == BUS_OTA_BUS_ACK_LEN &&
+               f.body[7] == 0x88;
         check(ok, "T12 §8.5 frame ids/lengths round-trip (real bus_proto)");
         (void)off;
+    }
+
+    /* ---- T13: wrong-key ack ignored; correct ack confirms (v5.11) --
+     * A re-pair (the real flow after an engine NVS erase + reboot is
+     * re-run in-process here: setup_channel_start re-arms the channel
+     * exactly as engine_main does on an unprovisioned boot). The P4
+     * still holding the PREVIOUS rotation's key answers with an ack
+     * under the WRONG key — that must confirm nothing; the current
+     * key's ack must. */
+    {
+        setup_channel_start();
+        pthread_mutex_lock(&g_cap);
+        int ann_before = g_ann_cnt;
+        pthread_mutex_unlock(&g_cap);
+        bus_setup_announce_t ann4;
+        wait_announces(ann_before + 1, &ann4);
+        cli_shared(cli_priv, ann4.pub, shared1);
+        cli_hkdf_nosalt(shared1, "clock-v5/setup", k_setup1);
+        cli_sas(k_setup1, want_sas);
+        rx_request(cli_pub);
+        rx_confirm(true);
+        snprintf(json, sizeof(json),
+                 "{\"aes1\":\"%s\",\"auth_clock\":\"%s\"}",
+                 b64_aes1, hex_auth);
+        blob_len = cli_seal(k_setup1, "setup", 5, json, strlen(json), blob);
+        rx_sealed(blob, (uint16_t)blob_len);
+        uint8_t kbus4[32];
+        pthread_mutex_lock(&g_cap);
+        int cnt4 = g_ota_bus_cnt;
+        memcpy(kbus4, g_ota_bus, 32);
+        pthread_mutex_unlock(&g_cap);
+        check(cnt4 == 2 && memcmp(kbus4, g_prev_kbus, 32) != 0,
+              "T13 re-pair exported a FRESH K_ota_bus (rotation)");
+        uint8_t ack[32];
+        cli_hmac(g_prev_kbus, "ota-bus-ack", 11, ack);
+        rx_ota_bus_ack(ack);
+        check(setup_channel_ota_bus_export_state() ==
+                  SETUP_OTA_BUS_WAITING,
+              "T13 a WRONG-KEY ack confirms nothing (not a proof of "
+              "hold)");
+        cli_hmac(kbus4, "ota-bus-ack", 11, ack);
+        rx_ota_bus_ack(ack);
+        check(wait_export_state(SETUP_OTA_BUS_CONFIRMED) ==
+                  SETUP_OTA_BUS_CONFIRMED,
+              "T13 the CURRENT key's ack confirms the rotation");
+        pthread_mutex_lock(&g_cap);
+        cnt4 = g_ota_bus_cnt;
+        pthread_mutex_unlock(&g_cap);
+        check(cnt4 == 2, "T13 confirmation needed no re-export");
+    }
+
+    /* ---- T14: ack timeout -> exactly ONE re-export -> FAILED -------
+     * A lost ack (or a P4 whose NVS write failed): the watcher must
+     * re-export ONCE, then report the desync honestly; a late ack
+     * after the dance settled must not resurrect it. */
+    {
+        setup_channel_start();
+        pthread_mutex_lock(&g_cap);
+        int ann_before = g_ann_cnt;
+        pthread_mutex_unlock(&g_cap);
+        bus_setup_announce_t ann5;
+        wait_announces(ann_before + 1, &ann5);
+        cli_shared(cli_priv, ann5.pub, shared1);
+        cli_hkdf_nosalt(shared1, "clock-v5/setup", k_setup1);
+        cli_sas(k_setup1, want_sas);
+        rx_request(cli_pub);
+        rx_confirm(true);
+        snprintf(json, sizeof(json),
+                 "{\"aes1\":\"%s\",\"auth_clock\":\"%s\"}",
+                 b64_aes1, hex_auth);
+        blob_len = cli_seal(k_setup1, "setup", 5, json, strlen(json), blob);
+        rx_sealed(blob, (uint16_t)blob_len);
+        uint8_t kbus5[32];
+        pthread_mutex_lock(&g_cap);
+        memcpy(kbus5, g_ota_bus, 32);
+        pthread_mutex_unlock(&g_cap);
+        check(wait_export_state(SETUP_OTA_BUS_FAILED) ==
+                  SETUP_OTA_BUS_FAILED,
+              "T14 an un-acked export settles as FAILED (honest desync "
+              "report, not a silent one-sided split)");
+        pthread_mutex_lock(&g_cap);
+        int cnt5 = g_ota_bus_cnt;
+        pthread_mutex_unlock(&g_cap);
+        check(cnt5 == 4,
+              "T14 exactly ONE re-export fired (2 pairings + 1 + the "
+              "retry)");
+        uint8_t ack[32];
+        cli_hmac(kbus5, "ota-bus-ack", 11, ack);
+        rx_ota_bus_ack(ack);
+        usleep(5000);
+        pthread_mutex_lock(&g_cap);
+        cnt5 = g_ota_bus_cnt;
+        pthread_mutex_unlock(&g_cap);
+        check(setup_channel_ota_bus_export_state() ==
+                  SETUP_OTA_BUS_FAILED && cnt5 == 4,
+              "T14 a LATE ack after FAILURE is ignored — re-pair is the "
+              "documented fix");
     }
 
     printf("\n== %d/%d checks, %d failures ==\n", g_checks - g_fails,

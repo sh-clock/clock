@@ -606,9 +606,13 @@ static void sas_build(void)
     }
 }
 
-/* Called from the bus rx task via setup_channel.c WITH display_lock
- * held (same pattern as ui_calendar_refresh). state: 1 = QR active
- * (unpaired), 2 = paired; qr/pass are NULL until an announce lands. */
+/* Called from the bus rx task (and the P4's ota task for the enroll
+ * result) via setup_channel.c WITH display_lock held (same pattern as
+ * ui_calendar_refresh). state: 1 = QR active (unpaired), 2 = paired,
+ * 3 = paired but the v5.11 K_ota_bus enroll failed on this side — the
+ * clock syncs, but OTA control frames will not authenticate until a
+ * re-pair (surfaced so a "paired" panel never hides a dead OTA path);
+ * qr/pass are NULL until an announce lands. */
 void ui_settings_setup_update(int state, const char *qr, const char *pass)
 {
     if (!scr) {
@@ -617,20 +621,26 @@ void ui_settings_setup_update(int state, const char *qr, const char *pass)
     if (s_setup_status) {
         /* ASCII hyphen: the built-in montserrat fonts do not carry
          * U+2014, an em-dash here rendered as a missing-glyph box. */
-        lv_label_set_text(s_setup_status,
-                          state == 2 ? "Paired - sync active"
-                                     : "Scan to pair this clock");
+        if (state == 2) {
+            lv_label_set_text(s_setup_status, "Paired - sync active");
+        } else if (state == 3) {
+            lv_label_set_text(s_setup_status,
+                              "Paired - OTA key enroll failed, "
+                              "re-pair to update");
+        } else {
+            lv_label_set_text(s_setup_status, "Scan to pair this clock");
+        }
     }
     if (s_setup_pass && pass) {
         lv_label_set_text(s_setup_pass, pass);
     }
-    /* state 2: the pairing surface (incl. any SAS leftovers) is done;
-     * state 1 on a NEW announce session: a previous session's SAS must
-     * not linger next to a fresh ephemeral's QR. */
+    /* state 2/3: the pairing surface (incl. any SAS leftovers) is
+     * done; state 1 on a NEW announce session: a previous session's
+     * SAS must not linger next to a fresh ephemeral's QR. */
     sas_reset();
 #if LV_USE_QRCODE
     if (s_setup_qr) {
-        if (state == 2) {
+        if (state >= 2) {
             /* Paired: the QR served its out-of-channel purpose. */
             lv_obj_add_flag(s_setup_qr, LV_OBJ_FLAG_HIDDEN);
         } else if (qr && lv_qrcode_update(s_setup_qr, qr, strlen(qr))

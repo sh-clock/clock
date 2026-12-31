@@ -303,19 +303,18 @@ static void handle_frame(const bus_frame_t *f)
         ota_update_on_stream_frame(f->type, f->body, f->len);
         break;
     case BUS_T_OTA_BUS_KEY:
-        /* v5.10 (F4): the engine generated K_ota_bus at pairing
-         * completion and exports the raw 32 bytes over the trusted
-         * on-board bus (§18.5) — the ONE bus-scoped secret the P4
-         * needs (its own MAC key for OTA handshake integrity, never a
-         * content key). Enroll it into the store the pre-v5.8 pairing
-         * used to fill (NVS "otakey"/"busmac"); OTA_KEY/OTA_AVAIL/
-         * BEGIN/COMMIT/START MACs verify from now on. Exact-size
-         * admission like the other §18.4 control frames. */
-        if (f->len == 32) {
-            ota_update_enroll_bus_mac(f->body);
-        } else {
-            ESP_LOGW(TAG, "OTA_BUS_KEY wrong size (%u) — dropped", f->len);
-        }
+        /* v5.10 (F4) / v5.11 (wave-7 F4): the engine generated
+         * K_ota_bus at pairing completion and exports the raw 32 bytes
+         * over the trusted on-board bus (§18.5) — the ONE bus-scoped
+         * secret the P4 needs (its own MAC key for OTA handshake
+         * integrity, never a content key). Like the streaming frames
+         * above, the enroll is deferred: this handler only size-checks
+         * and copies the 32 bytes into a pending slot; the ota task
+         * does the NVS write (NVS "otakey"/"busmac") and answers with
+         * BUS_T_OTA_BUS_KEY_ACK (proof-of-hold HMAC), so this task
+         * never touches flash. Exact-size admission like the other
+         * §18.4 control frames. */
+        ota_update_on_bus_key_frame(f->body, f->len);
         break;
     default:
         break;
@@ -466,6 +465,16 @@ void bus_client_ota_start(const bus_ota_start_t *s)
 void bus_client_ota_ack(const bus_ota_ack_t *a)
 {
     send_frame(BUS_T_OTA_ACK, (const uint8_t *)a, sizeof(*a));
+}
+
+/* v5.11 (wave-7 F4): the K_ota_bus enrollment ACK — first
+ * BUS_OTA_BUS_ACK_LEN bytes of HMAC-SHA256(K_ota_bus, "ota-bus-ack"),
+ * sealed by the P4's ota task under the key that just landed in NVS
+ * (proof-of-hold; the engine verifies before considering pairing
+ * complete and re-exports once on timeout). */
+void bus_client_ota_bus_key_ack(const uint8_t ack[BUS_OTA_BUS_ACK_LEN])
+{
+    send_frame(BUS_T_OTA_BUS_KEY_ACK, ack, BUS_OTA_BUS_ACK_LEN);
 }
 
 /* ---- init -------------------------------------------------------------- */

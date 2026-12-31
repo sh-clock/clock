@@ -180,6 +180,35 @@ int main(void)
     u4 = bus_frame_parse(wframe, n4, &f4);
     assert(u4 == (int)n4 && f4.len == wlen && f4.body[wlen - 1] == 0x77);
 
+    /* 10) v5.10/v5.11 K_ota_bus export + ack shapes: the export is 32
+     * raw bytes engine->app; the ack is the FIRST 8 bytes of
+     * HMAC-SHA256(K_ota_bus, "ota-bus-ack") app->engine (a proof the
+     * P4 holds the key, verified engine-side before pairing counts as
+     * complete). The shared message builder is pinned here so the two
+     * personalities cannot drift. */
+    _Static_assert(BUS_OTA_BUS_ACK_LEN == 8, "ack body is an 8B HMAC prefix");
+    uint8_t kbus[32];
+    for (size_t i = 0; i < sizeof(kbus); i++) {
+        kbus[i] = (uint8_t)(i * 9 + 7);
+    }
+    n4 = bus_frame_encode(BUS_T_OTA_BUS_KEY, kbus, sizeof(kbus), big);
+    u4 = bus_frame_parse(big, n4, &f4);
+    assert(u4 == (int)n4 && f4.type == BUS_T_OTA_BUS_KEY && f4.len == 32);
+    assert(memcmp(f4.body, kbus, 32) == 0);          /* key bytes bit-exact */
+    uint8_t ack_msg[11];
+    size_t aml = bus_ota_bus_ack_mac_msg(ack_msg);
+    assert(aml == 11 && memcmp(ack_msg, "ota-bus-ack", 11) == 0);
+    uint8_t ack8[BUS_OTA_BUS_ACK_LEN];
+    for (int i = 0; i < BUS_OTA_BUS_ACK_LEN; i++) {
+        ack8[i] = (uint8_t)(0xE0 + i);
+    }
+    n4 = bus_frame_encode(BUS_T_OTA_BUS_KEY_ACK, ack8, BUS_OTA_BUS_ACK_LEN,
+                          big);
+    u4 = bus_frame_parse(big, n4, &f4);
+    assert(u4 == (int)n4 && f4.type == BUS_T_OTA_BUS_KEY_ACK &&
+           f4.len == BUS_OTA_BUS_ACK_LEN && f4.body[0] == 0xE0 &&
+           f4.body[7] == 0xE7);                       /* prefix survives CRC */
+
     printf("ALL BUS ROUND-TRIP TESTS PASS\n");
     return 0;
 }

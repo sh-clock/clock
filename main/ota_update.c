@@ -82,6 +82,7 @@
 
 #include "ota_update.h"
 #include "bus_client.h"
+#include "setup_channel.h"   /* setup_channel_ota_enroll_result (panel) */
 #include <ed25519.h>
 
 static const char *TAG = "ota";
@@ -336,16 +337,19 @@ void ota_update_on_key_frame(const bus_ota_key_t *f)
              (unsigned)installed_epoch);
 }
 
-void ota_update_enroll_bus_mac(const uint8_t k_ota_bus[32])
+/* v5.11 (wave-7 F4): the P4's half of the K_ota_bus export dance.
+ * Returns true iff the NVS write committed — the caller (ota task)
+ * answers BUS_T_OTA_BUS_KEY_ACK only on a key it demonstrably holds. */
+bool ota_update_enroll_bus_mac(const uint8_t k_ota_bus[32])
 {
     if (!k_ota_bus) {
-        return;
+        return false;
     }
     ota_ensure_init();
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
         ESP_LOGE(TAG, "otakey NVS open failed — busmac not enrolled");
-        return;
+        return false;
     }
     esp_err_t e = nvs_set_blob(h, NVS_BUSMAC, k_ota_bus, 32);
     if (e == ESP_OK) {
@@ -354,9 +358,10 @@ void ota_update_enroll_bus_mac(const uint8_t k_ota_bus[32])
     nvs_close(h);
     if (e == ESP_OK) {
         ESP_LOGI(TAG, "K_ota_bus enrolled — OTA control frames authenticated");
-    } else {
-        ESP_LOGE(TAG, "busmac NVS write failed: %d", e);
+        return true;
     }
+    ESP_LOGE(TAG, "busmac NVS write failed: %d", e);
+    return false;
 }
 
 /* ---- §18.4 bus-streaming OTA (D1 closure) --------------------------------
@@ -402,6 +407,82 @@ static volatile bool s_rx_full;
 static volatile bool s_abort_pend;
 static volatile uint8_t s_abort_reason;
 static TaskHandle_t s_task;
+
+/* v5.11 (wave-7 F4) K_ota_bus enrollment mailbox: the bus rx task
+ * (BUS_T_OTA_BUS_KEY) copies the 32 raw bytes here and wakes the same
+ * ota task, which does the NVS write + the proof-of-hold ACK off the
+ * rx hot path. One slot is enough: the export happens exactly once
+ * per pairing and the engine re-exports (at most once) only after a
+ * 2 s timeout, by which time this slot has long been drained; a key
+ * arriving while one is still pending is dropped without
+ * acknowledgement — the engine's re-export is the retry. */
+static uint8_t s_buskey_pend[32];
+static volatile bool s_buskey_full;
+
+/* The ota task's half of the enrollment dance: persist the key, then
+ * answer BUS_T_OTA_BUS_KEY_ACK = HMAC-SHA256(key, "ota-bus-ack")[0..8)
+ * — the ack is computed under the key that just committed, so it is a
+ * proof the P4 HOLDS K_ota_bus, not merely that a frame arrived. The
+ * result also reaches the pairing panel (state 3 on failure): a
+ * "paired" clock must not hide a dead OTA path. */
+static void on_bus_key(const uint8_t key[32])
+{
+    bool ok = ota_update_enroll_bus_mac(key);
+    if (ok) {
+        uint8_t msg[11];
+        size_t mlen = bus_ota_bus_ack_mac_msg(msg);
+        uint8_t mac[BUS_OTA_BUS_ACK_MAC_LEN];
+        if (hmac_compute(key, msg, mlen, mac) == PSA_SUCCESS) {
+            bus_client_ota_bus_key_ack(mac);
+        } else {
+            /* The key IS enrolled; only the proof failed to compute.
+             * No ack -> the engine re-exports -> a fresh enroll+ack
+             * attempt. Report success to the panel either way: the
+             * P4's store is the truth this side owns. */
+            ESP_LOGE(TAG, "K_ota_bus ack HMAC failed — engine will "
+                     "re-export (enroll itself succeeded)");
+        }
+    }
+#if defined(CONFIG_CLOCK_SETUP_CHANNEL) && CONFIG_CLOCK_SETUP_CHANNEL
+    setup_channel_ota_enroll_result(ok);
+#else
+    if (!ok) {
+        ESP_LOGE(TAG, "K_ota_bus enroll failed and no pairing panel is "
+                 "compiled (CLOCK_SETUP_CHANNEL off)");
+    }
+#endif
+}
+
+/* bus rx task entry for BUS_T_OTA_BUS_KEY: admission + copy + wake —
+ * never blocks, never writes flash (same contract as
+ * ota_update_on_stream_frame). */
+static void ota_stream_task(void *arg);   /* defined below */
+
+void ota_update_on_bus_key_frame(const uint8_t *body, uint16_t len)
+{
+    if (len != 32) {
+        ESP_LOGW(TAG, "OTA_BUS_KEY wrong size (%u) — dropped", (unsigned)len);
+        return;
+    }
+    if (!s_task) {
+        /* First flash-bound frame ever: create the handler task here
+         * (this runs only in the bus rx task — no create race, the
+         * same lazy-spawn rule as on_stream_frame below). */
+        if (xTaskCreate(ota_stream_task, "ota_stream", 8192, NULL, 5,
+                        &s_task) != pdPASS) {
+            ESP_LOGE(TAG, "ota task alloc failed — key frame dropped");
+            return;
+        }
+    }
+    if (s_buskey_full) {
+        /* Pending enroll not yet drained: drop; the engine's ack
+         * timeout re-export is the retry path. */
+        return;
+    }
+    memcpy(s_buskey_pend, body, 32);
+    s_buskey_full = true;
+    xTaskNotifyGive(s_task);
+}
 
 /* Session state, owned by the ota task alone (the bus rx task reads
  * s_active only to skip duplicate offers). */
@@ -707,7 +788,10 @@ static void on_abort(uint8_t reason)
 /* ---- ota task ------------------------------------------------------------
  * esp_ota_begin's partition erase takes seconds and every block costs a
  * flash write — this task keeps all of that OFF the bus rx task
- * (heartbeats, TIME, ROWS_BATCH keep flowing while an update streams). */
+ * (heartbeats, TIME, ROWS_BATCH keep flowing while an update streams).
+ * Since v5.11 (wave-7 F4) it also owns the pairing-time K_ota_bus
+ * enroll + proof-of-hold ACK — an NVS write that used to run inline in
+ * the bus rx handler (the wave-6 audit's rx-hot-path finding). */
 static void ota_stream_task(void *arg)
 {
     (void)arg;
@@ -739,6 +823,19 @@ static void ota_stream_task(void *arg)
             }
             on_abort(s_abort_reason);
             continue;
+        }
+        if (s_buskey_full) {
+            /* v5.11 wave-7 F4: the pairing-time K_ota_bus enroll —
+             * drained BEFORE the streaming slot (a pairing never
+             * overlaps a stream: the export fires the moment the
+             * sealed payload lands) and WITHOUT `continue`, so a
+             * streaming frame that shares this wake is still served
+             * below. */
+            uint8_t key[32];
+            memcpy(key, s_buskey_pend, 32);
+            s_buskey_full = false;
+            on_bus_key(key);
+            memset(key, 0, sizeof(key));
         }
         if (!s_rx_full) {
             continue;   /* spurious wake: nothing queued */

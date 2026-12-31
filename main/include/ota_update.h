@@ -94,11 +94,23 @@ void ota_update_on_avail(const bus_ota_avail_t *a);
 void ota_update_on_stream_frame(uint8_t type, const uint8_t *body,
                                 uint16_t len);
 
-/* setup_channel_on_announce (v5.4 pairing): enroll the K_ota_bus this
- * side derived (HKDF info "clock-v5/ota/bus" over the same X25519
- * shared secret as K_aes/K_auth) into NVS "otakey"/"busmac" — the
- * only P4-held pairing secret, guarding just the OTA control frames. */
-void ota_update_enroll_bus_mac(const uint8_t k_ota_bus[32]);
+/* bus_client RX (BUS_T_OTA_BUS_KEY, v5.10 F4 / v5.11 wave-7): the
+ * engine's pairing-time K_ota_bus export. Runs in the bus rx task:
+ * exact-size (32) admission, copy into a one-slot pending buffer,
+ * wake the ota task — no flash touched here. The ota task enrolls the
+ * key via ota_update_enroll_bus_mac(), sends the proof-of-hold
+ * BUS_T_OTA_BUS_KEY_ACK, and reports the result to the pairing panel
+ * (setup_channel_ota_enroll_result). A frame arriving while a prior
+ * key is still pending is dropped without acknowledgement (the
+ * engine's ack-timeout re-export is the retry). */
+void ota_update_on_bus_key_frame(const uint8_t *body, uint16_t len);
+
+/* The P4's half of the v5.10/v5.11 pairing export: persist K_ota_bus
+ * to NVS "otakey"/"busmac" — the only P4-held pairing secret, guarding
+ * just the OTA control frames. Called on the ota task since v5.11 (the
+ * bus rx task used to call it inline, touching flash on the hot path).
+ * Returns true iff the NVS write committed. */
+bool ota_update_enroll_bus_mac(const uint8_t k_ota_bus[32]);
 
 #ifdef __cplusplus
 }

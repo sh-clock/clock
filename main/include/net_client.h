@@ -47,6 +47,13 @@ void net_config_ingest(const char *cfg, size_t len);
 /* Drop the delivered-row cache (test/hygiene hook: cold engine). */
 void net_rows_cache_reset(void);
 
+/* Monotonic delivered-row cache diagnostics (wave-7): wholesale pool
+ * resets (a full-refetch session) and compaction passes (dead-byte
+ * reclaims). Read as deltas around a scenario; NOT cleared by
+ * net_rows_cache_reset. */
+uint32_t net_rows_cache_wrap_count(void);
+uint32_t net_rows_cache_compact_count(void);
+
 /* Re-emit the cached plaintext of ONE row (the §9a R1 keep-the-cache
  * paths: stale envelope served / GET failed — the P4 still gets our
  * best known content). Returns false when the id is not cached. */

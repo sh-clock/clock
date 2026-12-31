@@ -166,8 +166,10 @@ extern "C" {
  * vers now flow into a P4-side ver floor in rows_batch_apply — no new
  * frame id, no layout change; the ROWS_BATCH hdr ver field existed
  * since v5.4) and the K_ota_bus enrollment frame (BUS_T_OTA_BUS_KEY,
- * appended at the end, no renumbering). */
-#define BUS_PROTO_VER 0x050A
+ * appended at the end, no renumbering). 0x050B by the enrollment ACK
+ * (BUS_T_OTA_BUS_KEY_ACK, wave-7 F4: additive frame id only, no
+ * existing layout changed — see the 0x8D note below). */
+#define BUS_PROTO_VER 0x050B
 #define BUS_FRAME_OVERHEAD 10              // magic(2)+ver+type+len(2)=6 header + crc(4) after body
 #define BUS_BODY_MAX 65535                 // len is u16
 #define BUS_UART_BAUD 2000000              // ">= 2 Mbaud" per §18.4
@@ -238,6 +240,24 @@ extern "C" {
                                            // enroll_bus_mac(); see the v5.10
                                            // note at the top of this file.
                                            // Appended at the END.
+#define BUS_T_OTA_BUS_KEY_ACK 0x8D        // v5.11 (wave-7 F4): 8 bytes —
+                                           // the P4's PROOF OF HOLDING the
+                                           // enrolled K_ota_bus: the first
+                                           // 8 bytes of
+                                           // HMAC-SHA256(K_ota_bus,
+                                           // "ota-bus-ack") (message built
+                                           // by bus_ota_bus_ack_mac_msg).
+                                           // Sent by the P4's ota task
+                                           // AFTER the NVS enroll commit;
+                                           // the engine verifies it before
+                                           // considering pairing complete
+                                           // (on timeout/mismatch it
+                                           // re-exports the key ONCE, then
+                                           // reports the desync — a lost
+                                           // frame or failed NVS write can
+                                           // no longer leave engine=NEW /
+                                           // P4=OLD one-sided). Appended at
+                                           // the END, no renumbering.
 
 /* --- X25519 setup channel (§8.5, v5.8) -------------------------------------
  *
@@ -350,6 +370,10 @@ typedef struct __attribute__((packed)) {
  * hole: the engine now GENERATES K_ota_bus at pairing completion,
  * stores it in its own NVS and exports the raw 32 bytes to the P4 as
  * BUS_T_OTA_BUS_KEY (bus-scoped secret the P4 itself needs; §18.5).
+ * v5.11 closes the reliability half of that export: the P4 answers
+ * with BUS_T_OTA_BUS_KEY_ACK (0x8D) after the NVS enroll commits, so
+ * a lost frame or failed write is DETECTED engine-side instead of
+ * silently desyncing the two stores until the next re-pair.
  * The frame formats and the verification code below are unchanged.
  *
  * The engine cannot know whether the P4 already has a key installed,
@@ -647,6 +671,24 @@ static inline size_t bus_ota_start_mac_msg(uint8_t out[12], uint32_t ver)
     out[10] = (uint8_t)(ver >> 16);
     out[11] = (uint8_t)(ver >> 24);
     return 12;
+}
+
+/* v5.11 (wave-7 F4): the K_ota_bus enrollment ACK body. The P4 seals
+ * it under the key it JUST enrolled (proof it HOLDS the bytes, not
+ * merely that a frame arrived), the engine compares against the same
+ * HMAC over its own stored key. Body = the FIRST 8 bytes of the
+ * 32-byte HMAC — 64 bits, collision-forgery odds 2^-64 against a
+ * guessing P4 that never received the key (the bus is physical and
+ * out of scope anyway, §18.5; this is a reliability proof, not the
+ * trust boundary). Shared inline like the builders above so the two
+ * personalities cannot diverge on the message. Host-testable (pure). */
+#define BUS_OTA_BUS_ACK_LEN 8
+#define BUS_OTA_BUS_ACK_MAC_LEN 32   /* full HMAC; wire body is the [0..8) prefix */
+
+static inline size_t bus_ota_bus_ack_mac_msg(uint8_t out[11])
+{
+    memcpy(out, "ota-bus-ack", 11);
+    return 11;
 }
 
 /* Downgrade gate for offers/BEGINs (LE ver u32, monotonic versions):
