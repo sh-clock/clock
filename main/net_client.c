@@ -236,10 +236,19 @@ static size_t json_container_end(const char *s, size_t end, size_t open)
  * its '}'): a proper key/value walk, immune to field order and to
  * "id"-shaped text inside other values (the value of a string field
  * cannot contain an unescaped quote, so a key token can only be a
- * key). Returns false if the object has no well-formed id; *ver_out /
- * *have_ver report the manifest ver when present (F1/§9a R1: it feeds
- * the skip-if-unchanged check; a row without a ver is simply fetched). */
-static bool manifest_row_parse(const char *s, size_t open, size_t close,
+ * key). MANIFEST_NO_ID: no well-formed id (skip the row).
+ * MANIFEST_BAD_VER: the id is usable but the ver is malformed — the
+ * caller MUST fetch the row and let the strict envelope ver decide
+ * (never a miss, S52 F1.2). MANIFEST_OK: *ver_out/*have_ver report
+ * the manifest ver when present (F1/§9a R1: it feeds the
+ * skip-if-unchanged check; a row without a ver is simply fetched). */
+typedef enum {
+    MANIFEST_NO_ID = 0,
+    MANIFEST_OK = 1,
+    MANIFEST_BAD_VER = 2,
+} manifest_parse_t;
+
+static manifest_parse_t manifest_row_parse(const char *s, size_t open, size_t close,
                                char *id_out /* 65 bytes */,
                                uint32_t *ver_out, bool *have_ver)
 {
@@ -251,7 +260,7 @@ static bool manifest_row_parse(const char *s, size_t open, size_t close,
             i++;
         }
         if (i >= close || s[i] != '"') {
-            return false;
+            return MANIFEST_NO_ID;
         }
         i++;
         size_t ks = i;
@@ -259,7 +268,7 @@ static bool manifest_row_parse(const char *s, size_t open, size_t close,
             i++;
         }
         if (i >= close) {
-            return false;
+            return MANIFEST_NO_ID;
         }
         char key[16] = { 0 };
         size_t kn = i - ks;
@@ -272,14 +281,14 @@ static bool manifest_row_parse(const char *s, size_t open, size_t close,
             i++;
         }
         if (i >= close || s[i] != ':') {
-            return false;
+            return MANIFEST_NO_ID;
         }
         i++;
         while (i < close && is_ws(s[i])) {
             i++;
         }
         if (i >= close) {
-            return false;
+            return MANIFEST_NO_ID;
         }
         if (strcmp(key, "id") == 0 && s[i] == '"') {
             i++;
@@ -288,11 +297,11 @@ static bool manifest_row_parse(const char *s, size_t open, size_t close,
                 i++;
             }
             if (i >= close) {
-                return false;
+                return MANIFEST_NO_ID;
             }
             size_t vn = i - vs;
             if (vn < 1 || vn > 64) {   /* §6: 1..64 (F6) */
-                return false;
+                return MANIFEST_NO_ID;
             }
             memcpy(id_out, s + vs, vn);
             id_out[vn] = 0;
@@ -300,21 +309,25 @@ static bool manifest_row_parse(const char *s, size_t open, size_t close,
             i++;   /* past the closing quote: the value-skip below must
                     * not mistake it for an opening one */
         } else if (strcmp(key, "ver") == 0 && s[i] >= '0' && s[i] <= '9') {
-            /* strict u32 (S51 audit P2): a manifest ver that overflows
-             * u32 must be REJECTED, not silently wrapped — a wrapped
-             * value could equal the cached ver and pin stale content
-             * forever (same law as extract_u32_field, net_rows.c).
-             * A fractional tail ("ver":1.5) is likewise malformed. */
+            /* strict u32 (S51 audit P2 + S52 F1.3): a manifest ver that
+             * overflows u32, is fractional, or carries exponent
+             * notation ("1e5" — the digits stop at 'e' and the old
+             * code pinned ver=1) is malformed. Return PARSE_BAD_VER so
+             * the caller FETCHES the row: the envelope's own ver parse
+             * (extract_u32_field) is strict and applies the floor — a
+             * garbage manifest ver must degrade to a fetch, never to a
+             * skip (S52 F1.2: the skip path counted a miss and could
+             * sweep a LIVE alarm after two sessions). */
             uint64_t v = 0;
             while (i < close && s[i] >= '0' && s[i] <= '9') {
                 v = v * 10u + (uint64_t)(s[i] - '0');
                 if (v > 0xFFFFFFFFull) {
-                    return false;
+                    return MANIFEST_BAD_VER;
                 }
                 i++;
             }
-            if (i < close && s[i] == '.') {
-                return false;   /* fractional ver: not a u32 */
+            if (i >= close || (s[i] != ',' && s[i] != '}' && !is_ws(s[i]))) {
+                return MANIFEST_BAD_VER;  /* ".5" / "e5" / garbage tail */
             }
             *ver_out = (uint32_t)v;
             *have_ver = true;
@@ -329,13 +342,13 @@ static bool manifest_row_parse(const char *s, size_t open, size_t close,
                 i++;
             }
             if (i >= close) {
-                return false;
+                return MANIFEST_NO_ID;
             }
             i++;
         } else if (s[i] == '[' || s[i] == '{') {
             size_t e = json_container_end(s, close, i);
             if (e == (size_t)-1) {
-                return false;
+                return MANIFEST_NO_ID;
             }
             i = e + 1;
         } else {
@@ -353,7 +366,7 @@ static bool manifest_row_parse(const char *s, size_t open, size_t close,
         }
         break;
     }
-    return have_id;
+    return have_id ? MANIFEST_OK : MANIFEST_NO_ID;
 }
 
 /* §6 id charset: [a-z0-9:-], 1..64 chars — the id is spliced into a
@@ -454,14 +467,23 @@ static size_t sync_rows(void)
         char id[65];
         uint32_t mver = 0;
         bool have_ver = false;
-        if (!manifest_row_parse(manifest, p, row_end, id, &mver, &have_ver) ||
-            !manifest_id_ok(id)) {
+        manifest_parse_t mp = manifest_row_parse(manifest, p, row_end, id,
+                                                 &mver, &have_ver);
+        if (mp == MANIFEST_BAD_VER) {
+            /* S52 F1.2: a malformed manifest ver is NOT a miss — the
+             * row is fetched and the strict ENVELOPE ver decides. (The
+             * old skip path counted a miss and, after two sessions,
+             * swept a LIVE alarm — the exact P1 the two-miss rule
+             * exists to prevent.) */
+            ESP_LOGW(TAG, "manifest: malformed ver for %s - fetching", id);
+        }
+        if ((mp == MANIFEST_NO_ID) || !manifest_id_ok(id)) {
             ESP_LOGW(TAG, "manifest: bad row id (row %u) - skipped",
                      (unsigned)fetched);
             skipped++;
         } else {
             bool need_get = true;
-            if (have_ver &&
+            if (have_ver && mp == MANIFEST_OK &&
                 net_rows_row_live(id, mver) == NET_ROW_EMIT) {
                 need_get = false;   /* unchanged: re-emitted from cache */
                 reemitted++;

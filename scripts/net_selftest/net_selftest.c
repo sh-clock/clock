@@ -2043,6 +2043,88 @@ int main(void)
               "reader keeps its newer state)");
     }
 
+    /* ============ T28: S52 F1.2 malformed manifest ver ============== */
+    {
+        banner("T28 malformed manifest ver degrades to FETCH, never a miss");
+        rows_reset();
+        caches_reset();
+        row_add("alm:99999999-0000-4000-8000-00000000000a", 1, 1,
+                "{\"kind\":\"weekly\",\"days\":127,\"hh\":7,\"mm\":15,"
+                "\"label\":\"BadVer\",\"enabled\":true,"
+                "\"require_exit\":false}");
+        /* session 1: healthy manifest caches the alarm */
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(alarm_count() == 1, "T28 fixture: alarm cached");
+        /* two sessions whose manifest ver is garbage (exponent
+         * notation + u32 overflow): the row is FETCHED (envelope ver
+         * is strict) and delivered — the alarm must never be swept
+         * (pre-fix: the skip path counted misses and swept it). */
+        for (int round = 0; round < 2; round++) {
+            s_manifest_len = (size_t)snprintf(s_manifest, sizeof(s_manifest),
+                "{\"rows\":[{\"id\":\"alm:99999999-0000-4000-8000-00000000000a\","
+                "\"ver\":%s}]}", round ? "99999999999" : "1e5");
+            fake_http_serve("/rows/alm:99999999-0000-4000-8000-00000000000a",
+                            200, s_rows[0].env, strlen(s_rows[0].env));
+            (void)run_sync_working_set();
+            wire_drain(-1);
+        }
+        check(alarm_count() == 1 &&
+              alarm_find_label("BadVer", &(clock_alarm_t){0}),
+              "T28 a malformed manifest ver NEVER sweeps the live "
+              "alarm (S52 F1.2: fetch-instead-of-skip)");
+    }
+
+    /* ============ T29: S52 F1.1 multi-writer manifest > 12 ========== */
+    {
+        banner("T29 13-alarm manifest (two writers at cap) keeps the sweep alive");
+        rows_reset();
+        caches_reset();
+        for (int i = 0; i < 13; i++) {
+            char id[64], pt[160];
+            snprintf(id, sizeof(id),
+                     "alm:77777777-0000-4000-8000-%012d", i);
+            snprintf(pt, sizeof(pt),
+                     "{\"kind\":\"weekly\",\"days\":127,\"hh\":6,\"mm\":%d,"
+                     "\"label\":\"W13-%d\",\"enabled\":true,"
+                     "\"require_exit\":false}", i, i);
+            row_add(id, 1, 1, pt);
+        }
+        manifest_build(0);
+        (void)run_sync_working_set();
+        wire_drain(-1);
+        check(alarm_count() == CLOCK_ALARM_MAX,
+              "T29 fixture: 13 delivered, 12 cached (display cap)");
+        /* three sessions WITHOUT row 0 (a writer deleted it): the
+         * marker of each sync sweeps against the PREVIOUS session's
+         * seen set, so round 0 keeps (seen from the fixture session),
+         * round 1 records the first miss, round 2 sweeps. The sweep
+         * must still fire (pre-fix: 13 seen > 12-slot set = overflow
+         * -> sweep permanently disabled). */
+        for (int round = 0; round < 3; round++) {
+            s_manifest_len = (size_t)snprintf(s_manifest, sizeof(s_manifest),
+                "{\"rows\":[");
+            for (int i = 1; i < 13; i++) {
+                s_manifest_len += (size_t)snprintf(
+                    s_manifest + s_manifest_len,
+                    sizeof(s_manifest) - s_manifest_len, "%s%s",
+                    i > 1 ? "," : "", s_rows[i].mrow);
+            }
+            s_manifest_len += (size_t)snprintf(
+                s_manifest + s_manifest_len,
+                sizeof(s_manifest) - s_manifest_len, "]}");
+            (void)run_sync_working_set();
+            wire_drain(-1);
+        }
+        check(alarm_count() == CLOCK_ALARM_MAX &&
+              !alarm_find_label("W13-0", &(clock_alarm_t){0}) &&
+              alarm_find_label("W13-12", &(clock_alarm_t){0}),
+              "T29 a deleted alarm still sweeps under a 13-alarm "
+              "manifest (S52 F1.1) — and the freed slot admits the "
+              "previously over-cap 13th alarm");
+    }
+
     printf("\n%d checks, %d failures\n", s_checks, s_fails);
     if (s_fails == 0) {
         printf("NET INGEST SELFTEST PASSED\n");

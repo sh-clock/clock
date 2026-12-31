@@ -381,7 +381,19 @@ void clock_row_cache_todo_merge(const clock_todo_t *todo)
  * degraded-window walk. last_fired bookkeeping is independent of row
  * presence by construction (alarm_state.c NVS, §9a R2), and swept rows
  * keep their NVS last_fired — harmless if the row ever returns. */
-static char s_alm_seen[CLOCK_ALARM_MAX][41];   /* "alm:"+uuid4 == 40+NUL */
+/* Seen-set capacity: INDEPENDENT of the 12-alarm cache cap. §11's
+ * cap-12 is per-WRITER discipline — the server enforces nothing, so
+ * two writers legally produce a 24-alarm manifest (S52 audit F1.1:
+ * the old CLOCK_ALARM_MAX-sized set overflowed there, permanently
+ * disabling the sweep). The seen-set records ids at DELIVERY time
+ * (row_json.c, before the cache merge), so a set of 64 tracks every
+ * delivered id even when the over-cap ones never enter the cache;
+ * the sweep then still distinguishes "delivered" from "absent".
+ * 64 x 41B = 2.6 KiB static. Overflow beyond 64 distinct delivered
+ * alarms in one session (4+ writers all at cap) remains fail-safe
+ * keep. */
+#define ALM_SEEN_MAX 64
+static char s_alm_seen[ALM_SEEN_MAX][41];   /* "alm:"+uuid4 == 40+NUL */
 static size_t s_alm_seen_n;
 /* Two-miss rule (S51 audit P1): an alarm id is swept only when it was
  * NOT delivered in TWO consecutive complete sessions. One missed
@@ -389,12 +401,12 @@ static size_t s_alm_seen_n;
  * >1 KiB, pool wrap, or the RAM cache is cold after an engine
  * reboot) — must never erase a live alarm: absence of DELIVERY is not
  * proof of absence from the MANIFEST. First miss goes here; the next
- * marker sweeps only ids that missed again. */
+ * marker sweeps only ids that missed again. Bounded by the cache cap
+ * (only CACHED ids are ever recorded as misses). */
 static char s_alm_missed[CLOCK_ALARM_MAX][41];
 static size_t s_alm_missed_n;
-/* Seen-set overflow (contrived >12-alarm manifest, §11 cap-12):
- * fail-safe — a session whose live set we could not fully record
- * must not sweep anything. */
+/* Seen-set overflow (>64 delivered alarms): fail-safe — a session
+ * whose live set we could not fully record must not sweep anything. */
 static bool s_alm_seen_overflow;
 
 /* An alarm row was delivered this session (row_json.c, BEFORE the
@@ -413,7 +425,7 @@ void clock_row_cache_alarm_seen(const char *id)
             return;
         }
     }
-    if (s_alm_seen_n < CLOCK_ALARM_MAX) {
+    if (s_alm_seen_n < ALM_SEEN_MAX) {
         strlcpy(s_alm_seen[s_alm_seen_n], id, sizeof(s_alm_seen[0]));
         s_alm_seen_n++;
     } else {
