@@ -161,6 +161,11 @@ jobs:
         run: bash scripts/sas_s24_selftest/run.sh
       - name: Sensor-history store selftest (real sensor_history.c, 7 modes)
         run: bash scripts/history_selftest/run.sh
+      # LD6003 frame codec vs the owner's working example (wave 11A):
+      # session 34's functional proof was scratch-only; this pins the
+      # 55AA/0x30/sum16-BE layout and the owner's capture bytes in CI.
+      - name: LD6003 frame codec selftest (real ld6003_frame.c, owner-example vectors)
+        run: bash scripts/ld6003_gate/run.sh
       - name: OTA Ed25519 selftest (vendored verify subset, RFC 8032 + 256 KiB image)
         run: bash scripts/ota_selftest.sh
       - name: OTA stream/epoch selftest (real bus_proto.c OTA gates + key rotation)
