@@ -569,10 +569,29 @@ static void statusbar_tick(void)
 int g_tap_ring_count;                    /* RING events seen (fire count) */
 int64_t g_ring_anchor_us;                /* virt time of the last RING */
 
+/* the queue tap in stress_model_fake.c (ONE file-scope extern decl —
+ * a second block-local extern of the anonymous struct type would
+ * conflict with this one within the TU) */
+extern struct { int kind; char alm[48]; } g_tap[64];
+extern int g_tap_n;
+
+/* dualalarm (wave-10): did the drain log a given kind for an alarm? */
+static bool ev_seen(const char *kind, const char *alm)
+{
+    int want = strcmp(kind, "RING") == 0 ? CLOCK_ALARM_RING :
+               strcmp(kind, "SNOOZED") == 0 ? CLOCK_ALARM_SNOOZED :
+               strcmp(kind, "MISSED") == 0 ? CLOCK_ALARM_MISSED :
+               CLOCK_ALARM_SILENCED;
+    for (int i = 0; i < g_tap_n; i++) {
+        if (g_tap[i].kind == want && strcmp(g_tap[i].alm, alm) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void audio_drain(void)
 {
-    extern struct { int kind; char alm[48]; } g_tap[64];
-    extern int g_tap_n;
     stress_run_task("alarm_audio", 1);
     while (g_tap_ring < g_tap_n) {
         const char *k = g_tap[g_tap_ring].kind == CLOCK_ALARM_RING ? "RING" :
@@ -589,6 +608,7 @@ static void audio_drain(void)
     }
     track_mode("audio");
 }
+
 
 /* ONE virtual second of the app (mirrors app_main.c task wiring):
  *   sensor_task: poll -> history push -> alarm_engine_set_presence
@@ -2069,8 +2089,173 @@ static void scenario_alarmswitch(void)
 }
 
 
-/* ---- 8. WAKE WORD (S35 INMP441: night on/off) ------------------------ */
+/* ---- 7b. NIGHT_SLEEP dead-LD6003 escape (wave-10 P1) ------------------
+ * Enter NIGHT_SLEEP with the LD6003 DISCONNECTED, then brighten the
+ * room: exit rule b (lux + presence) can never fire with a dead radar
+ * (presence stuck false), so the 120 s bright-room dead-sensor escape
+ * (power_modes.c, symmetric to the DAY_IDLE dead-radar lockout) is
+ * the only honest way out to NIGHT_STANDBY. Control phase: same
+ * bright room with a CONNECTED LD6003 that sees nobody — absence is
+ * "nobody home", not "sensor gone", and must NOT trigger the escape.
+ * World hygiene: restores every g_world field it touches (the
+ * scenarios after this share the process-world statics per run, but
+ * each scenario runs in its own process via run_all.sh; the restore
+ * keeps the file's per-scenario convention). */
+static void scenario_nightescape(void)
+{
+    seed_alarms(0);
+    seed_local(2026, 12, 18, 23, 10, 0);   /* night window, dark */
+    g_world.lux = 2.0f;
+    g_world.person_present = false;
+    g_world.hr_valid = false;
+    g_world.ld6003_connected = false;      /* the LD6003 is GONE */
+    g_world.ld2450_target = false;
+    g_world.ld2450_moving = false;
+    apply_world();
+    run_seconds(2, 0);
+    assert_log("ne_start_sleep",
+               power_modes_get() == CLOCK_MODE_NIGHT_SLEEP,
+               "mode=%s (night + dark)",
+               clock_mode_name(power_modes_get()));
+    assert_log("ne_start_screen_off", g_pwr.screen == 0,
+               "screen=%d", g_pwr.screen);
 
+    /* light ON with the radar dead: escape after ~120 s sustained */
+    g_world.lux = 60.0f;
+    {
+        int waited = 0;
+        while (power_modes_get() == CLOCK_MODE_NIGHT_SLEEP && waited < 200) {
+            tick_second(0);
+            waited++;
+        }
+        assert_log("ne_escape_standby",
+                   power_modes_get() == CLOCK_MODE_NIGHT_STANDBY &&
+                   waited >= 120 && waited <= 190,
+                   "mode=%s after %d s bright+dead-LD6003 (escape window "
+                   "120..190 s; exit b could never fire: presence stuck "
+                   "false with the radar gone)",
+                   clock_mode_name(power_modes_get()), waited);
+        assert_log("ne_escape_screen_on", g_pwr.screen == 1,
+                   "screen=%d (NIGHT_STANDBY wakes the panel)",
+                   g_pwr.screen);
+    }
+
+    /* control: back to sleep, sensor PRESENT, bright room, nobody
+     * home -> absence must NOT read as a dead sensor: no escape. */
+    g_world.lux = 2.0f;
+    {
+        int waited = 0;
+        while (power_modes_get() != CLOCK_MODE_NIGHT_SLEEP && waited < 30) {
+            tick_second(0);
+            waited++;
+        }
+        assert_log("ne_back_to_sleep",
+                   power_modes_get() == CLOCK_MODE_NIGHT_SLEEP,
+                   "mode=%s (dark again demotes standby)",
+                   clock_mode_name(power_modes_get()));
+    }
+    g_world.ld6003_connected = true;
+    g_world.person_present = false;
+    g_world.hr_valid = false;
+    g_world.lux = 60.0f;
+    run_seconds(140, 0);
+    assert_log("ne_absence_no_escape",
+               power_modes_get() == CLOCK_MODE_NIGHT_SLEEP,
+               "mode=%s after 140 s bright with a CONNECTED radar seeing "
+               "nobody (absence != sensor-gone; only exit b applies and "
+               "presence is false -> stays asleep)",
+               clock_mode_name(power_modes_get()));
+
+    /* restore the world defaults for the scenarios' shared statics */
+    g_world.person_present = true;
+    g_world.hr_valid = true;
+    g_world.ld2450_target = true;
+    g_world.ld2450_moving = true;
+    g_world.lux = 137.0f;
+    printf("EVT RENDER phase=nightescape ticks=%d rendered=%d skipped=%d\n",
+           g_render_ticks, g_rendered, g_skipped);
+}
+
+/* ---- 8b. DUAL ALARM: one ends, the other keeps audio+LED (P2-3/4) ---
+ * Two require_exit alarms one minute apart. The exit proof ends the
+ * FIRST while the second still rings: the shared flash+ramp must keep
+ * running (the pre-fix executor stopped them unconditionally on any
+ * SILENCED/MISSED/SNOOZED). Also pins the P2-3 order: at ring time
+ * the LD6003 EN pin is already down while the ramp is audible. */
+static void scenario_dualalarm(void)
+{
+    clock_alarm_t a[2];
+    memset(a, 0, sizeof(a));
+    snprintf(a[0].id, sizeof(a[0].id),
+             "alm:88888888-8888-4888-8888-888888888888");
+    a[0].kind = CLOCK_ALARM_WEEKLY;
+    a[0].days = 0x7F; a[0].hh = 6; a[0].mm = 10;
+    snprintf(a[0].label, sizeof(a[0].label), "First");
+    a[0].enabled = true;
+    a[0].require_exit = true;
+    snprintf(a[1].id, sizeof(a[1].id),
+             "alm:99999999-9999-4999-8999-999999999999");
+    a[1].kind = CLOCK_ALARM_WEEKLY;
+    a[1].days = 0x7F; a[1].hh = 6; a[1].mm = 11;
+    snprintf(a[1].label, sizeof(a[1].label), "Second");
+    a[1].enabled = true;
+    a[1].require_exit = true;
+    clock_row_cache_replace(a, 2);
+
+    seed_local(2026, 12, 18, 6, 0, 0);
+    apply_world();
+    tick_second(0);
+    skip_until(2026, 12, 18, 6, 9);
+    run_seconds(60, 0);                    /* 06:10 first rings */
+    run_seconds(60, 0);                    /* 06:11 second rings */
+    assert_log("da_both_ringing",
+               g_tap_ring_count == 2 && alarm_is_active(),
+               "RINGs=%d, engine active=%d (both ringing)",
+               g_tap_ring_count, alarm_is_active());
+    assert_log("da_pwr_order_ld6003_down_ramp_up",
+               g_pwr.ld6003 == 0 && sim_hw_audio_volume() >= 5,
+               "ld6003_en=%d with volume=%d%% (P2-3: the EN pin is down "
+               "while the ramp is audible — radar before ramp)",
+               g_pwr.ld6003, sim_hw_audio_volume());
+
+    /* exit-proof the FIRST only: the SECOND keeps the shared audio/LED */
+    alarm_engine_notify_exit_proof(a[0].id, "2026-12-18");
+    tick_second(0);
+    audio_drain();
+    assert_log("da_first_silenced",
+               ev_seen("SILENCED", a[0].id) && alarm_is_active(),
+               "first ended (SILENCED), second still ringing");
+    assert_log("da_second_audio_kept",
+               sim_hw_audio_volume() >= 5,
+               "volume=%d%% after the FIRST alarm ended (P2-4: the "
+               "shared ramp must keep running for the second ring)",
+               sim_hw_audio_volume());
+    {
+        const uint8_t (*px)[3] = sim_hw_ws2812_pixels();
+        int lit = 0;
+        for (int i = 0; i < 8; i++) {
+            if (px[i][0] > 200 || px[i][1] > 200 || px[i][2] > 200) {
+                lit++;
+            }
+        }
+        assert_log("da_second_led_kept", lit > 0,
+                   "%d/8 WS2812 pixels lit (flash continues for the "
+                   "second ring)", lit);
+    }
+
+    /* end the second too: NOW the shared executors stop */
+    alarm_engine_notify_exit_proof(a[1].id, "2026-12-18");
+    tick_second(0);
+    audio_drain();
+    assert_log("da_last_end_stops_all",
+               !alarm_is_active() && sim_hw_audio_volume() == 0,
+               "active=%d volume=%d%% (nothing rings: flash+ramp stop)",
+               alarm_is_active(), sim_hw_audio_volume());
+    printf("EVT RENDER phase=dualalarm ticks=%d rendered=%d skipped=%d\n",
+           g_render_ticks, g_rendered, g_skipped);
+}
+
+/* ---- 8. WAKE WORD (S35 INMP441: night on/off) ------------------------ */
 static void scenario_wakeword(void)
 {
     seed_alarms(0);
@@ -3020,6 +3205,10 @@ int main(int argc, char **argv)
         scenario_historysparse();
     } else if (strcmp(scn, "wakeword") == 0) {
         scenario_wakeword();
+    } else if (strcmp(scn, "nightescape") == 0) {
+        scenario_nightescape();
+    } else if (strcmp(scn, "dualalarm") == 0) {
+        scenario_dualalarm();
     } else {
         fprintf(stderr, "unknown scenario %s\n", scn);
         return 2;

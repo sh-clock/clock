@@ -50,6 +50,11 @@
 
 static const char *TAG = "clock";
 
+/* wave-10 P2-5: set by boot() when the audio/LED HALs came up, so the
+ * degraded path never double-inits them (a second i2s_new_channel /
+ * RMT install would fail — and log noise hides the real cause). */
+static bool s_ws2812_up, s_audio_up;
+
 /* One-shot init of every subsystem; returns fatal errors honestly so
  * the UI can display a degraded-mode banner rather than reboot-loop. */
 static esp_err_t boot(void)
@@ -112,7 +117,9 @@ static esp_err_t boot(void)
     display_unlock();
 
     ESP_RETURN_ON_ERROR(sensor_hal_ws2812_init(), TAG, "ws2812");
+    s_ws2812_up = true;
     ESP_RETURN_ON_ERROR(sensor_hal_audio_init(), TAG, "audio");
+    s_audio_up = true;
     ESP_RETURN_ON_ERROR(sensor_hal_ssd1306_init(), TAG, "ssd1306");
 
     ESP_RETURN_ON_ERROR(alarm_engine_start(), TAG, "alarm engine");
@@ -138,11 +145,47 @@ void app_main(void)
 {
     esp_err_t err = boot();
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "boot failed: %s — running degraded (alarm only)",
+        ESP_LOGE(TAG, "boot failed: %s — running degraded (alarm priority)",
                  esp_err_to_name(err));
-        /* Degraded path: alarm authority still runs (L4), but no
-         * double-init of display/alarm engine (idempotent starts). */
-        alarm_engine_start();
+        /* Degraded path (wave-10 P2-5): the alarm authority still runs
+         * (L4), and alarms must stay AUDIBLE + LED-visible even when
+         * boot degraded — the whole point of L4 is that alarms do not
+         * depend on whichever subsystem failed. audio_alarm_start() is
+         * idempotent (no second executor task); the ws2812/audio HAL
+         * inits are attempted only if boot() never got to them, and a
+         * genuine I2S/RMT failure logs and continues (a display-only
+         * degrade must not mute alarms).
+         *
+         * LIMITATION, stated honestly: the clock face, the alarm
+         * BANNER and the SSD1306 statusbar are whatever boot() managed
+         * to bring up — if the degraded cause was the display, the
+         * alarm is sound+LED ONLY (no visual indication on the panel).
+         * The sensor task also stays down in this path, so power-mode
+         * automation and presence proofs do not run; alarms ring from
+         * the row cache exactly as L4 promises. */
+        static bool tried_ws2812, tried_audio;
+        if (!s_ws2812_up && !tried_ws2812) {
+            tried_ws2812 = true;
+            esp_err_t e = sensor_hal_ws2812_init();
+            if (e == ESP_OK) {
+                s_ws2812_up = true;
+            } else {
+                ESP_LOGE(TAG, "degraded: ws2812 init failed (%s) — LED "
+                         "alarm unavailable", esp_err_to_name(e));
+            }
+        }
+        if (!s_audio_up && !tried_audio) {
+            tried_audio = true;
+            esp_err_t e = sensor_hal_audio_init();
+            if (e == ESP_OK) {
+                s_audio_up = true;
+            } else {
+                ESP_LOGE(TAG, "degraded: audio init failed (%s) — alarms "
+                         "are SILENT (display-only)", esp_err_to_name(e));
+            }
+        }
+        alarm_engine_start();          /* idempotent */
+        audio_alarm_start();           /* idempotent (no double task) */
         if (xTaskCreate(ui_tick_task, "uitick", 6144, NULL, 7, NULL) != pdPASS) {
             ESP_LOGE(TAG, "degraded: no UI task");
         }

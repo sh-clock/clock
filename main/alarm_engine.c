@@ -41,7 +41,17 @@ static const char *TAG = "alarm";
 /* Switch-gated alarm helper: an alarm whose armed opts record carries
  * ALARM_OPT_SWITCH rings only while the hard toggle reads ON. Switch
  * off at fire time skips the minute WITHOUT consuming last_fired —
- * the alarm re-fires at its next matching day/time once switched on. */
+ * the alarm re-fires at its next matching day/time once switched on.
+ *
+ * KNOWN COST (wave-10 P3, deliberately NOT "fixed"): this opens+reads
+ * NVS once per alarm per 1 Hz tick (schedule_tick, hardsw_tick and
+ * alarm_engine_next_ts all call through here — up to ~3x12 reads/s).
+ * A per-id opts cache would need cross-task invalidation on every
+ * alarm_opts_store/clear (UI task) plus the row-cache replace path;
+ * the fake-NVS-backed in-memory host builds make a wrong cache
+ * silently wrong in tests too. The reads hit the NVS cache in RAM
+ * (nvs_open/get on a warm handle pair is a few hundred us) and the
+ * tick is 1 Hz — measured cost, accepted until a profile shows it. */
 static bool alarm_switch_gates(const clock_alarm_t *a)
 {
     alarm_opts_t o;
@@ -116,6 +126,7 @@ static void emit(clock_alarm_event_kind_t kind, const clock_alarm_t *a,
 /* Ring tracking (see the user-facing termination surface below): a
  * forward decl so ring() can feed it before the full block. */
 static void ring_track(const clock_alarm_t *a, const char *date);
+static void ring_untrack(const char *alm);
 
 static void ring(const clock_alarm_t *a, const char *date, uint32_t ts)
 {
@@ -136,6 +147,20 @@ static void schedule_tick(void)
 
     clock_alarm_t alarms[CLOCK_ALARM_MAX];
     size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
+
+    /* Minute-crossing detection (wave-10 P3): the old tm_sec==0 exact
+     * test missed any alarm minute the 1 Hz tick did not land on
+     * exactly (a GPS time jump, a stalled tick). Track the last
+     * tick's local minute; when the minute index advanced, every
+     * crossed minute is a fire candidate. A normal sec-0 tick crosses
+     * exactly one minute — the current one — so steady-state behavior
+     * is unchanged; a jump lands the skipped minutes once each (capped
+     * at one day of crossings so a wild jump cannot machine-gun a
+     * month of rings). */
+    static int64_t s_last_min = -1;
+    int64_t now_min = (int64_t)(local / 60);
+    int64_t cross_from = s_last_min;
+    s_last_min = now_min;
 
     for (size_t i = 0; i < n; i++) {
         const clock_alarm_t *a = &alarms[i];
@@ -158,31 +183,74 @@ static void schedule_tick(void)
             continue;
         }
         bool fire = false;
-        if (a->kind == CLOCK_ALARM_ONCE) {
-            int y = 2000 + ((a->date_packed >> 9) & 0x7F);
-            int m = (a->date_packed >> 5) & 0x0F;
-            int d = a->date_packed & 0x1F;
-            char date[11];
-            snprintf(date, sizeof(date), "%04d-%02d-%02d", y, m, d);
-            if (strcmp(date, today) == 0 && tmv.tm_hour == a->hh &&
-                tmv.tm_min == a->mm && tmv.tm_sec == 0) {
-                fire = true;
+        char fire_date[11] = { 0 };
+        if (cross_from >= 0 && now_min > cross_from) {
+            /* crossed-minute scan (jump-tolerant fire window) */
+            int64_t lo = cross_from + 1;
+            if (now_min - lo > 1440) {
+                lo = now_min - 1440;
             }
-        } else {
-            if ((a->days & day_bit_from_wday(tmv.tm_wday)) &&
-                tmv.tm_hour == a->hh && tmv.tm_min == a->mm && tmv.tm_sec == 0) {
-                fire = true;
+            for (int64_t m = lo; m <= now_min; m++) {
+                struct tm tmin;
+                time_t mt = (time_t)(m * 60);
+                localtime_r(&mt, &tmin);
+                char mdate[11];
+                strftime(mdate, sizeof(mdate), "%Y-%m-%d", &tmin);
+                /* per-minute last_fired suppression (a jump across
+                 * midnight must not re-fire yesterday's alarms) */
+                if (a->last_fired_date[0] &&
+                    strcmp(mdate, a->last_fired_date) <= 0) {
+                    continue;
+                }
+                bool hit = false;
+                if (a->kind == CLOCK_ALARM_ONCE) {
+                    int y = 2000 + ((a->date_packed >> 9) & 0x7F);
+                    int mo = (a->date_packed >> 5) & 0x0F;
+                    int d = a->date_packed & 0x1F;
+                    char date[11];
+                    snprintf(date, sizeof(date), "%04d-%02d-%02d", y, mo, d);
+                    hit = strcmp(date, mdate) == 0 &&
+                          tmin.tm_hour == a->hh && tmin.tm_min == a->mm;
+                } else {
+                    hit = (a->days & day_bit_from_wday(tmin.tm_wday)) &&
+                          tmin.tm_hour == a->hh && tmin.tm_min == a->mm;
+                }
+                if (hit) {
+                    fire = true;
+                    memcpy(fire_date, mdate, sizeof(fire_date));
+                    break;
+                }
+            }
+        } else if (tmv.tm_sec == 0) {
+            /* same-minute fallback: the exact legacy match */
+            if (a->kind == CLOCK_ALARM_ONCE) {
+                int y = 2000 + ((a->date_packed >> 9) & 0x7F);
+                int mo = (a->date_packed >> 5) & 0x0F;
+                int d = a->date_packed & 0x1F;
+                char date[11];
+                snprintf(date, sizeof(date), "%04d-%02d-%02d", y, mo, d);
+                if (strcmp(date, today) == 0 && tmv.tm_hour == a->hh &&
+                    tmv.tm_min == a->mm) {
+                    fire = true;
+                }
+            } else {
+                if ((a->days & day_bit_from_wday(tmv.tm_wday)) &&
+                    tmv.tm_hour == a->hh && tmv.tm_min == a->mm) {
+                    fire = true;
+                }
+            }
+            if (fire) {
+                memcpy(fire_date, today, sizeof(fire_date));
             }
         }
         if (fire) {
-            ESP_LOGI(TAG, "firing %s at %04d-%02d-%02d %02d:%02d",
-                     a->id, tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                     tmv.tm_hour, tmv.tm_min);
-            ring(a, today, (uint32_t)now);
+            ESP_LOGI(TAG, "firing %s at %s %02d:%02d",
+                     a->id, fire_date, a->hh, a->mm);
+            ring(a, fire_date, (uint32_t)now);
             /* Suppression: targeted update under the cache lock (never a
              * full-cache replace that could revert concurrent row edits). */
-            clock_row_cache_set_last_fired(a->id, today);
-            alarm_state_save(a->id, today);
+            clock_row_cache_set_last_fired(a->id, fire_date);
+            alarm_state_save(a->id, fire_date);
         }
     }
 }
@@ -192,23 +260,6 @@ static void schedule_tick(void)
  * Exit-proof termination lives BELOW (after end_one/the ring tracking
  * it needs): a validated proof must END the ringing alarm, not just
  * close the escalation slot. */
-
-void alarm_engine_silence(const char *alm)
-{
-    clock_alarm_t alarms[CLOCK_ALARM_MAX];
-    size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
-    for (size_t i = 0; i < n; i++) {
-        if (strcmp(alarms[i].id, alm) == 0 && !alarms[i].require_exit) {
-            emit(CLOCK_ALARM_SILENCED, &alarms[i], ring_date_of(alm),
-                 (uint32_t)clock_time_epoch());
-            for (int j = 0; j < ESCALATION_SLOTS; j++) {
-                if (g_eng.esc[j].active && strcmp(g_eng.esc[j].alm, alm) == 0) {
-                    g_eng.esc[j].active = false;
-                }
-            }
-        }
-    }
-}
 
 /* Snooze: re-ring in `minutes` minutes. Survives midnight (computed as an
  * absolute local-time re-ring, not hh/mm arithmetic) and survives row
@@ -263,6 +314,17 @@ static void snooze_tick(void)
             size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
             for (size_t k = 0; k < n; k++) {
                 if (strcmp(alarms[k].id, g_snooze[j].alm) == 0) {
+                    /* wave-10 P2-2: the row may have been disabled (or
+                     * hard-switch gated) while the snooze was pending —
+                     * a disabled alarm must NOT re-ring. Cancel the
+                     * snooze WITHOUT consuming last_fired: once the row
+                     * is re-enabled it fires at its next real hh:mm. */
+                    if (!alarms[k].enabled || alarm_switch_gates(&alarms[k])) {
+                        ESP_LOGI(TAG, "snooze of %s cancelled (row disabled "
+                                 "or switch-gated mid-snooze)",
+                                 g_snooze[j].alm);
+                        break;
+                    }
                     char date[11];
                     time_t local = (time_t)now + clock_time_tz_offset();
                     struct tm tmv;
@@ -466,6 +528,11 @@ static void escalation_tick(void)
         if (since_last >= 5 * 60) {
             if (since_first >= 360 * 60) {   // ESCALATION_MAX_MINUTES
                 g_eng.esc[i].active = false;
+                /* wave-10 P2-1: untrack BEFORE emit (end_one's order —
+                 * see below) so the MISSED alarm leaves
+                 * alarm_is_active() false: the banner comes down and
+                 * no later end path emits a spurious SILENCED. */
+                ring_untrack(g_eng.esc[i].alm);
                 clock_alarm_t alarms[CLOCK_ALARM_MAX];
                 size_t n = clock_row_cache_alarms(alarms, CLOCK_ALARM_MAX);
                 for (size_t k = 0; k < n; k++) {
@@ -590,20 +657,30 @@ bool alarm_is_active(void)
 
 /* End ONE ringing alarm: emits kind (the audio/LED executor listens on
  * the event queue), closes any escalation slot and stops tracking it.
- * Caller holds s_lock. */
+ * Caller holds s_lock.
+ *
+ * Order (wave-10 P2-4): ring_untrack runs BEFORE emit. The audio
+ * executor decides whether to stop the flash/ramp by querying
+ * alarm_is_active() when it receives the end event; with emit first, a
+ * racing audio task could dequeue the event while this alarm is still
+ * tracked, see "something rings" and never stop a LONE ring. Untrack
+ * first, and the event arrives with the ring set already updated. */
 static void end_one(const clock_alarm_t *a, clock_alarm_event_kind_t kind)
 {
     /* The §10 payload needs the occurrence date (occ = HMAC over
      * alm+date): use the date the alarm RANG on, not today (a snooze
      * or absence-proof after midnight still belongs to the ring's
-     * occurrence). */
-    emit(kind, a, ring_date_of(a->id), (uint32_t)clock_time_epoch());
+     * occurrence). Captured BEFORE untrack (ring_untrack memmoves the
+     * s_ring_date storage it points into). */
+    char rd[11];
+    snprintf(rd, sizeof(rd), "%s", ring_date_of(a->id));
     for (int j = 0; j < ESCALATION_SLOTS; j++) {
         if (g_eng.esc[j].active && strcmp(g_eng.esc[j].alm, a->id) == 0) {
             g_eng.esc[j].active = false;
         }
     }
     ring_untrack(a->id);
+    emit(kind, a, rd, (uint32_t)clock_time_epoch());
 }
 
 /* ---- exit proof (§10 ui->clock event, relayed by the C61; §18.3) --------

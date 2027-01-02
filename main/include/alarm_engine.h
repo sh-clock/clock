@@ -18,8 +18,9 @@ extern "C" {
 esp_err_t alarm_engine_start(void);
 QueueHandle_t alarm_engine_event_queue(void);
 
-/* UI callbacks for the alarm interaction model. */
-void alarm_engine_silence(const char *alm);
+/* UI callbacks for the alarm interaction model. alarm_engine_silence
+ * was removed (wave-10 P3): dead API, zero callers — the user surface
+ * is alarm_user_silence() below. */
 void alarm_engine_snooze(const char *alm, uint16_t minutes);
 void alarm_engine_notify_exit_proof(const char *alm, const char *date);
 

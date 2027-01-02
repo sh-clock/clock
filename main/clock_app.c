@@ -83,23 +83,62 @@ esp_err_t clock_app_init(void)
         vSemaphoreDelete(g_app.row_cache_lock);
         return ESP_ERR_NO_MEM;
     }
+    g_app.sensors_write_lock = xSemaphoreCreateMutex();
+    if (!g_app.sensors_write_lock) {
+        vSemaphoreDelete(g_app.settings_lock);
+        vSemaphoreDelete(g_app.row_cache_lock);
+        return ESP_ERR_NO_MEM;
+    }
     clock_settings_restore_nvs();
     ESP_LOGI(TAG, "clock app object initialised (mode=%s)",
              clock_mode_name(g_app.mode));
     return ESP_OK;
 }
 
-/* Sensor snapshot: seqlock-lite. Writer increments seq to odd, writes,
- * increments to even. Readers retry if they saw odd or a wrap. The
- * struct is small enough that this is cheaper than a mutex on the hot
- * render path. */
-void clock_sensors_store(const clock_sensors_t *in)
+/* Sensor snapshot: seqlock-lite. THE writer (under sensors_write_lock)
+ * increments seq to odd, writes, increments to even. Readers retry if
+ * they saw odd or a changed counter. The struct is small enough that
+ * this is cheaper than a mutex on the hot render path.
+ *
+ * SOUNDNESS REQUIRES mutually exclusive writers (wave-10 P1): with two
+ * tasks doing unsynchronized seq++ pairs around overlapping data
+ * writes, the shared counter can be EVEN while a write is in flight
+ * (T1: 0->1 mid-write, T2: 1->2), and a reader that sampled seq==2,
+ * copied the half-written struct and re-sampled seq==2 accepts a torn
+ * snapshot. All store paths serialize on sensors_write_lock, so the
+ * counter advances by exactly 2 per completed write and "seq unchanged
+ * and even" again implies "no write ran during the copy". The fences
+ * are thread fences (the old signal fences only ordered within one
+ * thread, which is meaningless for a cross-task seqlock). */
+static void sensors_seq_write_locked(const clock_sensors_t *in)
 {
     g_app.sensors.seq++;
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     g_app.sensors.data = *in;
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     g_app.sensors.seq++;
+}
+
+void clock_sensors_store(const clock_sensors_t *in)
+{
+    xSemaphoreTake(g_app.sensors_write_lock, portMAX_DELAY);
+    sensors_seq_write_locked(in);
+    xSemaphoreGive(g_app.sensors_write_lock);
+}
+
+/* Read-modify-write pair (the GPS task's partial updates): hold the
+ * writer lock across load+store so a concurrent sensor poll cannot be
+ * lost, and so the base the fields are merged into is consistent. */
+void clock_sensors_write_begin(clock_sensors_t *out)
+{
+    xSemaphoreTake(g_app.sensors_write_lock, portMAX_DELAY);
+    clock_sensors_load(out);
+}
+
+void clock_sensors_write_commit(const clock_sensors_t *in)
+{
+    sensors_seq_write_locked(in);
+    xSemaphoreGive(g_app.sensors_write_lock);
 }
 
 void clock_sensors_load(clock_sensors_t *out)
@@ -107,9 +146,9 @@ void clock_sensors_load(clock_sensors_t *out)
     uint32_t s0, s1;
     do {
         s0 = g_app.sensors.seq;
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         *out = g_app.sensors.data;
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         s1 = g_app.sensors.seq;
     } while (s0 != s1 || (s0 & 1));
 }

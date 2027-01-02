@@ -117,6 +117,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <pthread.h>
 
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
@@ -141,6 +142,80 @@ static void check(int ok, const char *name)
     if (!ok) {
         s_fails++;
     }
+}
+
+/* ---- T32: two-writer seqlock hammer (wave-10 P1) -----------------
+ * The sensor task (sensor_hal_poll_all -> clock_sensors_store) and
+ * the GPS task (gps_nmea -> write_begin/commit RMW) BOTH write the
+ * snapshot. Pre-fix, clock_sensors_store was a bare seqlock: two
+ * unsynchronized seq++ pairs let the shared counter read EVEN while a
+ * write was in flight, so a reader could accept a torn struct. The
+ * fix serializes writers on sensors_write_lock (clock_app.c); readers
+ * stay lock-free. This hammers the REAL store/begin/commit paths from
+ * two pthreads (the fake_idf mutexes are real pthread mutexes) while
+ * a third thread validates that every accepted snapshot is entirely
+ * the product of ONE writer: the marker triple (gps_uncertainty,
+ * co2_ppm, lux) must agree on both tag and iteration index. */
+struct t32_writer_arg { uint32_t tag; int iters; int rmw; };
+static volatile int s_t32_run = 1;
+static volatile long s_t32_torn;
+
+static void *t32_writer(void *p)
+{
+    struct t32_writer_arg *a = p;
+    clock_sensors_t sn;
+    memset(&sn, 0, sizeof(sn));
+    for (int i = 0; i < a->iters; i++) {
+        uint32_t v = a->tag + (uint32_t)i;
+        if (a->rmw) {
+            clock_sensors_write_begin(&sn);   /* the GPS-task shape */
+            sn.gps_uncertainty = v;
+            sn.co2_ppm = (float)v;
+            sn.lux = (float)v;
+            clock_sensors_write_commit(&sn);
+        } else {
+            sn.gps_uncertainty = v;           /* the sensor-poll shape */
+            sn.co2_ppm = (float)v;
+            sn.lux = (float)v;
+            clock_sensors_store(&sn);
+        }
+    }
+    return NULL;
+}
+
+static void *t32_reader(void *p)
+{
+    (void)p;
+    clock_sensors_t sn;
+    while (s_t32_run) {
+        clock_sensors_load(&sn);
+        /* torn <=> the three markers disagree (mixed writers or a
+         * half-written struct); tags 1000000+ / 2000000+ and index
+         * are both encoded in each marker, so any interleave that is
+         * not ONE complete write is detected */
+        if (!(sn.co2_ppm == sn.lux &&
+              (uint32_t)sn.co2_ppm == sn.gps_uncertainty)) {
+            s_t32_torn++;
+        }
+    }
+    return NULL;
+}
+
+static long seqlock_hammer(void)
+{
+    struct t32_writer_arg a1 = { 1000000u, 60000, 0 };
+    struct t32_writer_arg a2 = { 2000000u, 60000, 1 };
+    pthread_t w1, w2, rd;
+    s_t32_run = 1;
+    s_t32_torn = 0;
+    pthread_create(&w1, NULL, t32_writer, &a1);
+    pthread_create(&w2, NULL, t32_writer, &a2);
+    pthread_create(&rd, NULL, t32_reader, NULL);
+    pthread_join(w1, NULL);
+    pthread_join(w2, NULL);
+    s_t32_run = 0;
+    pthread_join(rd, NULL);
+    return s_t32_torn;
 }
 
 /* Bounded string append for the fixtures below. snprintf returns the
@@ -2361,6 +2436,12 @@ int main(void)
               "T31 swept alarms stay swept across a second reboot "
               "(sweep persisted to NVS)");
     }
+
+    /* ================= T32: seqlock two-writer hammer (P1) ========= */
+    banner("T32 sensor snapshot: two concurrent writers, no torn reads");
+    check(seqlock_hammer() == 0,
+          "T32 no torn snapshot in the two-writer hammer "
+          "(store + write_begin/commit from 2 pthreads, reader validates)");
 
     printf("\n%d checks, %d failures\n", s_checks, s_fails);
     if (s_fails == 0) {

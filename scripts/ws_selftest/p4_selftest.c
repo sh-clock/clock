@@ -70,6 +70,8 @@ static const char ALM_B[] = "alm:22222222-2222-4222-8222-222222222222"; /* 07:00
 static const char ALM_C[] = "alm:33333333-3333-4333-8333-333333333333"; /* 07:30 S2 */
 static const char ALM_D[] = "alm:44444444-4444-4444-8444-444444444444"; /* 08:00 S3 */
 static const char ALM_E[] = "alm:55555555-5555-4555-8555-555555555555"; /* 08:30 S4 */
+static const char ALM_F[] = "alm:66666666-6666-4666-8666-666666666666"; /* 09:00 S7 */
+static const char ALM_G[] = "alm:77777777-7777-4777-8777-777777777777"; /* 15:30 S8 */
 
 static uint64_t now_us_real(void)
 {
@@ -339,6 +341,8 @@ static bool c_ring_b(void) { return ev_has(CLOCK_ALARM_RING, ALM_B); }
 static bool c_ring_c(void) { return ev_has(CLOCK_ALARM_RING, ALM_C); }
 static bool c_ring_d(void) { return ev_has(CLOCK_ALARM_RING, ALM_D); }
 static bool c_ring_e(void) { return ev_has(CLOCK_ALARM_RING, ALM_E); }
+static bool ev_ring_f(void) { return ev_has(CLOCK_ALARM_RING, ALM_F); }
+static bool ev_ring_g(void) { return ev_has(CLOCK_ALARM_RING, ALM_G); }
 static bool c_sil_a(void) { return ev_has(CLOCK_ALARM_SILENCED, ALM_A); }
 static bool c_sil_b(void) { return ev_has(CLOCK_ALARM_SILENCED, ALM_B); }
 static bool c_sil_d(void) { return ev_has(CLOCK_ALARM_SILENCED, ALM_D); }
@@ -556,6 +560,67 @@ int main(void)
     CHECK(g_nevents == 0, "no events from idle PRESENCE / stray proof");
     CHECK(tx_count(BUS_T_EXIT_PROOF, NULL, 0) == proofs_before,
           "no new proof relayed while nothing rings");
+
+    printf("\n== (S7) require_exit escalation cap: MISSED ends the ring (P2-1) ==\n");
+    /* ALM_F 09:00 require_exit: rings, then the wall clock jumps past
+     * the 360-min escalation cap -> MISSED must emit AND untrack (the
+     * pre-fix path never untracked: alarm_is_active() stuck true, the
+     * banner stayed up, and any later end emitted a spurious
+     * SILENCED). */
+    seed_alarm(ALM_F, 9, 0);
+    CHECK(wait_for(ev_ring_f, 60000), "ALM_F rang (09:00, require_exit)");
+    CHECK(alarm_is_active(), "ringing before the cap");
+    {
+        /* +366 min: since_first >= 360 min AND since_last >= 5 min at
+         * the very next engine tick. */
+        clock_time_set_epoch(clock_time_epoch() + 366 * 60, 0);
+        pump_virt(10000, 30000);
+    }
+    CHECK(ev_has(CLOCK_ALARM_MISSED, ALM_F), "MISSED emitted at the cap");
+    CHECK(!alarm_is_active(), "alarm_is_active FALSE after MISSED (untracked)");
+    CHECK(ev_count(CLOCK_ALARM_SILENCED, ALM_F) == 0,
+          "no spurious SILENCED for the missed alarm");
+
+    printf("\n== (S8) snooze re-ring cancelled when the row is disabled (P2-2) ==\n");
+    /* ALM_G 15:30 (weekly, require_exit=false): ring -> snooze 5 min
+     * -> disable the row mid-snooze -> the re-ring must NOT fire (and
+     * last_fired is not consumed: nothing rings). */
+    {
+        clock_alarm_t a;
+        memset(&a, 0, sizeof(a));
+        snprintf(a.id, sizeof(a.id), "%s", ALM_G);
+        a.kind = CLOCK_ALARM_WEEKLY;
+        a.days = 0x7F; a.hh = 15; a.mm = 30;
+        a.enabled = true;
+        a.require_exit = false;   /* snoozable class */
+        clock_alarm_t all[CLOCK_ALARM_MAX];
+        size_t n = clock_row_cache_alarms(all, CLOCK_ALARM_MAX);
+        if (n < CLOCK_ALARM_MAX) {
+            all[n++] = a;
+        }
+        clock_row_cache_replace(all, n);
+    }
+    CHECK(wait_for(ev_ring_g, 60000), "ALM_G rang (15:30)");
+    CHECK(alarm_is_active(), "ALM_G ringing");
+    alarm_user_snooze(5);
+    drain_events();
+    CHECK(ev_has(CLOCK_ALARM_SNOOZED, ALM_G), "SNOOZED emitted");
+    CHECK(!alarm_is_active(), "not ringing while snoozed");
+    {
+        /* disable the row mid-snooze */
+        clock_alarm_t all[CLOCK_ALARM_MAX];
+        size_t n = clock_row_cache_alarms(all, CLOCK_ALARM_MAX);
+        for (size_t i = 0; i < n; i++) {
+            if (strcmp(all[i].id, ALM_G) == 0) {
+                all[i].enabled = false;
+            }
+        }
+        clock_row_cache_replace(all, n);
+    }
+    pump_virt(6 * 60 * 1000, 60000);   /* past the 15:35 re-ring */
+    CHECK(ev_count(CLOCK_ALARM_RING, ALM_G) == 1,
+          "NO re-ring after the row was disabled mid-snooze");
+    CHECK(!alarm_is_active(), "still quiet after the cancelled re-ring");
 
     fs_stop_all();
     printf("\n%s (failures: %d)\n", g_fail ? "P4 SELFTEST FAILED" : "P4 SELFTEST PASSED", g_fail);

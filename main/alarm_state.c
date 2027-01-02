@@ -31,8 +31,12 @@ static const char *TAG = "alarmst";
 #define NVS_NS "alarmst"
 
 /* FNV-1a 32-bit: stable, tiny; collision chance over <=12 alarms is
- * negligible (a collision would at worst suppress the wrong alarm one
- * day — logged, and id/date equality is rechecked on load anyway). */
+ * negligible. NOTE (wave-10 P3, honest comment): a collision would at
+ * worst suppress the WRONG alarm for one day — the load path keys
+ * purely by hash and does NOT recheck id/date equality (the stored
+ * value is only a date; there is no id inside the record to recheck
+ * against). Accepted risk: the phone-owned row payload re-syncs from
+ * the engine, so the blast radius is one missed occurrence. */
 static uint32_t id_hash(const char *id)
 {
     uint32_t h = 2166136261u;

@@ -4,8 +4,14 @@
  * Transitions (user plan, verbatim semantics):
  *  NIGHT_STANDBY: LD2450 off, screen ON, GPS+SCD30 on, black wallpaper,
  *    orange text, radios (C61 core) off, alarms sync next day.
- *  NIGHT_SLEEP: ALL off except SCD30, GNSS, LD6003 (only if it can
- *    detect heart rate — the EN pin gate below). Radios off.
+ *  NIGHT_SLEEP: ALL off except SCD30, GNSS, LD6003. Radios off.
+ *    DEVIATION from the plan's "LD6003 shut down via EN pin when it
+ *    cannot detect heart rate" rule: the EN gate is deliberately NOT
+ *    applied in NIGHT_SLEEP. Presence is the mode's only wake source
+ *    (exit rule b), so powering the radar off on a lost HR lock would
+ *    self-deadlock the exit until the day window — the tick repowers
+ *    it whenever HR is not valid (see the hr_valid branch in the
+ *    NIGHT_SLEEP tick); only the ALARM and DAY_IDLE modes gate EN.
  *  DAY_IDLE: LD6003 off + screen off; LD2450 gates presence; walk-in
  *    (a MOVING target — a person, not the furniture the radar keeps
  *    tracking) -> ACTIVE. Gate is light (avoid false negatives: any
@@ -18,7 +24,18 @@
  *  - Exit NIGHT_SLEEP (checked FIRST, regardless of window):
  *      a) day window began -> ACTIVE regardless of light sensor, OR
  *      b) lux above threshold AND LD6003 presence -> NIGHT_STANDBY
- *         while brighter (light on => user awake).
+ *         while brighter (light on => user awake), OR
+ *      c) bright-room dead-sensor escape (wave-10 P1): lux above
+ *         threshold sustained ~120 s while the LD6003 is DISCONNECTED
+ *         -> NIGHT_STANDBY. Exit b can never fire with a dead radar
+ *         (presence stuck false), there is no wake button, and the
+ *         wake word is opt-in — without this the clock would sit
+ *         screen-off and unusable until morning. This is the night
+ *         side's symmetric twin of the DAY_IDLE 120 s dead-radar
+ *         lockout escape below. ld6003_connected is the honest
+ *         absent-sensor signal (3 s UART watchdog): presence==false
+ *         alone is "nobody home", NOT "sensor gone", and must not
+ *         trigger the escape.
  *  - NIGHT_STANDBY demotes back to NIGHT_SLEEP when it goes dark again.
  *  - ACTIVE -> DAY_IDLE on absence timeout OR both-radars-absent.
  *  - DAY_IDLE -> ACTIVE on LD2450 walk-in; last_presence_us is RESET
@@ -60,6 +77,8 @@ typedef struct {
     clock_mode_t mode;
     int64_t last_presence_us;     // LD6003 presence timestamp
     int64_t idle_since_us;         // DAY_IDLE entry stamp (lockout timer)
+    int64_t bright_since_us;      // NIGHT_SLEEP bright-room stamp (dead
+                                   // LD6003 escape, wave-10 P1; 0 = dark)
     bool night_window;            // computed each tick
     bool voice_hold;              // wake-word NIGHT_STANDBY hold
 } power_t;
@@ -120,12 +139,16 @@ static void apply_mode(clock_mode_t m)
     g_p.mode = m;
     /* Stamp the DAY_IDLE lockout window on entry; clear it on entry to
      * any other mode (the DAY_IDLE tick uses it for the dead-radar
-     * escape). */
+     * escape). Same for the NIGHT_SLEEP bright-room stamp (dead-LD6003
+     * escape): armed only while IN the mode. */
     if (m == CLOCK_MODE_DAY_IDLE) {
         g_p.idle_since_us = esp_timer_get_time();
         s_warned = false;
     } else {
         g_p.idle_since_us = 0;
+    }
+    if (m == CLOCK_MODE_NIGHT_SLEEP) {
+        g_p.bright_since_us = 0;
     }
     switch (m) {
     case CLOCK_MODE_ACTIVE:
@@ -222,6 +245,31 @@ void power_modes_tick(void)
         if (sn.lux_valid && sn.lux > (float)s.night_lux_threshold &&
             sn.presence) {
             apply_mode(CLOCK_MODE_NIGHT_STANDBY);
+            return;
+        }
+        /* Exit c (wave-10 P1): bright-room dead-sensor escape. Exit b
+         * needs LD6003 presence; with the radar DISCONNECTED presence
+         * can never go true, no wake button exists and the wake word
+         * is opt-in — the clock would stay screen-off until morning.
+         * Sustained brightness (~120 s, the DAY_IDLE dead-radar
+         * lockout twin) with ld6003_connected FALSE (the honest
+         * absent-sensor signal — presence==false alone is "nobody
+         * home", not "sensor gone") is the user turning the light on
+         * for good: leave NIGHT_SLEEP. */
+        if (sn.lux_valid && sn.lux > (float)s.night_lux_threshold) {
+            if (g_p.bright_since_us == 0) {
+                g_p.bright_since_us = now_us;
+                if (!sn.ld6003_connected) {
+                    ESP_LOGW(TAG, "NIGHT_SLEEP: bright room with the "
+                             "LD6003 disconnected - escape armed");
+                }
+            } else if (!sn.ld6003_connected &&
+                       now_us - g_p.bright_since_us > 120000000LL) {
+                apply_mode(CLOCK_MODE_NIGHT_STANDBY);
+                return;
+            }
+        } else {
+            g_p.bright_since_us = 0;
         }
         if (!sn.hr_valid) {
             sensor_hal_ld6003_power(true);   /* presence source stays alive */

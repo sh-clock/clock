@@ -62,6 +62,10 @@ void status_display_render_gddram(uint8_t *gddram, const clock_status_t *st, con
     /* Line 2: WiFi + C61 status (on/off + quality) */
     if (!st->c61_up) {
         snprintf(line, sizeof(line), "C61:DOWN WIFI:--");
+    } else if (st->wifi_rssi == INT8_MIN) {
+        /* net down (bus_client clears the rssi): honest no-signal
+         * dashes instead of a stale pre-dropout percentage */
+        snprintf(line, sizeof(line), "C61:UP WIFI:--");
     } else {
         int pct = st->wifi_rssi <= -100 ? 0 : (st->wifi_rssi >= -50 ? 100 :
                  (100 * (st->wifi_rssi + 100) / 50));

@@ -355,8 +355,14 @@ size_t sensor_history_query(sensor_hist_kind_t kind, uint32_t hours,
     uint32_t now_min = (uint32_t)(clock_time_epoch() / 60);
     /* Window: strictly newer than now - hours*3600, never in the
      * future. Samples are time-ordered, so the window is the
-     * contiguous middle-to-newest part of the ring. */
-    uint64_t cutoff = (uint64_t)now_min - (uint64_t)hours * 60u;
+     * contiguous middle-to-newest part of the ring. Underflow guard
+     * (wave-10 P3): hours*60 > now_min (boot before the first GPS fix,
+     * epoch ~0) used to wrap the u64 cutoff to a huge value, making
+     * the "newer than cutoff" test pass for EVERY sample; clamp to
+     * "everything older than now" instead. */
+    uint64_t cutoff = (uint64_t)hours * 60u >= (uint64_t)now_min
+        ? 0
+        : (uint64_t)now_min - (uint64_t)hours * 60u;
 
     /* ---- optimistic read (seqlock) --------------------------------
      * WHY A TORNED SAMPLE CANNOT BE RETURNED. Every ring mutation

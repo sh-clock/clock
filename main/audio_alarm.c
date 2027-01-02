@@ -97,6 +97,21 @@ static void alarm_task(void *arg)
                 light = (o.flags & ALARM_OPT_LIGHT) != 0;
                 sound = (o.flags & ALARM_OPT_SOUND) != 0;
             }
+            /* POWER FIRST (wave-10 P2-3): entering ALARM mode drops the
+             * LD6003 EN pin, and the plan's brownout order requires the
+             * radar down BEFORE the LED flash and the audio ramp start
+             * (the MAX98357A ramp + full-white WS2812 are the current
+             * spikes that brown out a rail the radar shares).
+             * alarm_override_schedule (default on) lets the ring cross
+             * the automatic night/day boundary. With it off and the
+             * ring starting inside the night window, do NOT enter ALARM
+             * mode — the ring proceeds with sound+LED+banner and the
+             * power automaton stays in its NIGHT state (the LD6003 then
+             * stays up deliberately: it is the wake source). */
+            if (override || !power_modes_in_night_window()) {
+                power_modes_alarm_set(true);
+                s_set_mode = true;
+            }
             /* LIGHT ON: flash WS2812 white full brightness. */
             if (light) {
                 sensor_hal_ws2812_flash(true);
@@ -105,15 +120,6 @@ static void alarm_task(void *arg)
             if (sound) {
                 sensor_hal_alarm_ramp_start(vol, ramp);
             }
-            /* Power side: alarm_override_schedule (default on) lets the
-             * ring cross the automatic night/day boundary. With it off
-             * and the ring starting inside the night window, do NOT
-             * enter ALARM mode — the ring proceeds with sound+LED+banner
-             * and the power automaton stays in its NIGHT state. */
-            if (override || !power_modes_in_night_window()) {
-                power_modes_alarm_set(true);
-                s_set_mode = true;
-            }
             ESP_LOGI(TAG, "RING %s (%s volume %d%%/%ds, %s)",
                      ev.alarm.id, per_al ? "per-alarm" : "global",
                      vol, ramp, s_set_mode ? "ALARM mode" : "night mode kept");
@@ -121,17 +127,27 @@ static void alarm_task(void *arg)
         }
         case CLOCK_ALARM_SILENCED:
         case CLOCK_ALARM_MISSED:
-            sensor_hal_ws2812_flash(false);
-            sensor_hal_alarm_ramp_stop();
-            alarm_release_mode();
-            ESP_LOGI(TAG, "alarm ended (%d) for %s", ev.kind, ev.alarm.id);
-            break;
         case CLOCK_ALARM_SNOOZED:
-            sensor_hal_ws2812_flash(false);
-            sensor_hal_alarm_ramp_stop();
-            /* Release ALARM only if we took it: the snooze re-ring
-             * re-evaluates the mode at the shifted time. */
-            alarm_release_mode();
+            /* wave-10 P2-4: stop the shared flash+ramp (and release the
+             * ALARM power mode) ONLY when no alarm still rings. Two
+             * alarms can ring concurrently; ending the first must not
+             * silence the second. alarm_is_active() reads the engine's
+             * ring set, which every end path updates BEFORE the event is
+             * emitted (end_one/ring_untrack order in alarm_engine.c), so
+             * this check sees the post-end set. */
+            if (!alarm_is_active()) {
+                sensor_hal_ws2812_flash(false);
+                sensor_hal_alarm_ramp_stop();
+                /* Release ALARM only if we took it: the snooze re-ring
+                 * re-evaluates the mode at the shifted time. */
+                alarm_release_mode();
+            } else {
+                ESP_LOGI(TAG, "alarm event (%d) for %s — another alarm "
+                         "still ringing, audio/LED continue",
+                         ev.kind, ev.alarm.id);
+                break;
+            }
+            ESP_LOGI(TAG, "alarm ended (%d) for %s", ev.kind, ev.alarm.id);
             break;
         }
     }
@@ -139,8 +155,16 @@ static void alarm_task(void *arg)
 
 esp_err_t audio_alarm_start(void)
 {
+    /* Idempotent (wave-10 P2-5): the degraded boot path calls this
+     * again after a partially-failed boot() — a second executor task
+     * would double-drain the event queue. */
+    static bool started;
+    if (started) {
+        return ESP_OK;
+    }
     if (xTaskCreate(alarm_task, "alarm_audio", 4096, NULL, 9, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
+    started = true;
     return ESP_OK;
 }

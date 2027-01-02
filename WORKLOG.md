@@ -123,6 +123,75 @@ single core RISC-V + WiFi/BLE. Chip revision min 0x0014 (v6.1.1 Kconfig).
 
 YYYY-MM-DD HH:MM — event — author
 
+## Session log 2027-01-02 (wave 10, audit-fix wave)
+
+Hostile-audit wave-10 findings, each re-verified in code before fixing:
+
+- **P1-1 seqlock two writers** (`clock_app.c`): the sensor snapshot had TWO
+  writers (sensor task `sensors_hw.c:89`, GPS task `gps_nmea.c:114/189`)
+  sharing one bare seqlock — two unsynchronized `seq++` pairs can read even
+  mid-write, so readers accepted torn structs. Writers now serialize on
+  `sensors_write_lock` (created in `clock_app_init`); `signal_fence` upgraded
+  to `thread_fence`; new `clock_sensors_write_begin/_commit` RMW pair (GPS
+  path) so GPS updates also stop losing sensor-poll fields. Readers stay
+  lock-free. Test: net_selftest T32 (two pthread writers + reader hammer, 137
+  checks).
+- **P1-2 NIGHT_SLEEP dead-LD6003 trap** (`power_modes.c`): exit rule b needs
+  LD6003 presence; with the radar disconnected (no wake button, wake word
+  opt-in) the clock sat screen-off until morning. New exit c: bright room
+  (lux>threshold) sustained 120 s with `ld6003_connected==false` (the honest
+  absent-sensor tri-state, NOT presence==false) → NIGHT_STANDBY — the night
+  twin of the DAY_IDLE dead-radar lockout. Header now documents the EN-pin
+  deviation honestly (the plan's HR-shutdown rule is deliberately not applied:
+  presence is the wake source). Test: stress `nightescape` (incl. the
+  connected-but-absent control that must NOT escape).
+- **P2-1 escalation cap MISSED never untracked** (`alarm_engine.c`):
+  `alarm_is_active()` stuck true forever (banner stuck, spurious later
+  SILENCED). Cap branch now `ring_untrack()`s BEFORE emit. Test: p4_selftest
+  S7 (ring → +366 min wall jump → MISSED → not active, no SILENCED).
+- **P2-2 snooze re-ring ignored disabled/gated rows** (`alarm_engine.c`
+  snooze_tick): a snoozed alarm disabled (or switch-gated) mid-snooze still
+  re-rang. Now cancelled, last_fired NOT consumed. Test: p4_selftest S8.
+- **P2-3 ring order** (`audio_alarm.c`): `power_modes_alarm_set(true)` (drops
+  LD6003 EN) now precedes the WS2812 flash + audio ramp (plan brownout order).
+  Pinned by stress `dualalarm` (ld6003 down while ramp audible).
+- **P2-4 end events killed a co-ring's audio** (`audio_alarm.c`): SILENCED/
+  MISSED/SNOOZED stopped flash+ramp unconditionally; now only when
+  `alarm_is_active()` is false. `end_one()` untracks BEFORE emit so the audio
+  task's check is race-free. Test: stress `dualalarm` (two require_exit rings
+  1 min apart; exit-proof the first; second's audio+LED continue, last end
+  stops all).
+- **P2-5 degraded boot was silent** (`app_main.c`): the degraded path never
+  started audio_alarm/ws2812 — alarms muted whenever boot degraded. Now
+  attempted (guarded, honest failure logs, idempotent `audio_alarm_start`);
+  comment states the display/banner limitation plainly.
+- **P2-6 wake_word reentrancy + mic chunk drop** (`wake_word.c`):
+  `ww_dtw_distance`'s shared static cost matrix was called from BOTH the
+  sensor task and the LVGL task — app-half `s_ww_lock` now serializes
+  feed/test (stack matrix rejected: 3844 B vs 4 KB sensor stack; documented
+  on the function). Mic buffer-full case now slides (drop oldest half, append
+  chunk head) instead of discarding the chunk AND the buffer; the all-silent
+  flush compares against the retained half so a stale utterance cannot pin
+  the window (caught by the stress wakeword gate during this session).
+  wakeword_host_test.c was stale at HEAD (8800-sample buffers vs the
+  16000-sample synthesizer → d=1e9, 4/6 FAIL) — buffers fixed, 6/6 PASS.
+- **P3s**: minute-crossing fire detection in schedule_tick (a GPS-jump or
+  stalled tick no longer misses the hh:mm; normal sec-0 behavior identical);
+  `alarm_engine_silence` dead API deleted; statusbar wifi rssi cleared to
+  INT8_MIN when the bus NET_STATE goes down (+ `WIFI:--` render);
+  sensor_history_query hours underflow guard; alarm_state.c false "rechecked
+  on load" comment fixed; audio_hw.c torn int64 ramp stamp → wrap-safe u32
+  micros. NOT fixed (documented in code): NVS opts read amplification in
+  alarm_switch_gates/hardsw_tick (needs cross-task cache invalidation; cost
+  measured acceptable at 1 Hz).
+
+Gates: net 137/137 (T32 added), sas 45/45, pps_cap 135/135, stress 13/13
+scenarios (nightescape + dualalarm added; run_all.sh + CI counts updated),
+goldens 19/19 byte-identical, wakeword host 6/6, ws+p4 selftests plain+ASan
+green, history selftest green, hw+ld6003 syntax green. p4/c61/p4q idf.py
+builds: not runnable locally (no ESP-IDF in sandbox) — CI matrix builds all
+three on push.
+
 ## Session log 2026-12-29 (wave 4, agent I) — LIVE E2E: C61 protocol stack vs production worker
 
 ### DONE (all live, against https://api.sh-clock.workers.dev, proto v5.1)

@@ -177,7 +177,6 @@ void ww_extract_envelope(const int16_t *pcm, int n,
      * 30-frame cap silently drop the tail of a long utterance, so
      * template and live envelopes covered different word segments.) */
     int total = n / hop;
-    static float tmp[512][WW_BANDS];
     if (total > 512) {
         total = 512;
     }
@@ -256,7 +255,15 @@ void ww_train_template(const float envs[WW_UTTS][WW_FRAMES][WW_BANDS],
     env_normalize(tpl->env, tpl->frames);
 }
 
-/* Full-path DTW; distance normalized by path length. */
+/* Full-path DTW; distance normalized by path length.
+ *
+ * NOT REENTRANT (wave-10 P2-6): the cost matrix below is a shared
+ * static — callers must serialize. The two live callers run on
+ * different tasks (the sensor task's classify path and the LVGL
+ * task's wake_word_test via ui_settings); the app-half lock
+ * (s_ww_lock, taken by wake_word_feed/wake_word_test) serializes
+ * them. A stack matrix was rejected on size: (30+1)^2 floats =
+ * 3844 B against a 4 KB sensor-task stack. */
 float ww_dtw_distance(const float env[WW_FRAMES][WW_BANDS], int env_n,
                       const ww_template_t *tpl)
 {
@@ -324,6 +331,29 @@ int ww_sim_word_audio(ww_word_t word, int16_t *out, int cap)
 
 static bool s_tpl_ok[WW_WORD_COUNT];
 static ww_template_t s_tpl[WW_WORD_COUNT];
+
+/* wave-10 P2-6: this module's live state (s_rec, s_live, the shared
+ * DTW cost matrix inside ww_dtw_distance) is touched from BOTH the
+ * sensor task (wake_word_feed -> ww_classify) and the LVGL task
+ * (wake_word_test via ui_settings.c) — concurrent entry corrupted the
+ * DTW matrix and both tasks' results. One lock serializes the two
+ * entry points. Created in wake_word_start() (single-threaded boot,
+ * before any task that calls in); callers no-op if it is absent. */
+static SemaphoreHandle_t s_ww_lock;
+
+static void ww_lock(void)
+{
+    if (s_ww_lock) {
+        xSemaphoreTake(s_ww_lock, portMAX_DELAY);
+    }
+}
+
+static void ww_unlock(void)
+{
+    if (s_ww_lock) {
+        xSemaphoreGive(s_ww_lock);
+    }
+}
 
 static void tpl_load(void)
 {
@@ -541,28 +571,39 @@ static void ww_classify(void)
 
 void wake_word_feed(const int16_t *pcm, int n)
 {
+    ww_lock();
     if (s_rec.active) {
         wake_word_record_feed(pcm, n);
+        ww_unlock();
         return;
     }
     /* Silence tracking is SAMPLE-COUNT based, not wall-clock: the app
      * drains the mic on a 1 s poll, so a wall-clock gap resets the
      * buffer every poll and it can never fill (a real-hw bug the
      * wakeword stress scenario caught). Reset only when the ENTIRE
-     * buffer is silence (quiet >= live): that flushes leading and
-     * trailing silence without ever cutting into a word. */
+     * buffer is silence: that flushes leading and trailing silence
+     * without ever cutting into a word. Post-slide (the full case
+     * below) s_live_n stays pinned at cap, so "entirely silent" is
+     * judged against the RETAINED half — once the trailing silence
+     * run covers it, everything older has already been slid out or is
+     * stale tail, and the buffer must flush or a stale utterance
+     * pollutes every later classification (the 8192-sample inter-word
+     * gap of the stress wakeword scenario never reaches the 16000
+     * sample cap; caught by that gate). */
+    int cap = (int)(sizeof(s_live) / sizeof(s_live[0]));
+    int flush_ref = s_live_n > cap / 2 ? cap / 2 : s_live_n;
     for (int i = 0; i < n; i++) {
         int32_t a = pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i];
         if (a < 400) {
             ++s_quiet_samples;
-            if (s_quiet_samples > 4000 && s_quiet_samples >= s_live_n) {
+            if (s_quiet_samples > 4000 && s_quiet_samples >= flush_ref) {
                 s_live_n = 0;       /* all-silent buffer: flush */
+                flush_ref = 0;
             }
         } else {
             s_quiet_samples = 0;
         }
     }
-    int cap = (int)(sizeof(s_live) / sizeof(s_live[0]));
     int room = cap - s_live_n;
     if (n <= room) {
         memcpy(s_live + s_live_n, pcm, (size_t)n * sizeof(pcm[0]));
@@ -573,29 +614,54 @@ void wake_word_feed(const int16_t *pcm, int n)
                    (size_t)room * sizeof(pcm[0]));
             s_live_n = room;
         } else {
-            s_live_n = 0;
+            /* FULL (wave-10 P2-6): slide the window — drop the OLDEST
+             * half, keep the newest half, and append as much of the
+             * new chunk's HEAD as fits. The old path just zeroed
+             * s_live_n, discarding the ENTIRE live buffer plus the
+             * whole new chunk, so any word spoken while the buffer was
+             * full lost its onset and could never match. The slide
+             * keeps onsets exactly like the room>0 branch keeps tails. */
+            int keep = cap / 2;
+            memmove(s_live, s_live + (s_live_n - keep),
+                    (size_t)keep * sizeof(s_live[0]));
+            s_live_n = keep;
+            int room2 = cap - s_live_n;
+            int add = n > room2 ? room2 : n;
+            memcpy(s_live + s_live_n, pcm, (size_t)add * sizeof(pcm[0]));
+            s_live_n += add;
         }
     }
     ww_classify();
+    ww_unlock();
 }
 
 float wake_word_test(ww_word_t word)
 {
+    /* Runs on the LVGL task (ui_settings) against the sensor task's
+     * live buffer — serialized with feed via s_ww_lock (P2-6). */
+    ww_lock();
     if (!s_tpl_ok[word]) {
+        ww_unlock();
         return -1.0f;
     }
     float env[WW_FRAMES][WW_BANDS];
     int used;
     ww_extract_envelope(s_live, s_live_n, env, &used);
     if (used < 4) {
+        ww_unlock();
         return -1.0f;
     }
-    return ww_dtw_distance(env, used, &s_tpl[word]);
+    float d = ww_dtw_distance(env, used, &s_tpl[word]);
+    ww_unlock();
+    return d;
 }
 
 esp_err_t wake_word_start(void)
 {
     tpl_load();
+    if (!s_ww_lock) {
+        s_ww_lock = xSemaphoreCreateMutex();
+    }
     ESP_LOGI(TAG, "wake-word engine started (on=%d off=%d)",
              s_tpl_ok[WW_WORD_ON], s_tpl_ok[WW_WORD_OFF]);
     return ESP_OK;

@@ -54,9 +54,9 @@ static void check(const char *name, int ok, const char *detail)
 
 int main(void)
 {
-    static int16_t on_a[8800], off_a[8800];
-    int non = ww_sim_word_audio(WW_WORD_ON, on_a, 8800);
-    int noff = ww_sim_word_audio(WW_WORD_OFF, off_a, 8800);
+    static int16_t on_a[16000], off_a[16000];
+    int non = ww_sim_word_audio(WW_WORD_ON, on_a, 16000);
+    int noff = ww_sim_word_audio(WW_WORD_OFF, off_a, 16000);
 
     /* ---- train both slots (3 utterances each) ---- */
     static float envs[WW_UTTS][WW_FRAMES][WW_BANDS];
@@ -76,7 +76,7 @@ int main(void)
     /* recompute fresh: reuse envs[0] is one training utterance; use a
      * re-synthesized one by phase-shifting the input instead. */
     {
-        static int16_t fresh[8800];
+        static int16_t fresh[16000];
         for (int i = 0; i < non; i++) {
             fresh[i] = (int16_t)(on_a[i] * 0.85f);
         }
@@ -92,7 +92,7 @@ int main(void)
         check("ww_on_close", d_on < 0.10f, b);
     }
     {
-        static int16_t fresh[8800];
+        static int16_t fresh[16000];
         for (int i = 0; i < noff; i++) {
             fresh[i] = (int16_t)(off_a[i] * 0.85f);
         }

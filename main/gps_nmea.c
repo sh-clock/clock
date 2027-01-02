@@ -104,14 +104,16 @@ static void update_snapshot_gnss(bool fix, int sats, uint32_t unc,
                                  bool connected)
 {
     clock_sensors_t sn;
-    clock_sensors_load(&sn);
+    /* Locked read-modify-write: this task is the seqlock's SECOND
+     * writer (the sensor task is the first) — wave-10 P1. */
+    clock_sensors_write_begin(&sn);
     sn.gps_fix = fix;
     sn.gps_sats = (uint8_t)(sats > 255 ? 255 : sats);
     sn.gps_uncertainty = unc;
     sn.gps_connected = connected;
     sn.gps_signal = !fix ? 0 : (sats >= 9 ? 4 : (sats >= 8 ? 3 :
                    (sats >= 7 ? 2 : 1)));
-    clock_sensors_store(&sn);
+    clock_sensors_write_commit(&sn);
 }
 
 void sensor_hal_gps_task(void *arg)
@@ -178,15 +180,16 @@ void sensor_hal_gps_task(void *arg)
                     if (fields[2][0] == 'A' &&
                         parse_time_date(fields[1], fields[9], &t)) {
                         clock_time_set_epoch(t, 0);   // NMEA is UTC
-                        /* Keep sats/uncertainty from GGA: preserve. */
+                        /* Keep sats/uncertainty from GGA: preserve
+                         * (locked RMW — second seqlock writer, P1). */
                         clock_sensors_t sn;
-                        clock_sensors_load(&sn);
+                        clock_sensors_write_begin(&sn);
                         sn.gps_fix = true;
                         sn.gps_connected = true;
                         if (!sn.gps_signal) {
                             sn.gps_signal = 1;   /* fix w/o GGA yet */
                         }
-                        clock_sensors_store(&sn);
+                        clock_sensors_write_commit(&sn);
                     }
                 } else if (nf >= 9 && strstr(line, "GGA")) {
                     int sats = atoi(fields[7]);

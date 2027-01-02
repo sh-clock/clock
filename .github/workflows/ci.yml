@@ -189,7 +189,7 @@ jobs:
       - name: Stress gate (0 failed scenarios, 0 red assert lines, total asserts over 150)
         run: |
           cd ci-out/stress20
-          sf=$(sed -n 's/^scenarios failed: \([0-9]*\) \/ 11$/\1/p' summary.txt)
+          sf=$(sed -n 's/^scenarios failed: \([0-9]*\) \/ 13$/\1/p' summary.txt)
           if [ -z "$sf" ]; then
             echo "FATAL: no 'scenarios failed' summary line in summary.txt"
             exit 1
@@ -200,7 +200,7 @@ jobs:
           [ "$sf" -eq 0 ] || { echo "gate FAIL: $sf scenario(s) failed"; exit 1; }
           [ "$red" -eq 0 ] || { echo "gate FAIL: $red ok=0 assert line(s)"; exit 1; }
           [ "$tot" -gt 150 ] || { echo "gate FAIL: only $tot total asserts (<= 150; vacuous run?)"; exit 1; }
-          echo "gate PASS: 9/9 scenarios, $tot asserts, all ok=1"
+          echo "gate PASS: 13/13 scenarios, $tot asserts, all ok=1"
       # Logs only (~100 KB): the PPM captures stay under /tmp/stress20
       # on the runner and are deliberately NOT uploaded (artifact
       # bloat — 10+ MB per scenario).

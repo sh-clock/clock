@@ -98,7 +98,14 @@ static void handle_frame(const bus_frame_t *f)
         bus_net_state_t n;
         memcpy(&n, f->body, sizeof(n));
         app->status.net = n.up ? CLOCK_NET_UP : CLOCK_NET_OFF;
-        app->status.wifi_rssi = n.rssi;
+        /* Clear the RSSI when the net is down (wave-10 P3): this is
+         * the ONLY writer of wifi_rssi, and the engine only sends
+         * NET_STATE on WiFi events — a stale pre-dropout RSSI would
+         * otherwise render as a live percentage on the statusbar for
+         * as long as c61_up stays true (the UART heartbeat keeps
+         * flowing while the radios are suspended at night). INT8_MIN
+         * is the "no signal" sentinel status_display dashes out. */
+        app->status.wifi_rssi = n.up ? n.rssi : INT8_MIN;
         app->status.c61_up = true;
         break;
     }

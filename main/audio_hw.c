@@ -33,7 +33,13 @@ static const char *TAG = "audio";
 static i2s_chan_handle_t s_tx;
 static volatile bool s_ramping;
 static volatile int s_target_pct;
-static volatile int64_t s_ramp_start_us;
+/* Ramp start as the LOW 32 bits of esp_timer micros (wave-10 P3): the
+ * old int64 stamp is TWO 32-bit stores on this 32-bit core, and the
+ * ramp task's read could tear mid-write (a ramp just started with a
+ * half-updated start time computes a garbage elapsed). A u32 stamp is
+ * a single atomic word store; the u32 subtraction below wraps cleanly
+ * for any ramp under ~71 min (the ramp cap is 3600 s). */
+static volatile uint32_t s_ramp_start_us;
 static volatile int s_ramp_seconds;
 
 esp_err_t sensor_hal_audio_init(void)
@@ -87,7 +93,7 @@ void sensor_hal_alarm_ramp_start(int target_pct, int ramp_seconds)
     if (ramp_seconds < 0) {
         ramp_seconds = 0;
     }
-    s_ramp_start_us = esp_timer_get_time();
+    s_ramp_start_us = (uint32_t)esp_timer_get_time();
     s_target_pct = target_pct;
     s_ramp_seconds = ramp_seconds;
     s_ramping = true;
@@ -108,7 +114,9 @@ static void ramp_task_decl(void *arg)
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
-        int64_t el = esp_timer_get_time() - s_ramp_start_us;
+        /* u32 wrap-safe delta (see s_ramp_start_us): exact for ramps
+         * shorter than 2^32 us (~71 min); the ramp cap is 3600 s. */
+        uint32_t el = (uint32_t)esp_timer_get_time() - s_ramp_start_us;
         int pct;
         if (s_ramp_seconds > 0 && s_target_pct > AUDIO_RAMP_START_PCT) {
             /* 5% -> target over ramp_seconds: pct = START + (target -
@@ -116,8 +124,8 @@ static void ramp_task_decl(void *arg)
              * never above target. A target <= START or a zero ramp
              * jumps straight to the target. */
             pct = AUDIO_RAMP_START_PCT +
-                  (int)((int64_t)(s_target_pct - AUDIO_RAMP_START_PCT) * el /
-                        ((int64_t)s_ramp_seconds * 1000000LL));
+                  (int)((int64_t)(s_target_pct - AUDIO_RAMP_START_PCT) *
+                        (int64_t)el / ((int64_t)s_ramp_seconds * 1000000LL));
             if (pct < AUDIO_RAMP_START_PCT) {
                 pct = AUDIO_RAMP_START_PCT;
             }

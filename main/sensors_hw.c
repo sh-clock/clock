@@ -81,12 +81,15 @@ void sensors_hw_init(void)
 void sensor_hal_poll_all(void)
 {
     clock_sensors_t sn = {};
-    clock_sensors_load(&sn);   // preserve GPS/radar fields across polls
+    /* Read-modify-write under the writer lock: preserve GPS/radar
+     * fields across polls AND stay mutually exclusive with the GPS
+     * task's snapshot writes (wave-10 P1: two seqlock writers tear). */
+    clock_sensors_write_begin(&sn);
     scd30_poll(&sn);
     ld2450_poll(&sn);
     ld6003_poll(&sn);
     veml7700_poll(&sn);
-    clock_sensors_store(&sn);
+    clock_sensors_write_commit(&sn);
 }
 
 void sensor_hal_ld2450_power(bool on)

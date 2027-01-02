@@ -15,11 +15,18 @@ extern "C" {
 #endif
 
 typedef struct {
-    /* atomic sensor snapshot */
+    /* atomic sensor snapshot: seqlock with EXACTLY ONE writer at a
+     * time (sensors_write_lock below). Two tasks write this — the
+     * sensor task (sensor_hal_poll_all) and the GPS task (gps_nmea.c)
+     * — and a seqlock is only sound with mutually exclusive writers:
+     * with two unsynchronized seq++ pairs the counter can read even
+     * while a write is in flight, and a reader accepts a torn struct
+     * (wave-10 P1). Readers stay lock-free. */
     struct {
         uint32_t seq;
         clock_sensors_t data;
     } sensors;
+    SemaphoreHandle_t sensors_write_lock;
 
     /* plaintext row cache (engine keeps it fresh; L4 offline authority) */
     struct {
@@ -44,6 +51,12 @@ esp_err_t clock_app_init(void);
 
 void clock_sensors_store(const clock_sensors_t *in);
 void clock_sensors_load(clock_sensors_t *out);
+/* Read-modify-write pair for partial writers (the GPS task updates a
+ * few fields on top of the sensor task's snapshot): write_begin takes
+ * the writer lock and loads a consistent base; write_commit stores
+ * and releases. Whole-struct writers use clock_sensors_store. */
+void clock_sensors_write_begin(clock_sensors_t *out);
+void clock_sensors_write_commit(const clock_sensors_t *in);
 
 size_t clock_row_cache_alarms(clock_alarm_t *out, size_t cap);
 void clock_row_cache_replace(const clock_alarm_t *alarms, size_t count);
