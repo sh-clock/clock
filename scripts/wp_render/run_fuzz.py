@@ -88,8 +88,8 @@ EXPECTED = {
     "l2_uv_ubyte": ("ok", "ubyte UVs: defined sampling, no crash"),
     "l3_uv_scalar": ("ok", "scalar UVs: defined fallback, no crash"),
     "l4_color_vec2": ("ok", "VEC2 COLOR_0: defined fallback, no crash"),
-    "v1_vec4_color": ("ok", "VEC4 COLOR_0: per-vertex RGB used, "
-                            "alpha ignored (green region present)"),
+    "v1_vec4_color": ("ok", "VEC4 COLOR_0 x baseColorFactor product "
+                            "(teal region present, multiply semantics)"),
     "l5_pos_vec2": ("either", "VEC2 POSITION: skipped/refused"),
     "m1_garbage": ("refused", "garbage bytes refused"),
     "m2_trunc_glb": ("refused", "truncated GLB refused"),
@@ -839,15 +839,16 @@ def transform_check(case, out_dir):
 
 
 def v1_vec4_check(case, out_dir):
-    """VEC4 COLOR_0 positive render check (glTF default encoding).
-    The asset paints v0/v3 (the first vertex of each of the quad's two
-    triangles) GREEN and sets the material baseColorFactor to MAGENTA.
-    The rasterizer is flat-shaded (first-vertex color per triangle),
-    so: a renderer that drops VEC4 colors (reads the accessor with
-    element_size 3 — cgltf returns 0 — and falls into the flat
-    baseColorFactor branch) paints the quad uniform magenta x shade
-    (zero green-dominant pixels); a correct one paints GREEN x shade.
-    Green presence + magenta absence is the exact discriminator."""
+    """VEC4 COLOR_0 positive render check (glTF default encoding),
+    MULTIPLY semantics (glTF 2.0 §3.7.2.1, S57): base color =
+    baseColorFactor x COLOR_0. The asset paints v0/v3 (the first
+    vertex of each of the quad's two triangles) [0, 1, 0.5] with
+    factor [1, 0.5, 1] -> product [0, 0.5, 0.5] (dark teal; g == b,
+    r == 0 — the relation is shade-invariant since the lambert shade
+    scales all channels). Failure paints: VEC4 dropped (element_size-3
+    read bug) -> the pink factor alone (r == b > g); replace-semantics
+    (the pre-S57 bug class) -> [0, 1, 0.5] (g > b). Teal presence +
+    pink absence + replace-green absence is the discriminator."""
     ppm = os.path.join(out_dir, "frame_0000.ppm")
     if not os.path.exists(ppm):
         return False, "no frame_0000.ppm (nothing rendered?)"
@@ -858,20 +859,29 @@ def v1_vec4_check(case, out_dir):
     covered = sum(1 for i in range(len(px)) if px[i] != 0)
     if covered < 100:
         return False, "quad not visible in frame_0000 (%d px)" % covered
-    green = sum(1 for i in range(len(px))
-                if g5[i] > 60 and g5[i] > r5[i] + 30 and g5[i] > b5[i] + 30)
-    magenta = sum(1 for i in range(len(px))
-                  if r5[i] > 60 and b5[i] > 60 and g5[i] < r5[i] - 30
-                  and g5[i] < b5[i] - 30)
-    if green < 40:
-        return False, ("VEC4 dropped? only %d green-dominant px, %d "
-                       "magenta-dominant (fallback paints the quad "
-                       "magenta)" % (green, magenta))
-    if magenta > 10:
-        return False, ("%d magenta-dominant px leaked through (fallback "
-                       "mixed with vertex colors?)" % magenta)
-    return True, ("flat-green quad %d px (VEC4 RGB live, alpha ignored), "
-                  "0 magenta" % green)
+    teal = sum(1 for i in range(len(px))
+               if b5[i] > 40 and abs(g5[i] - b5[i]) <= 25
+               and r5[i] < b5[i] - 25)
+    pink = sum(1 for i in range(len(px))
+               if r5[i] > 60 and b5[i] > 60 and g5[i] < r5[i] - 30
+               and g5[i] < b5[i] - 30)
+    replace_green = sum(1 for i in range(len(px))
+                        if g5[i] > 60 and g5[i] > b5[i] + 30
+                        and r5[i] < 30)
+    if teal < 40:
+        return False, ("VEC4/factor product missing? only %d teal px "
+                       "(g==b, r low), %d pink (VEC4 dropped -> factor "
+                       "fallback), %d replace-green (replace semantics, "
+                       "pre-S57)" % (teal, pink, replace_green))
+    if pink > 10:
+        return False, ("%d pink px leaked through (fallback mixed with "
+                       "vertex colors?)" % pink)
+    if replace_green > 10:
+        return False, ("%d replace-green px (COLOR_0 replacing instead "
+                       "of multiplying the factor — pre-S57 semantics)"
+                       % replace_green)
+    return True, ("factor x COLOR_0 product quad: %d teal px (VEC4 live, "
+                  "alpha ignored, multiply semantics)" % teal)
 
 
 def run_matrix(args):

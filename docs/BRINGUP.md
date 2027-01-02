@@ -46,16 +46,17 @@ idf.py -B build -DSDKCONFIG=sdkconfig.p4 \
 ## 2. First-boot expectations (honest)
 
 - **Screen**: the UI needs the Waveshare 4.3-DSI-TOUCH-A panel on the J1
-  FFC (contacts down, short un-folded cable). If you see **sync artifacts —
-  white screen, rolling image, or blank with the backlight on** — the DSI
-  timing profile is the first knob: `idf.py menuconfig` → **Clock
-  configuration → DSI panel timing profile** → switch `portrait_fast`
-  (default, the 480×800 bring-up scan) to **`landscape_doc`** (the
-  documented Waveshare timing; the GT911 touch transform follows
-  automatically). **Honest status:** that Kconfig option currently lives
-  on the **`dsi-timing-alt` branch, not main** — either
-  `git checkout dsi-timing-alt` and build from there, or wait for it to be
-  merged; both paths are fine, the numbers live in the Kconfig help text.
+  FFC (contacts down, short un-folded cable). **Since S58 main ships the
+  Waveshare vendor timing + init sequence** (esp32_p4_platform BSP,
+  480_800_4_3_INCH_A: 30 MHz DPI, porches 12/42/42 h + 8/2/60 v, 500 Mbps
+  lanes, the 39-command ST7701S init array — verified against their BSP
+  source), replacing the earlier conservative 24 MHz/8-porch values that
+  ran ~57.8 Hz. If you see **sync artifacts — white screen, rolling
+  image, or blank with the backlight on**, the alternate profiles live on
+  the **`dsi-timing-alt` branch** (Kconfig `CLOCK_DSI_TIMING`:
+  `portrait_fast` / `landscape_doc`; the GT911 touch transform follows
+  automatically) — build from there and switch profiles; both numbers are
+  in the Kconfig help text.
 - **Sensors self-report missing**: with no SCD30 / LD6003 / LD2450 /
   VEML7700 / GPS attached, the statusbar says so — absent sensors are
   reported honestly, never faked. Only plug parts in per the `p4_v20.html`

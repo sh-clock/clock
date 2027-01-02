@@ -1,6 +1,6 @@
 /*
- * gps_nmea.c — GPS UART2 NMEA pump (AN3126 / u-blox M10, 9600 baud by
- * default). Parses $GxRMC + $GxGGA minimal fields: date/time, fix,
+ * gps_nmea.c — GPS UART2 NMEA pump (AN3126 / u-blox M10, 38400 baud —
+ * the M10 SPG 5.x UART1 default). Parses $GxRMC + $GxGGA minimal fields: date/time, fix,
  * satellites, HDOP-derived uncertainty. Sets the epoch via
  * clock_time_set_epoch (NMEA = initial time; 1PPS + MCPWM discipline
  * refines it — protocol: "NTP completely unnecessary").

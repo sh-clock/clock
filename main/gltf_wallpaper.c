@@ -54,18 +54,16 @@
  *   nodes   mesh nodes nested under group nodes are walked depth-first
  *           (parents before children, document order). room.glb is a
  *           flat scene, so the order is unchanged.
- *   colors  per-vertex COLOR_0 first; absent that the material's
- *           baseColorFactor as a per-primitive constant color (glTF
- *           default [1,1,1]); absent that white.
+ *   colors  glTF 2.0 §3.7.2.1 chain: baseColorFactor x COLOR_0 (per
+ *           vertex; glTF default factor [1,1,1] makes it a pure
+ *           COLOR_0); absent COLOR_0 the factor alone; absent both,
+ *           white.
  *   tex     when the material has a pbrMetallicRoughness.
  *           baseColorTexture with TEXCOORD_0 (set index 0), the PNG is
  *           decoded at bake into an RGB565 cache (PSRAM-first, 2 MB
  *           RGBA cap with integer box downsample) and the primitive
- *           renders per-pixel texels x (lambert shade x baseColorFactor)
- *           — the glTF base color formula. The texture replaces the
- *           COLOR_0/baseColorFactor chain (COLOR_0 x texture, a valid
- *           glTF combination, is not multiplied — documented
- *           simplification; no shipped asset uses both). A texture that
+ *           renders per-pixel texels x (lambert shade x baseColorFactor
+ *           x COLOR_0) — the glTF base color formula. A texture that
  *           cannot be bound (mismatched mimeType, texcoord set != 0,
  *           decode failure) falls back to the color chain above and
  *           logs the reason.
@@ -237,6 +235,14 @@ static void *wp_alloc(size_t n)
         p = malloc(n);
     }
     return p;
+}
+
+/* [0,1] clamp with NaN -> 0 (see wp_rgb565 for why the cast is guarded). */
+static float wp_clamp01(float x)
+{
+    if (!(x >= 0.0f)) { return 0.0f; }
+    if (x > 1.0f) { return 1.0f; }
+    return x;
 }
 
 static uint16_t wp_rgb565(float r, float g, float b)
@@ -603,7 +609,7 @@ static bool wp_bake_scene(void)
     /* PSRAM working arrays: positions, per-vertex colors, per-vertex
      * UVs (TEXCOORD_0, zero when untextured), flattened indices,
      * per-face normals, per-face emissive flags, per-face texture
-     * bindings, per-face baseColorFactors (for the textured shade), and
+     * bindings, and
      * per-face areas (for the deterministic over-cap selection below). */
     float *pos = wp_alloc(nverts * 3 * sizeof(float));
     float *col = wp_alloc(nverts * 3 * sizeof(float));
@@ -612,13 +618,12 @@ static bool wp_bake_scene(void)
     float *nrm = wp_alloc(nfaces * 3 * sizeof(float));
     uint8_t *emis = wp_alloc(nfaces);
     uint8_t *tb = wp_alloc(nfaces);
-    float *fac = wp_alloc(nfaces * 3 * sizeof(float));
     float *area = wp_alloc(nfaces * sizeof(float));
-    if (!pos || !col || !uv || !idx || !nrm || !emis || !tb || !fac ||
+    if (!pos || !col || !uv || !idx || !nrm || !emis || !tb ||
         !area) {
         ESP_LOGE(TAG, "parse arrays: no mem");
         free(pos); free(col); free(uv); free(idx); free(nrm); free(emis);
-        free(tb); free(fac); free(area);
+        free(tb); free(area);
         free(nodes.v);
         cgltf_free(g);
         return false;
@@ -733,16 +738,24 @@ static bool wp_bake_scene(void)
                     if (ca_vec4) {
                         cgltf_float c4[4];
                         if (cgltf_accessor_read_float(ca, v, c4, 4)) {
-                            col[vi * 3 + 0] = c4[0];
-                            col[vi * 3 + 1] = c4[1];
-                            col[vi * 3 + 2] = c4[2];
+                            /* glTF 2.0 §3.7.2.1: the base color is
+                             * baseColorFactor x COLOR_0 (multiply, not
+                             * replace — S57 spec fix; a no-op when the
+                             * factor is the default [1,1,1]). */
+                            col[vi * 3 + 0] = c4[0] * base[0];
+                            col[vi * 3 + 1] = c4[1] * base[1];
+                            col[vi * 3 + 2] = c4[2] * base[2];
                         } else {
                             col[vi * 3 + 0] = base[0];
                             col[vi * 3 + 1] = base[1];
                             col[vi * 3 + 2] = base[2];
                         }
                     } else if (cgltf_accessor_read_float(ca, v, &col[vi * 3], 3)) {
-                        /* got per-vertex color */
+                        /* got per-vertex color: multiply by the factor
+                         * (spec chain, see the vec4 branch above) */
+                        col[vi * 3 + 0] *= base[0];
+                        col[vi * 3 + 1] *= base[1];
+                        col[vi * 3 + 2] *= base[2];
                     } else {
                         col[vi * 3 + 0] = base[0];
                         col[vi * 3 + 1] = base[1];
@@ -790,15 +803,6 @@ static bool wp_bake_scene(void)
             for (size_t f = 0; f < n / 3; f++) {
                 emis[fi] = em ? 1 : 0;
                 tb[fi] = tbind;
-                /* baseColorFactor for the textured shade, clamped to
-                 * the valid glTF range [0,1] (a malformed value must
-                 * not reach the fill loop's bit ops). */
-                for (int fc = 0; fc < 3; fc++) {
-                    float x = base[fc];
-                    if (!(x >= 0.0f)) { x = 0.0f; }   /* also NaN */
-                    if (x > 1.0f) { x = 1.0f; }
-                    fac[fi * 3 + fc] = x;
-                }
                 fi++;
             }
         }
@@ -913,7 +917,7 @@ static bool wp_bake_scene(void)
             ESP_LOGE(TAG, "cap selection: no mem");
             free(by); free(sel);
             free(pos); free(col); free(uv); free(idx); free(nrm); free(emis);
-            free(tb); free(fac); free(area); free(nodes.v);
+            free(tb); free(area); free(nodes.v);
             cgltf_free(g);
             return false;
         }
@@ -952,7 +956,7 @@ static bool wp_bake_scene(void)
         free(s_tris); free(s_draw);
         s_tris = NULL; s_draw = NULL;
         free(pos); free(col); free(uv); free(idx); free(nrm); free(emis);
-        free(tb); free(fac); free(area); free(sel); free(nodes.v);
+        free(tb); free(area); free(sel); free(nodes.v);
         cgltf_free(g);
         return false;
     }
@@ -1005,17 +1009,24 @@ static bool wp_bake_scene(void)
         }
         t->color = wp_rgb565(r, gc, b);
         if (t->tex != WP_TB_NONE) {
-            /* glTF base color: texel ⊗ baseColorFactor, lambert-shaded. */
-            t->shade[0] = sh * fac[f * 3 + 0];
-            t->shade[1] = sh * fac[f * 3 + 1];
-            t->shade[2] = sh * fac[f * 3 + 2];
+            /* glTF base color: texel ⊗ baseColorFactor ⊗ COLOR_0,
+             * lambert-shaded. col[i0] already holds COLOR_0 x factor
+             * (or just the factor when no COLOR_0) — so the shade
+             * chain is sh x col, identical to the old sh x fac when
+             * COLOR_0 is absent (spec fix, S57). Clamp to [0,1] with
+             * NaN->0: a malformed COLOR_0/factor must not reach the
+             * fill loop's (int) cast (UB on inf/NaN; the old fac was
+             * clamp01'd at extraction for exactly this). */
+            t->shade[0] = wp_clamp01(sh * col[i0 * 3 + 0]);
+            t->shade[1] = wp_clamp01(sh * col[i0 * 3 + 1]);
+            t->shade[2] = wp_clamp01(sh * col[i0 * 3 + 2]);
         } else {
             t->shade[0] = t->shade[1] = t->shade[2] = 1.0f;
         }
     }
 
     free(pos); free(col); free(uv); free(idx); free(nrm); free(emis);
-    free(tb); free(fac); free(area); free(sel); free(nodes.v);
+    free(tb); free(area); free(sel); free(nodes.v);
     cgltf_free(g);
     ESP_LOGI(TAG, "baked %d tris (%u skipped over cap %d), %d texture(s)",
              s_tri_count, (unsigned)(nfaces > WP_MAX_TRIS ? nfaces - WP_MAX_TRIS : 0),
@@ -1025,7 +1036,7 @@ static bool wp_bake_scene(void)
 read_fail:
     ESP_LOGE(TAG, "accessor read failed");
     free(pos); free(col); free(uv); free(idx); free(nrm); free(emis);
-    free(tb); free(fac); free(area); free(nodes.v);
+    free(tb); free(area); free(nodes.v);
     cgltf_free(g);
     return false;
 }

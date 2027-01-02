@@ -766,16 +766,19 @@ def build_v1():  # COLOR_0 type VEC4 (glTF default encoding, Blender)
     # wallpaper path). The rasterizer is FLAT-SHADED: each triangle
     # takes its FIRST vertex's color (gltf_wallpaper.c "flat-shaded
     # triangles", col[i0*3..]), so both triangles of QUAD_TRI paint
-    # v0/v3's color. v0/v3 = GREEN, the material baseColorFactor is
-    # MAGENTA: a renderer that drops VEC4 (reads the accessor with
-    # element_size 3 -> cgltf returns 0 -> flat fallback) paints the
-    # quad magenta x shade (zero green); a correct one paints GREEN x
-    # shade. run_fuzz.py asserts green presence + magenta absence.
+    # v0/v3's color. glTF 2.0 §3.7.2.1: the base color is
+    # baseColorFactor x COLOR_0 (S57 spec fix — multiply, not replace).
+    # v0/v3 = [0, 1, 0.5], factor = [1, 0.5, 1] (pink) ->
+    # product [0, 0.5, 0.5] (dark teal, g == b, r == 0 — the relation
+    # survives any lambert shade since sh scales all channels). Three
+    # distinct failure paints: VEC4 dropped -> factor pink (r == b > g);
+    # replace-semantics -> [0, 1, 0.5] (g > b); alpha applied -> darker.
+    # run_fuzz.py asserts teal presence + pink/replace-green absence.
     cols = f32([
-        0.0, 1.0, 0.0, 0.5,   # v0 GREEN, alpha 0.5 (must be ignored)
+        0.0, 1.0, 0.5, 0.5,   # v0 teal-green, alpha 0.5 (must be ignored)
         1.0, 0.0, 0.0, 1.0,   # v1 red
         0.0, 0.0, 1.0, 0.25,  # v2 blue, alpha 0.25
-        0.0, 1.0, 0.0, 0.5,   # v3 = v0 GREEN
+        0.0, 1.0, 0.5, 0.5,   # v3 = v0
         0.0, 0.0, 1.0, 0.25,  # v4 = v2
         1.0, 1.0, 1.0, 0.9,   # v5 white
     ])
@@ -790,7 +793,7 @@ def build_v1():  # COLOR_0 type VEC4 (glTF default encoding, Blender)
         }]}],
         "accessors": [pa, ca],
         "materials": [{"pbrMetallicRoughness": {
-            "baseColorFactor": [1.0, 0.0, 1.0, 1.0]}}],
+            "baseColorFactor": [1.0, 0.5, 1.0, 1.0]}}],
         "nodes": [{"mesh": 0}],
     })
     return assemble(b, doc)
