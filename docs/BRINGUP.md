@@ -80,19 +80,29 @@ The clock's setup channel (§8.5) is **firmware-ready**: the C61 brings up
 a SoftAP **`clock-setup-<hex>`**, the pairing dance is ephemeral X25519 →
 HKDF → a **6-digit SAS shown on the clock's screen** for you to compare,
 and the sealed AES1 key material is relayed opaquely through the P4 (the
-P4 holds no keys in the pairing path).
+P4 holds no keys in the pairing path). Pairing also provisions OTA: the
+engine exports the **K_ota_bus** key to the P4 over the trusted bus
+(`BUS_T_OTA_BUS_KEY 0x8C`) and expects a proof-of-hold ack
+(`BUS_T_OTA_BUS_KEY_ACK 0x8D`, protocol v5.11) — if the P4-side enroll
+fails, the pairing panel shows **state 3, "Paired - OTA key enroll
+failed"**: re-pair to restore OTA updates.
 
-**Honest status: the CLI counterpart is NOT built yet.** Today you can
-provision the engine either:
+**The CLI counterpart has landed** (clock-server repo, `scripts/cli/clock-cli.mjs`,
+commit 988dc06): `clock-cli.mjs setup` walks the §8.5 dance over the
+SoftAP (X25519 → on-screen SAS compare → sealed install, optionally
+carrying WiFi credentials). The operator subcommands around it
+(bootstrap / rewrap / tokens / rekey / snapshot / restore) manage the
+server side. The older provisioning paths still work:
 
-- via the **live-e2e harness path** — `scripts/live_e2e/run.sh` walks the
+- the **live-e2e harness path** — `scripts/live_e2e/run.sh` walks the
   real protocol stack against the production worker (S1 invite unlock →
   AES1, S2 provisioning through the product `crypto_engine_setup_install`
   entry), or
-- via a **manual AES1 install** on the engine side.
+- a **manual AES1 install** on the engine side.
 
 The on-clock SoftAP + on-screen SAS flow is implemented and tested at the
-firmware level; the phone/CLI side that completes it is future work.
+firmware level; the CLI above is the working counterpart today, the
+phone-app side remains future work.
 
 ## 4. Alarm hard switch (ALM_SW)
 
