@@ -40,7 +40,18 @@ if(NOT CONFIG_CLOCK_ENGINE_BUILD)
         )
     list(APPEND app_sources inmp441.c)
     if(CONFIG_CLOCK_SENSOR_SIM)
-        list(APPEND app_sources sensors_sim.c sim_hw.c)
+        # sensors_sim.c exercises the REAL ld6003 codec
+        # (ld6003_build_vital_frame / ld6003_feed_byte) — the codec
+        # source must compile in sim builds too (it was previously
+        # only in the hw branch, which broke the p4q QEMU profile's
+        # link: undefined refs from sensors_sim.c). gps_nmea likewise
+        # (the sim feeds NMEA sentences through the real parser).
+        list(APPEND app_sources
+            sensors_sim.c
+            sim_hw.c
+            ld6003_frame.c
+            gps_nmea.c
+            )
     else()
         list(APPEND app_sources
             sensors_hw.c

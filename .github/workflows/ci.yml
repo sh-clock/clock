@@ -14,6 +14,13 @@ jobs:
           - idf: esp32c61
             cfg: c61
             defaults: "sdkconfig.c61;sdkconfig.sim"
+          # QEMU profile (S54): the p4q link broke silently for ~30
+          # commits because no CI job built it — sim-symbol Kconfig rot
+          # (undefined ld6003_*/inmp441_sim_* refs). Build it on every
+          # push so the QEMU boot path can never bit-rot again.
+          - idf: esp32p4
+            cfg: p4q
+            defaults: "sdkconfig.p4q;sdkconfig.sim"
     steps:
       - uses: actions/checkout@v4
         with:

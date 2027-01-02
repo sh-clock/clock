@@ -494,3 +494,34 @@ void sensor_hal_gps_task(void *arg)
         pps_sim_edge();
     }
 }
+
+/* ---- INMP441 wake-word sim queue (S54: p4q link fix) ----------------
+ * Real-IDF sim builds (sdkconfig.p4q / CONFIG_CLOCK_SENSOR_SIM=y) have
+ * no host stress fake to define these: inmp441.c's sim branch calls
+ * inmp441_sim_pull() and the UI/CLI side calls
+ * sensor_sim_wake_word_inject(). Ported verbatim from the host fake
+ * (scripts/stress_s20/stress_model_fake.c) — one injection = one
+ * utterance + trailing silence (the inter-word gap is what flushes
+ * the live buffer between words, exactly like a continuous mic). */
+#include "inmp441.h"
+#include "wake_word.h"
+static int16_t s_inj[16000 + 8192];
+static int s_inj_len, s_inj_pos;
+void sensor_sim_wake_word_inject(ww_word_t word)
+{
+    s_inj_len = ww_sim_word_audio(word, s_inj,
+                                  (int)(sizeof(s_inj) / sizeof(s_inj[0])));
+    for (int i = s_inj_len; i < (int)(sizeof(s_inj) / sizeof(s_inj[0])); i++) {
+        s_inj[i] = 0;   /* trailing silence */
+    }
+    s_inj_len = (int)(sizeof(s_inj) / sizeof(s_inj[0]));
+    s_inj_pos = 0;
+}
+int inmp441_sim_pull(int16_t *out, int cap)
+{
+    int n = 0;
+    while (n < cap && s_inj_pos < s_inj_len) {
+        out[n++] = s_inj[s_inj_pos++];
+    }
+    return n;
+}
